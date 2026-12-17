@@ -1,155 +1,90 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 
-const hoisted = vi.hoisted(() => ({
-  canAdvanceSessionEntryCache: vi.fn(() => true),
+const { detectAndLoadPromptImages } = vi.hoisted(() => ({
   detectAndLoadPromptImages: vi.fn(),
-  installPromptSubmissionLockRelease: vi.fn((_input: Record<string, unknown>) => undefined),
-  publishOwnedSessionFileSnapshot: vi.fn(() => true),
-  reacquireAfterPrompt: vi.fn(async () => undefined),
-  releaseForPrompt: vi.fn(async () => undefined),
-  resolveImageSanitizationLimits: vi.fn(() => ({ maxDimensionPx: 2048 })),
-  waitForSessionEvents: vi.fn(async () => undefined),
-  withSessionWriteLock: vi.fn(async (operation: () => unknown) => await operation()),
 }));
 
-vi.mock("@openclaw/media-core/constants", () => ({ MAX_IMAGE_BYTES: 1_234 }));
-vi.mock("../../image-sanitization.js", () => ({
-  resolveImageSanitizationLimits: hoisted.resolveImageSanitizationLimits,
-}));
+// mock-isolation: Supply image-load results without reading media or starting image tooling.
 vi.mock("./images.js", () => ({
-  detectAndLoadPromptImages: hoisted.detectAndLoadPromptImages,
-}));
-vi.mock("./attempt.session-lock.js", () => ({
-  installPromptSubmissionLockRelease: hoisted.installPromptSubmissionLockRelease,
+  detectAndLoadPromptImages,
 }));
 
-import { prepareEmbeddedAttemptPromptExecution } from "./attempt-prompt-execution-prepare.js";
+import { prepareEmbeddedAttemptPromptExecution as prepare } from "./prompt-image-preparation.js";
 
-type PromptExecutionInput = Parameters<typeof prepareEmbeddedAttemptPromptExecution>[0];
+type PromptExecutionInput = Parameters<typeof prepare>[0];
+type ImageResult = Awaited<ReturnType<typeof prepare>>;
 
-function createInput(overrides: Partial<PromptExecutionInput> = {}): PromptExecutionInput {
+function imageResult(overrides: Partial<ImageResult> = {}): ImageResult {
+  return {
+    images: [],
+    imageFactIndexes: [],
+    detectedRefs: [],
+    failedMediaCount: 0,
+    loadedCount: 0,
+    skippedCount: 0,
+    ...overrides,
+  };
+}
+const image = (data: string) => ({ type: "image" as const, data, mimeType: "image/png" });
+
+function createInput(overrides: Partial<PromptExecutionInput>): PromptExecutionInput {
+  const fsBridge = { readFile: vi.fn() };
   return {
     attempt: {
+      workspaceDir: "/agent/workspace",
       config: { agents: { defaults: { imageMaxDimensionPx: 2048 } } },
       imageOrder: ["inline"],
-      images: [{ type: "image", data: "data", mimeType: "image/png" }],
-      model: {
-        api: "google-generative-ai",
-        id: "model-1",
-        input: ["text", "image"],
-        provider: "provider-1",
-      },
-      sessionFile: "/tmp/session.jsonl",
-      sessionKey: "agent:main:session-1",
+      images: [image("data")],
+      model: { input: ["text", "image"] },
     },
     effectiveFsWorkspaceOnly: true,
     effectiveWorkspace: "/tmp/workspace",
     prompt: "inspect image.png",
-    sandbox: {
-      enabled: true,
-      fsBridge: { readFile: vi.fn() },
-      workspaceDir: "/sandbox/workspace",
-    },
-    session: { agent: { streamFn: vi.fn() } },
-    sessionLockController: {
-      canAdvanceSessionEntryCache: hoisted.canAdvanceSessionEntryCache,
-      publishOwnedSessionFileSnapshot: hoisted.publishOwnedSessionFileSnapshot,
-      reacquireAfterPrompt: hoisted.reacquireAfterPrompt,
-      releaseForPrompt: hoisted.releaseForPrompt,
-      waitForSessionEvents: hoisted.waitForSessionEvents,
-      withSessionWriteLock: hoisted.withSessionWriteLock,
-    },
+    sandbox: { enabled: true, fsBridge, workspaceDir: "/sandbox/workspace" },
     skipPromptSubmission: false,
     ...overrides,
   } as PromptExecutionInput;
 }
 
-describe("prepareEmbeddedAttemptPromptExecution", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    hoisted.resolveImageSanitizationLimits.mockReturnValue({ maxDimensionPx: 2048 });
-    hoisted.detectAndLoadPromptImages.mockResolvedValue({
-      images: [{ type: "image", data: "loaded", mimeType: "image/png" }],
-      detectedRefs: [],
-      loadedCount: 1,
-      skippedCount: 0,
-    });
-  });
+const loadedResult = imageResult({
+  images: [image("loaded")],
+  imageFactIndexes: [null],
+  loadedCount: 1,
+});
+beforeEach(() => {
+  vi.clearAllMocks();
+  detectAndLoadPromptImages.mockResolvedValue(structuredClone(loadedResult));
+});
 
-  it("returns an isolated empty image result when prompt submission is already skipped", async () => {
-    const first = await prepareEmbeddedAttemptPromptExecution(
-      createInput({ skipPromptSubmission: true }),
-    );
-    first.images.push({ type: "image", data: "mutated", mimeType: "image/png" });
-    const second = await prepareEmbeddedAttemptPromptExecution(
-      createInput({ skipPromptSubmission: true }),
-    );
+it("returns an isolated empty image result when prompt submission is already skipped", async () => {
+  const first = await prepare(createInput({ skipPromptSubmission: true }));
+  first.images.push(image("mutated"));
+  const second = await prepare(createInput({ skipPromptSubmission: true }));
 
-    expect(second).toEqual({
-      images: [],
-      detectedRefs: [],
-      loadedCount: 0,
-      skippedCount: 0,
-    });
-    expect(hoisted.installPromptSubmissionLockRelease).not.toHaveBeenCalled();
-    expect(hoisted.detectAndLoadPromptImages).not.toHaveBeenCalled();
-  });
+  expect(second).toEqual(imageResult());
+  expect(detectAndLoadPromptImages).not.toHaveBeenCalled();
+});
 
-  it("installs the lock handoff before loading prompt images", async () => {
-    const input = createInput();
+it.each([true, false])(
+  "loads prompt images with workspace policy (sandbox: %s)",
+  async (sandbox) => {
+    const input = createInput(sandbox ? {} : { sandbox: null });
 
-    const result = await prepareEmbeddedAttemptPromptExecution(input);
+    const result = await prepare(input);
 
-    expect(hoisted.installPromptSubmissionLockRelease).toHaveBeenCalledWith(
-      expect.objectContaining({
-        session: input.session,
-        sessionFile: "/tmp/session.jsonl",
-        sessionKey: "agent:main:session-1",
-      }),
-    );
-    const lockHandoff = hoisted.installPromptSubmissionLockRelease.mock.calls[0]?.[0] as
-      | {
-          reacquireAfterPrompt: () => Promise<void>;
-          releaseForPrompt: () => Promise<void>;
-          waitForSessionEvents: (session: unknown) => Promise<void>;
-        }
-      | undefined;
-    await lockHandoff?.waitForSessionEvents(input.session);
-    await lockHandoff?.releaseForPrompt();
-    await lockHandoff?.reacquireAfterPrompt();
-    expect(hoisted.waitForSessionEvents).toHaveBeenCalledWith(input.session);
-    expect(hoisted.releaseForPrompt).toHaveBeenCalledOnce();
-    expect(hoisted.reacquireAfterPrompt).toHaveBeenCalledOnce();
-    expect(hoisted.detectAndLoadPromptImages).toHaveBeenCalledWith({
+    expect(detectAndLoadPromptImages).toHaveBeenCalledWith({
       prompt: "inspect image.png",
       workspaceDir: "/tmp/workspace",
+      agentWorkspaceDir: "/agent/workspace",
       model: input.attempt.model,
       existingImages: input.attempt.images,
       imageOrder: ["inline"],
-      maxBytes: 1_234,
       maxDimensionPx: 2048,
       workspaceOnly: true,
-      sandbox: {
-        root: "/sandbox/workspace",
-        bridge: input.sandbox?.fsBridge,
-      },
+      sandbox: sandbox
+        ? { root: "/sandbox/workspace", bridge: input.sandbox?.fsBridge }
+        : undefined,
     });
-    expect(result).toEqual({
-      images: [{ type: "image", data: "loaded", mimeType: "image/png" }],
-      detectedRefs: [],
-      loadedCount: 1,
-      skippedCount: 0,
-    });
-  });
-
-  it("omits sandbox constraints when no sandbox bridge is active", async () => {
-    const input = createInput({ sandbox: null });
-
-    await prepareEmbeddedAttemptPromptExecution(input);
-
-    expect(hoisted.installPromptSubmissionLockRelease).toHaveBeenCalledOnce();
-    expect(hoisted.detectAndLoadPromptImages).toHaveBeenCalledWith(
-      expect.objectContaining({ sandbox: undefined }),
-    );
-  });
-});
+    expect(result).toEqual(loadedResult);
+  },
+);

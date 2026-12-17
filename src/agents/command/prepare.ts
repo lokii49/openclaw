@@ -1,16 +1,22 @@
+import { parseStrictNonNegativeInteger } from "@openclaw/normalization-core/number-coercion";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { resolveSessionStableReplyMode } from "../../auto-reply/reply/session-stable-reply-mode.js";
 import {
   formatThinkingLevels,
   normalizeThinkLevel,
   normalizeVerboseLevel,
 } from "../../auto-reply/thinking.js";
 import { formatCliCommand } from "../../cli/command-format.js";
+import { assertAgentInitializationCompleteInWorker } from "../../config/sessions/agent-initialization.js";
+import type { InternalSessionEntry } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { prepareSessionDelegatedOperatorAuthority } from "../../gateway/session-delegated-operator-source.js";
+import { createAbortError } from "../../infra/abort-signal.js";
+import { assertAgentRunLifecycleGenerationCurrent } from "../../infra/agent-events.js";
 import { resolveAgentExplicitRecipientSession } from "../../infra/outbound/agent-delivery.js";
 import { buildOutboundSessionContext } from "../../infra/outbound/session-context.js";
-import { parseStrictNonNegativeInteger } from "../../infra/parse-finite-number.js";
-import { normalizePluginsConfig } from "../../plugins/config-state.js";
-import { loadManifestMetadataSnapshot } from "../../plugins/manifest-contract-eligibility.js";
+import { labelRuntimeContextText } from "../../llm/types.js";
+import { resolvePluginMetadataSnapshotAsync } from "../../plugins/plugin-metadata-snapshot.js";
 import {
   classifySessionKeyShape,
   isUnscopedSessionKeySentinel,
@@ -23,88 +29,61 @@ import {
   AGENT_HARNESS_MODEL_RUN_FORBIDDEN_MESSAGE,
   resolveAgentHarnessSessionContextError,
 } from "../../sessions/agent-harness-session-key.js";
+import { isInterSessionInputProvenance } from "../../sessions/input-provenance.js";
+import {
+  assertAgentDatabaseAdmitted,
+  evaluateAgentDatabaseAdmissions,
+  hasAgentDatabaseAdmissions,
+  recordAgentDatabaseAdmissions,
+} from "../../state/agent-database-admission.js";
+import { waitForAgentDatabaseWriteAdmission } from "../../state/agent-database-preparation-context.js";
 import { resolveUserPath } from "../../utils.js";
 import { isDeliverableMessageChannel, resolveMessageChannel } from "../../utils/message-channel.js";
 import { resolveAgentRuntimeConfig } from "../agent-runtime-config.js";
+import { resolveAgentRunCwd } from "../agent-scope-config.js";
 import {
   listAgentIds,
   resolveAgentDir,
-  resolveDefaultAgentId,
   resolveSessionAgentId,
+  resolveSessionAgentIds,
   resolveAgentWorkspaceDir,
 } from "../agent-scope.js";
-import { DEFAULT_MODEL, DEFAULT_PROVIDER } from "../defaults.js";
+import { DEFAULT_PROVIDER } from "../defaults.js";
+import { resolveAcpPromptBody, resolveInternalEventTranscriptBody } from "../internal-events.js";
+import { projectRuntimeContextFragments } from "../internal-runtime-context.js";
 import { AGENT_LANE_SUBAGENT } from "../lanes.js";
-import type { ModelManifestNormalizationContext } from "../model-selection-normalize.js";
+import type { ModelManifestNormalizationContext } from "../model-ref-shared.js";
 import { buildConfiguredModelCatalog, resolveConfiguredModelRef } from "../model-selection.js";
+import { buildThinkingCatalog } from "../model-thinking-default-core.js";
+import { assertParticipationRuntime } from "../participation-ceiling.js";
+import type { PreparedModelRuntimePluginGeneration } from "../prepared-model-runtime.types.js";
+import { isSyntheticSourceReplyTurn } from "../reply-completion.js";
 import { normalizeSpawnedRunMetadata } from "../spawned-context.js";
 import { resolveEffectiveAgentRuntime } from "../thinking-runtime.js";
 import { resolveAgentTimeoutMs } from "../timeout.js";
 import { ensureAgentWorkspace } from "../workspace.js";
-import { acquireWorktreeRunLease, resolveWorktreeIdForPath } from "../worktrees/run-lease.js";
-import {
-  resolveAcpPromptBody,
-  prependInternalEventContext,
-  resolveInternalEventTranscriptBody,
-} from "./attempt-execution.shared.js";
+import { acquireWorktreeRunLease, resolveWorktreeForPath } from "../worktrees/run-lease.js";
+import { resolveSessionWorktree } from "../worktrees/session-lifecycle.js";
 import { loadAcpManagerRuntime } from "./runtime-loaders.js";
-import { createAgentCommandSessionWorkingCopy } from "./session-helpers.js";
 import { resolveSession } from "./session.js";
 import type { AgentCommandOpts } from "./types.js";
 
-const OVERRIDE_VALUE_MAX_LENGTH = 256;
+export type PreparedAgentCommandRuntimeContext = Readonly<{
+  config: OpenClawConfig;
+  pluginGeneration: PreparedModelRuntimePluginGeneration;
+  freshChild?: boolean;
+}>;
 
-function containsControlCharacters(value: string): boolean {
-  for (const char of value) {
-    const code = char.codePointAt(0);
-    if (code === undefined) {
-      continue;
-    }
-    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function normalizeExplicitOverrideInput(raw: string, kind: "provider" | "model"): string {
-  const trimmed = raw.trim();
-  const label = kind === "provider" ? "Provider" : "Model";
-  if (!trimmed) {
-    throw new Error(`${label} override must be non-empty.`);
-  }
-  if (trimmed.length > OVERRIDE_VALUE_MAX_LENGTH) {
-    throw new Error(`${label} override exceeds ${String(OVERRIDE_VALUE_MAX_LENGTH)} characters.`);
-  }
-  if (containsControlCharacters(trimmed)) {
-    throw new Error(`${label} override contains invalid control characters.`);
-  }
-  return trimmed;
-}
-
-export function resolveExplicitAgentCommandSessionKey(params: {
-  rawExplicitSessionKey?: string;
-  agentIdOverride?: string;
-  shouldScopeDefaultAgentKey?: boolean;
-  cfg: OpenClawConfig;
-}): string | undefined {
-  if (
-    isUnscopedSessionKeySentinel(params.rawExplicitSessionKey) &&
-    !params.agentIdOverride &&
-    !params.shouldScopeDefaultAgentKey
-  ) {
-    return params.rawExplicitSessionKey;
-  }
-  return scopeLegacySessionKeyToAgent({
-    agentId:
-      params.agentIdOverride ??
-      (params.shouldScopeDefaultAgentKey ? resolveDefaultAgentId(params.cfg) : undefined),
-    sessionKey: params.rawExplicitSessionKey,
-    mainKey: params.cfg.session?.mainKey,
-  });
-}
-
-export async function prepareAgentCommandExecution(opts: AgentCommandOpts, runtime: RuntimeEnv) {
+export async function prepareAgentCommandExecution(
+  opts: AgentCommandOpts,
+  runtime: RuntimeEnv,
+  runtimeContext?: PreparedAgentCommandRuntimeContext,
+) {
+  const {
+    abortSignal,
+    assertSourceCurrent,
+    lifecycleGeneration: preparationLifecycleGeneration,
+  } = opts;
   const isRawModelRun = opts.modelRun === true || opts.promptMode === "none";
   const message = opts.message ?? "";
   if (!message.trim()) {
@@ -133,20 +112,15 @@ export async function prepareAgentCommandExecution(opts: AgentCommandOpts, runti
     );
   }
 
-  const { cfg } = await resolveAgentRuntimeConfig(runtime, {
-    runtimeTargetsChannelSecrets: opts.deliver === true,
-    runtimeChannelSecretScope:
-      opts.deliver !== true && shouldResolveExplicitRecipientSession && recipientChannel
-        ? { channel: recipientChannel, accountId: opts.accountId }
-        : undefined,
-  });
-  const normalizedSpawned = normalizeSpawnedRunMetadata({
-    spawnedBy: opts.spawnedBy,
-    groupId: opts.groupId,
-    groupChannel: opts.groupChannel,
-    groupSpace: opts.groupSpace,
-    workspaceDir: opts.workspaceDir,
-  });
+  const cfg = await (runtimeContext?.config ??
+    resolveAgentRuntimeConfig(runtime, {
+      runtimeTargetsChannelSecrets: opts.deliver === true,
+      runtimeChannelSecretScope:
+        opts.deliver !== true && shouldResolveExplicitRecipientSession && recipientChannel
+          ? { channel: recipientChannel, accountId: opts.accountId }
+          : undefined,
+    }));
+  const normalizedSpawned = normalizeSpawnedRunMetadata(opts);
   const agentIdOverrideRaw = opts.agentId?.trim();
   const agentIdOverride = agentIdOverrideRaw ? normalizeAgentId(agentIdOverrideRaw) : undefined;
   if (agentIdOverride) {
@@ -163,14 +137,23 @@ export async function prepareAgentCommandExecution(opts: AgentCommandOpts, runti
     classifySessionKeyShape(rawExplicitSessionKey) === "legacy_or_alias" &&
     !isUnscopedSessionKeySentinel(rawExplicitSessionKey),
   );
-  const explicitSessionKey =
-    toSessionKey ??
-    resolveExplicitAgentCommandSessionKey({
-      rawExplicitSessionKey,
-      agentIdOverride,
-      shouldScopeDefaultAgentKey,
-      cfg,
+  let explicitSessionKey = toSessionKey ?? rawExplicitSessionKey;
+  if (toSessionKey === undefined && !isUnscopedSessionKeySentinel(rawExplicitSessionKey)) {
+    const unscopedOwnerAgentId =
+      classifySessionKeyShape(rawExplicitSessionKey) === "legacy_or_alias" &&
+      (agentIdOverride || shouldScopeDefaultAgentKey)
+        ? resolveSessionAgentIds({
+            config: cfg,
+            agentId: agentIdOverride,
+            sessionKey: rawExplicitSessionKey,
+          }).sessionAgentId
+        : undefined;
+    explicitSessionKey = scopeLegacySessionKeyToAgent({
+      agentId: unscopedOwnerAgentId ?? agentIdOverride,
+      sessionKey: rawExplicitSessionKey,
+      mainKey: cfg.session?.mainKey,
     });
+  }
   if (explicitSessionKey && classifySessionKeyShape(explicitSessionKey) === "malformed_agent") {
     throw new Error(
       `Invalid --session-key "${explicitSessionKey}". Agent-prefixed session keys must use agent:<agent-id>:<session-key>.`,
@@ -188,26 +171,33 @@ export async function prepareAgentCommandExecution(opts: AgentCommandOpts, runti
       );
     }
   }
+  if (agentIdOverride || explicitSessionKey) {
+    if (!hasAgentDatabaseAdmissions()) {
+      recordAgentDatabaseAdmissions(await evaluateAgentDatabaseAdmissions(cfg));
+    }
+    const admissionAgentId =
+      agentIdOverride ?? resolveSessionAgentId({ sessionKey: explicitSessionKey, config: cfg });
+    await waitForAgentDatabaseWriteAdmission(admissionAgentId, { signal: abortSignal });
+    assertAgentDatabaseAdmitted(admissionAgentId);
+  }
   const agentCfg = cfg.agents?.defaults;
 
   const verboseOverride = normalizeVerboseLevel(opts.verbose);
   if (opts.verbose && !verboseOverride) {
     throw new Error('Invalid verbose level. Use "on", "full", or "off".');
   }
+  if (opts.verboseOnce && !normalizeVerboseLevel(opts.verboseOnce)) {
+    throw new Error('Invalid one-shot verbose level. Use "on", "full", or "off".');
+  }
 
-  const laneRaw = normalizeOptionalString(opts.lane) ?? "";
-  const subagentLane: string = AGENT_LANE_SUBAGENT;
-  const isSubagentLane = laneRaw === subagentLane;
+  const isSubagentLane = normalizeOptionalString(opts.lane) === AGENT_LANE_SUBAGENT;
   const hasExplicitTimeoutOption = opts.timeout !== undefined;
   const timeoutSecondsRaw = hasExplicitTimeoutOption
     ? (parseStrictNonNegativeInteger(opts.timeout) ?? Number.NaN)
     : isSubagentLane
       ? 0
       : undefined;
-  if (
-    timeoutSecondsRaw !== undefined &&
-    (Number.isNaN(timeoutSecondsRaw) || timeoutSecondsRaw < 0)
-  ) {
+  if (Number.isNaN(timeoutSecondsRaw)) {
     throw new Error("--timeout must be a non-negative integer (seconds; 0 means no timeout)");
   }
   const timeoutMs = resolveAgentTimeoutMs({ cfg, overrideSeconds: timeoutSecondsRaw });
@@ -230,7 +220,7 @@ export async function prepareAgentCommandExecution(opts: AgentCommandOpts, runti
   if (explicitRecipientSession?.error) {
     throw explicitRecipientSession.error;
   }
-  const commandOpts = explicitRecipientSession?.sessionKey
+  let commandOpts: AgentCommandOpts = explicitRecipientSession?.sessionKey
     ? {
         ...selectedCommandOpts,
         channel: explicitRecipientSession.channel,
@@ -239,160 +229,362 @@ export async function prepareAgentCommandExecution(opts: AgentCommandOpts, runti
         threadId: explicitRecipientSession.threadId,
       }
     : selectedCommandOpts;
-  const sessionResolution = resolveSession({
+  const assertInitialPreparationCurrent = () => {
+    if (abortSignal?.aborted) {
+      throw createAbortError("Operation aborted", { cause: abortSignal.reason });
+    }
+    assertSourceCurrent?.();
+    if (preparationLifecycleGeneration !== undefined) {
+      assertAgentRunLifecycleGenerationCurrent(preparationLifecycleGeneration);
+    }
+  };
+  const sessionResolution = await resolveSession({
     cfg,
     to: commandOpts.to,
     sessionId: commandOpts.sessionId,
     sessionKey: explicitSessionKey ?? explicitRecipientSession?.sessionKey,
     agentId: agentIdOverride,
-    clone: false,
+    signal: abortSignal,
+    assertCurrent: assertInitialPreparationCurrent,
   });
+  assertInitialPreparationCurrent();
   const {
     sessionId,
     sessionKey,
+    sessionEntry: sessionEntryRaw,
+    sessionAgentId,
     storePath,
     isNewSession,
     previousSessionId,
+    automaticReset,
     persistedThinking,
     persistedVerbose,
   } = sessionResolution;
-  const harnessSessionError = sessionKey
-    ? resolveAgentHarnessSessionContextError(sessionKey, sessionResolution.sessionEntry)
-    : undefined;
-  if (harnessSessionError) {
-    throw new Error(harnessSessionError);
-  }
-  const isOneShotModelRun = opts.modelRun === true || opts.promptMode === "none";
-  if (
-    isOneShotModelRun &&
-    sessionKey &&
-    sessionResolution.sessionEntry?.modelSelectionLocked === true
-  ) {
-    throw new Error(AGENT_HARNESS_MODEL_RUN_FORBIDDEN_MESSAGE);
-  }
-  const { sessionEntry: sessionEntryRaw, sessionStore } = createAgentCommandSessionWorkingCopy({
-    sessionKey,
-    sessionEntry: sessionResolution.sessionEntry,
-    sessionStore: sessionResolution.sessionStore,
-  });
-  const sessionAgentId =
-    agentIdOverride ??
-    resolveSessionAgentId({ sessionKey: sessionKey ?? explicitSessionKey, config: cfg });
-  const outboundSession = buildOutboundSessionContext({
-    cfg,
+  const participation = await prepareSessionDelegatedOperatorAuthority({
+    authority: commandOpts.operatorAuthority,
     agentId: sessionAgentId,
-    sessionKey,
+    entry: sessionEntryRaw,
+    assertCurrent: assertInitialPreparationCurrent,
   });
-  const workspaceDirRaw =
-    normalizedSpawned.workspaceDir ?? resolveAgentWorkspaceDir(cfg, sessionAgentId);
-  const workspaceDir = resolveUserPath(workspaceDirRaw);
-  const cwd =
-    normalizeOptionalString(opts.cwd) ?? normalizeOptionalString(sessionEntryRaw?.spawnedCwd);
-  const agentDir = resolveAgentDir(cfg, sessionAgentId);
-  const pluginsEnabled = normalizePluginsConfig(cfg.plugins).enabled;
-  const manifestMetadataSnapshot = pluginsEnabled
-    ? loadManifestMetadataSnapshot({ config: cfg, workspaceDir, env: process.env })
-    : undefined;
-  const modelManifestContext = {
-    manifestPlugins: manifestMetadataSnapshot?.plugins ?? [],
-  } satisfies ModelManifestNormalizationContext;
-  const configuredModel = resolveConfiguredModelRef({
-    cfg,
-    defaultProvider: DEFAULT_PROVIDER,
-    defaultModel: DEFAULT_MODEL,
-    allowPluginNormalization: pluginsEnabled,
-    ...modelManifestContext,
-  });
-  const configuredThinkingCatalog = buildConfiguredModelCatalog({
-    cfg,
-    workspaceDir,
-    ...modelManifestContext,
-  });
-  const configuredThinkingRuntime = resolveEffectiveAgentRuntime({
-    cfg,
-    provider: configuredModel.provider,
-    modelId: configuredModel.model,
-    agentId: sessionAgentId,
-    sessionKey,
-    sessionEntry: sessionEntryRaw,
-  });
-  const thinkingLevelsHint = formatThinkingLevels(
-    configuredModel.provider,
-    configuredModel.model,
-    ", ",
-    configuredThinkingCatalog.length > 0 ? configuredThinkingCatalog : undefined,
-    configuredThinkingRuntime,
-  );
-  const thinkOverride = normalizeThinkLevel(opts.thinking);
-  const thinkOnce = normalizeThinkLevel(opts.thinkingOnce);
-  if (opts.thinking && !thinkOverride) {
-    throw new Error(`Invalid thinking level. Use one of: ${thinkingLevelsHint}.`);
-  }
-  if (opts.thinkingOnce && !thinkOnce) {
-    throw new Error(`Invalid one-shot thinking level. Use one of: ${thinkingLevelsHint}.`);
-  }
-  const resolvedCwd = cwd ? resolveUserPath(cwd) : undefined;
-  const worktreeId = await resolveWorktreeIdForPath({
-    sessionEntry: sessionEntryRaw,
-    candidatePaths: [resolvedCwd ?? workspaceDir, workspaceDir],
-  });
-  const runLease = worktreeId ? await acquireWorktreeRunLease(worktreeId) : undefined;
+  const assertPreparationCurrent = () => {
+    assertInitialPreparationCurrent();
+    participation?.authority.signal?.throwIfAborted();
+  };
   try {
-    await ensureAgentWorkspace({
-      dir: workspaceDirRaw,
-      ensureBootstrapFiles: !agentCfg?.skipBootstrap,
-      skipOptionalBootstrapFiles: agentCfg?.skipOptionalBootstrapFiles,
+    if (participation) {
+      const previousAssertion = commandOpts.assertSourceCurrent;
+      const source = participation.authority;
+      commandOpts = {
+        ...commandOpts,
+        operatorAuthority: source,
+        assertSourceCurrent: () => {
+          previousAssertion?.();
+          source.signal?.throwIfAborted();
+        },
+        abortSignal: AbortSignal.any(
+          [commandOpts.abortSignal, source.signal].filter((signal): signal is AbortSignal =>
+            Boolean(signal),
+          ),
+        ),
+        approvalReviewerDeviceId: undefined,
+      };
+    }
+    await assertAgentInitializationCompleteInWorker(cfg, sessionAgentId, assertPreparationCurrent);
+    const harnessSessionError = sessionKey
+      ? resolveAgentHarnessSessionContextError(sessionKey, sessionEntryRaw)
+      : undefined;
+    if (harnessSessionError) {
+      throw new Error(harnessSessionError);
+    }
+    if (isRawModelRun && sessionKey && sessionEntryRaw?.modelSelectionLocked === true) {
+      throw new Error(AGENT_HARNESS_MODEL_RUN_FORBIDDEN_MESSAGE);
+    }
+    const sessionStore: Record<string, InternalSessionEntry> =
+      sessionKey && sessionEntryRaw ? { [sessionKey]: sessionEntryRaw } : {};
+
+    assertAgentDatabaseAdmitted(sessionAgentId);
+    const outboundSession = buildOutboundSessionContext({
+      cfg,
+      agentId: sessionAgentId,
+      sessionKey,
     });
-    const runId = opts.runId?.trim() || sessionId;
+    const agentWorkspaceDir = resolveAgentWorkspaceDir(cfg, sessionAgentId);
+    const workspaceDirRaw = normalizedSpawned.workspaceDir ?? agentWorkspaceDir;
+    const workspaceDir = resolveUserPath(workspaceDirRaw);
     const { getAcpSessionManager } = await loadAcpManagerRuntime();
     const acpManager = getAcpSessionManager();
-    const acpResolution = sessionKey ? acpManager.resolveSession({ cfg, sessionKey }) : null;
-    const body =
-      !isRawModelRun && acpResolution?.kind === "ready"
-        ? resolveAcpPromptBody(message, opts.internalEvents)
-        : prependInternalEventContext(message, opts.internalEvents);
-    const transcriptBody =
-      opts.transcriptMessage ?? resolveInternalEventTranscriptBody(message, opts.internalEvents);
-
-    const prepared = {
-      opts: commandOpts,
-      body,
-      transcriptBody,
-      cfg,
-      configuredThinkingCatalog,
-      normalizedSpawned,
-      agentCfg,
-      thinkOverride,
-      thinkOnce,
-      verboseOverride,
-      timeoutMs,
-      runTimeoutOverrideMs,
-      sessionId,
-      sessionKey,
-      sessionEntry: sessionEntryRaw,
-      sessionStore,
-      storePath,
-      isNewSession,
-      previousSessionId,
-      persistedThinking,
-      persistedVerbose,
-      sessionAgentId,
-      outboundSession,
-      workspaceDir,
-      cwd: resolvedCwd,
-      agentDir,
-      pluginsEnabled,
-      manifestMetadataSnapshot,
-      modelManifestContext,
-      runId,
-      isSubagentLane,
-      acpManager,
-      acpResolution,
-      runLease,
+    const assertAcpPreparationCurrent = () => {
+      assertPreparationCurrent();
+      assertAgentDatabaseAdmitted(sessionAgentId);
     };
-    return prepared;
+    const resolveAcpSession = (key: string) =>
+      acpManager.resolveSessionAsync({
+        cfg,
+        sessionKey: key,
+        agentId: sessionAgentId,
+        assertCurrent: assertAcpPreparationCurrent,
+      });
+    let acpResolution = sessionKey ? await resolveAcpSession(sessionKey) : null;
+    assertAcpPreparationCurrent();
+    const configuredAcpTarget =
+      !isRawModelRun && sessionEntryRaw && acpResolution?.kind === "none"
+        ? opts.configuredAcpTarget
+        : undefined;
+    const isAcpPlacedSession =
+      configuredAcpTarget !== undefined ||
+      (acpResolution !== null && acpResolution.kind !== "none");
+    if (isAcpPlacedSession) {
+      assertParticipationRuntime(commandOpts.operatorAuthority?.participationCeiling, "acp");
+    }
+    const cwd =
+      normalizeOptionalString(opts.cwd) ??
+      normalizeOptionalString(sessionEntryRaw?.spawnedCwd) ??
+      (isAcpPlacedSession ? undefined : resolveAgentRunCwd(cfg, sessionAgentId));
+    const agentDir = resolveAgentDir(cfg, sessionAgentId);
+    const pluginsEnabled = cfg.plugins?.enabled !== false;
+    const preparedMetadataSnapshot = runtimeContext?.pluginGeneration.pluginMetadataSnapshot;
+    const manifestMetadataSnapshot = pluginsEnabled
+      ? (preparedMetadataSnapshot ??
+        (await resolvePluginMetadataSnapshotAsync({ config: cfg, env: process.env, workspaceDir })))
+      : undefined;
+    const modelManifestContext = {
+      manifestPlugins: manifestMetadataSnapshot ?? [],
+    } satisfies ModelManifestNormalizationContext;
+    const configuredModel = resolveConfiguredModelRef({
+      cfg,
+      agentId: sessionAgentId,
+      defaultProvider: DEFAULT_PROVIDER,
+      allowPluginNormalization: pluginsEnabled,
+      ...modelManifestContext,
+    });
+    const configuredThinkingCatalog = buildConfiguredModelCatalog({
+      cfg,
+      workspaceDir,
+      ...modelManifestContext,
+    });
+    const configuredThinkingRuntime =
+      configuredModel &&
+      resolveEffectiveAgentRuntime({
+        cfg,
+        provider: configuredModel.provider,
+        modelId: configuredModel.model,
+        agentId: sessionAgentId,
+        sessionKey,
+        sessionEntry: sessionEntryRaw,
+      });
+    const sessionStableReplyMode = await resolveSessionStableReplyMode({
+      cfg,
+      metadataSnapshot: manifestMetadataSnapshot,
+      ctx: { CommandAuthorized: false },
+      sessionEntry: sessionEntryRaw,
+      sessionAgentId,
+      sessionKey,
+    });
+    commandOpts = {
+      ...commandOpts,
+      cliSessionBindingFacts: commandOpts.cliSessionBindingFacts ?? {
+        sourceReplyDeliveryMode: sessionStableReplyMode,
+      },
+      ...(sessionEntryRaw &&
+      isSyntheticSourceReplyTurn({
+        inputProvenance: commandOpts.inputProvenance,
+      })
+        ? {
+            sourceReplyDeliveryMode: commandOpts.sourceReplyDeliveryMode ?? sessionStableReplyMode,
+          }
+        : {}),
+    };
+    const formatThinkingLevelsHint = () =>
+      formatThinkingLevels(
+        configuredModel?.provider,
+        configuredModel?.model,
+        ", ",
+        configuredModel &&
+          buildThinkingCatalog({
+            cfg,
+            provider: configuredModel.provider,
+            model: configuredModel.model,
+          }),
+        configuredThinkingRuntime,
+      );
+    const thinkOverride = normalizeThinkLevel(opts.thinking);
+    const thinkOnce = normalizeThinkLevel(opts.thinkingOnce);
+    if (opts.thinking && !thinkOverride) {
+      throw new Error(`Invalid thinking level. Use one of: ${formatThinkingLevelsHint()}.`);
+    }
+    if (opts.thinkingOnce && !thinkOnce) {
+      throw new Error(
+        `Invalid one-shot thinking level. Use one of: ${formatThinkingLevelsHint()}.`,
+      );
+    }
+    const resolvedCwd = cwd ? resolveUserPath(cwd) : undefined;
+    const worktreeSource =
+      sessionKey && sessionEntryRaw?.worktree
+        ? await resolveSessionWorktree({
+            binding: sessionEntryRaw.worktree,
+            label: sessionEntryRaw.label ?? sessionEntryRaw.displayName,
+            sessionKey,
+            createdAt: sessionEntryRaw.createdAt,
+            updatedAt: sessionEntryRaw.updatedAt,
+            assertCurrent: assertPreparationCurrent,
+            turn: true,
+          }).then((prepared) =>
+            prepared ? { record: prepared.worktree, context: prepared.context } : undefined,
+          )
+        : await resolveWorktreeForPath({
+            sessionEntry: sessionEntryRaw,
+            candidatePaths: [resolvedCwd ?? workspaceDir, workspaceDir],
+          });
+    const runLease = worktreeSource
+      ? await acquireWorktreeRunLease(worktreeSource.record.id, { source: worktreeSource })
+      : undefined;
+    try {
+      const { resolveAcpAgentWorkspaceProvisioningForTurn } =
+        await import("../acp-workspace-provisioning.js");
+      const workspaceProvisioning = await resolveAcpAgentWorkspaceProvisioningForTurn({
+        cfg,
+        agentId: sessionAgentId,
+        workspaceDir: agentWorkspaceDir,
+        cwd: resolvedCwd,
+        sessionKey: sessionKey ?? undefined,
+        sessionEntry: sessionEntryRaw ?? undefined,
+      });
+      await ensureAgentWorkspace({
+        dir: agentWorkspaceDir,
+        ensureBootstrapFiles:
+          !agentCfg?.skipBootstrap &&
+          !opts.deferWorkspaceBootstrap &&
+          !opts.oneShotCliRun &&
+          !isSubagentLane &&
+          !isInterSessionInputProvenance(opts.inputProvenance),
+        skipOptionalBootstrapFiles: agentCfg?.skipOptionalBootstrapFiles,
+        provisioning: workspaceProvisioning,
+        guard: { assertHost: assertAcpPreparationCurrent },
+      });
+      const runId = opts.runId?.trim() || sessionId;
+      let promptMessage = message;
+      if (!isRawModelRun && (message.includes("$") || message.trimStart().startsWith("/"))) {
+        const {
+          expandExplicitSkillReferences,
+          hasSkillReferenceCandidate,
+          prepareSkillCommandsForWorkspace,
+          resolveEffectiveAgentSkillFilter,
+        } = await import("../../skills/discovery/chat-commands.runtime.js");
+        const hasExplicitSkillCandidate =
+          message.trimStart().startsWith("/") || hasSkillReferenceCandidate(message);
+        if (hasExplicitSkillCandidate) {
+          const skillFilter = resolveEffectiveAgentSkillFilter(cfg, sessionAgentId);
+          const commandParams = {
+            workspaceDir,
+            cfg,
+            agentId: sessionAgentId,
+            sessionEntry: sessionEntryRaw,
+            sessionKey,
+            ...(preparedMetadataSnapshot
+              ? { pluginMetadataSnapshot: preparedMetadataSnapshot }
+              : {}),
+            ...(skillFilter ? { skillFilter } : {}),
+          };
+          const lifecycleGeneration = opts.lifecycleGeneration;
+          const assertCurrent =
+            lifecycleGeneration !== undefined
+              ? () => assertAgentRunLifecycleGenerationCurrent(lifecycleGeneration)
+              : undefined;
+          const skillCommands = await prepareSkillCommandsForWorkspace(
+            commandParams,
+            assertCurrent,
+          );
+          const allSkillCommands = skillFilter
+            ? await prepareSkillCommandsForWorkspace(
+                { ...commandParams, includeAllowlistHidden: true },
+                assertCurrent,
+              )
+            : skillCommands;
+          const expansion = expandExplicitSkillReferences({
+            text: message,
+            skillCommands,
+            allSkillCommands,
+          });
+          if (expansion.error) {
+            throw new Error(expansion.error);
+          }
+          promptMessage = expansion.body;
+        }
+      }
+      if (configuredAcpTarget && sessionKey) {
+        const { ensureConfiguredAcpSession } =
+          await import("../../acp/persistent-bindings.lifecycle.js");
+        const placed = await ensureConfiguredAcpSession({
+          assertActive: assertAcpPreparationCurrent,
+          cfg,
+          sessionKey,
+          spec: resolvedCwd ? { ...configuredAcpTarget, cwd: resolvedCwd } : configuredAcpTarget,
+        });
+        if (!placed.ok) {
+          throw new Error(placed.error);
+        }
+        acpResolution = await resolveAcpSession(sessionKey);
+        assertAcpPreparationCurrent();
+      }
+      const acpRuntimeContext = projectRuntimeContextFragments(opts.runtimeContextFragments ?? []);
+      const body =
+        !isRawModelRun && acpResolution?.kind === "ready"
+          ? [
+              acpRuntimeContext ? labelRuntimeContextText(acpRuntimeContext) : "",
+              resolveAcpPromptBody(promptMessage, opts.internalEvents, opts.inputProvenance),
+            ]
+              .filter(Boolean)
+              .join("\n\n")
+          : promptMessage;
+      const transcriptBody =
+        opts.transcriptMessage ??
+        resolveInternalEventTranscriptBody(message, opts.internalEvents, opts.inputProvenance);
+
+      return {
+        opts: commandOpts,
+        body,
+        transcriptBody,
+        cfg,
+        configuredThinkingCatalog,
+        normalizedSpawned,
+        agentCfg,
+        thinkOverride,
+        thinkOnce,
+        verboseOverride,
+        timeoutMs,
+        runTimeoutOverrideMs,
+        sessionId,
+        sessionKey,
+        sessionEntry: sessionEntryRaw,
+        sessionStore,
+        storePath,
+        isNewSession,
+        previousSessionId,
+        ...(automaticReset ? { automaticReset } : {}),
+        persistedThinking,
+        persistedVerbose,
+        sessionAgentId,
+        outboundSession,
+        workspaceDir,
+        cwd: resolvedCwd,
+        agentDir,
+        pluginsEnabled,
+        manifestMetadataSnapshot,
+        ...(runtimeContext ? { commandRuntimeContext: runtimeContext } : {}),
+        modelManifestContext,
+        runId,
+        isSubagentLane,
+        acpManager,
+        acpResolution,
+        runLease,
+        releaseParticipation: participation?.release,
+      };
+    } catch (error) {
+      await runLease?.release();
+      throw error;
+    }
   } catch (error) {
-    await runLease?.release();
+    participation?.release();
     throw error;
   }
 }

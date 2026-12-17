@@ -1,10 +1,19 @@
 import { randomUUID } from "node:crypto";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/client";
+import { asOptionalRecord as asRecord } from "@openclaw/normalization-core/record-coerce";
 import { formatErrorMessage } from "../infra/errors.js";
 import { logWarn } from "../logger.js";
-import { completeDeferredSessionMcpRuntimeRetirement } from "./agent-bundle-mcp-runtime.js";
+import { normalizeAgentId, parseAgentSessionKey } from "../routing/session-key.js";
+import { resolveGlobalMap } from "../shared/global-singleton.js";
+import { notifyListeners } from "../shared/listeners.js";
+import { completeDeferredSessionMcpRuntimeRetirement } from "./agent-bundle-mcp-manager-cleanup.js";
+import { getSessionMcpRequestSignal } from "./agent-bundle-mcp-request-context.js";
 import type { SessionMcpRuntime } from "./agent-bundle-mcp-types.js";
-import { clearMcpAppModelContextForView } from "./mcp-app-model-context.js";
+import {
+  clearMcpAppModelContextForView,
+  leaseMcpAppModelContextForTurn,
+  projectMcpAppModelContextInput,
+} from "./mcp-app-model-context.js";
 import { type McpAppCsp, normalizeMcpAppCsp } from "./mcp-app-sandbox.js";
 
 const MCP_APP_RESOURCE_MIME_TYPE = "text/html;profile=mcp-app";
@@ -19,18 +28,68 @@ type McpAppPermissions = Partial<
   Record<"camera" | "clipboardWrite" | "geolocation" | "microphone", Record<string, never>>
 >;
 
+export type McpAppPrepareToolCall = (request: {
+  options: import("../gateway/server-methods/types.js").GatewayRequestHandlerOptions;
+  toolName: string;
+  input: Record<string, unknown>;
+  view?: McpAppViewLease;
+  assertCurrent: () => void;
+  signal?: AbortSignal;
+}) => Promise<void | (() => void)>;
+
+export type McpFormResourceUpload = (request: {
+  options: import("../gateway/server-methods/types.js").GatewayRequestHandlerOptions;
+  kind: "file" | "directory";
+  files: Array<{ name: string; mimeType: string; data: Buffer; relativePath?: string }>;
+  assertCurrent: () => void;
+}) => Promise<Array<{ uri: string; name: string }>>;
+export type McpAppFormOrigin = {
+  runtime: SessionMcpRuntime;
+  serverName: string;
+  agentId: string;
+  sessionKey: string;
+  requesterId?: string;
+  assertCurrent: () => void;
+  appToolPolicyNames?: ReadonlyMap<string, string>;
+  prepareToolCall?: McpAppPrepareToolCall;
+};
+export type McpAppHostFile = {
+  resourceUri: string;
+  name: string;
+  rootDir: string;
+  path: string;
+  sessionId: string;
+  requesterId?: string;
+};
+
 export type McpAppViewLease = {
   viewId: string;
   runtime: SessionMcpRuntime;
+  agentId: string;
   sessionId: string;
   serverName: string;
   toolName: string;
   uiResourceUri: string;
+  toolCallId?: string;
   html: string;
   csp?: McpAppCsp;
   permissions?: McpAppPermissions;
   allowedAppToolNames?: ReadonlySet<string>;
+  toolApprovalGrants?: Map<string | undefined, Set<string>>;
+  appToolPolicyNames?: ReadonlyMap<string, string>;
+  prepareToolCall?: McpAppPrepareToolCall;
+  uploadResources?: McpFormResourceUpload;
+  authorizeAppInteraction?: () => boolean | Promise<boolean>;
   readOnly?: true;
+  requesterId?: string;
+  hostFile?: McpAppHostFile;
+  richModelContextSupported?: boolean;
+  deepLink?: { url: string };
+  displayMode?: "inline" | "fullscreen";
+  displayModes?: {
+    availableDisplayModes?: Array<"inline" | "fullscreen">;
+    preferredDisplayMode?: "inline" | "fullscreen";
+  };
   toolInput: unknown;
   toolResult: CallToolResult;
   expiresAtMs: number;
@@ -41,13 +100,13 @@ export type McpAppViewLease = {
   byteSize: number;
   expiryTimer?: ReturnType<typeof setTimeout>;
   releaseRuntimeLease?: () => void;
+  disposeCallbacks?: Set<() => void>;
 };
 
 export type McpAppChannelView = {
   viewId: string;
 };
 
-/** Retain only the bounded view identity needed for late channel materialization. */
 export function readMcpAppChannelView(result: unknown): McpAppChannelView | undefined {
   const details = asRecord(asRecord(result)?.details);
   const preview = asRecord(details?.mcpAppPreview);
@@ -61,17 +120,8 @@ export function readMcpAppChannelView(result: unknown): McpAppChannelView | unde
   return { viewId };
 }
 
-type McpAppViewStore = Map<string, McpAppViewLease>;
-
-function getViewStore(): McpAppViewStore {
-  const globalStore = globalThis as Record<PropertyKey, unknown>;
-  const existing = globalStore[MCP_APP_VIEW_STORE_KEY] as McpAppViewStore | undefined;
-  if (existing) {
-    return existing;
-  }
-  const store = new Map<string, McpAppViewLease>();
-  globalStore[MCP_APP_VIEW_STORE_KEY] = store;
-  return store;
+function getViewStore(): Map<string, McpAppViewLease> {
+  return resolveGlobalMap(MCP_APP_VIEW_STORE_KEY);
 }
 
 function deleteView(viewId: string, expected?: McpAppViewLease): void {
@@ -81,7 +131,12 @@ function deleteView(viewId: string, expected?: McpAppViewLease): void {
     return;
   }
   clearTimeout(view.expiryTimer);
+  view.toolApprovalGrants?.clear();
   clearMcpAppModelContextForView(view.runtime, view);
+  notifyListeners(view.disposeCallbacks ?? [], undefined, (error) => {
+    logWarn(`mcp-app: view cleanup failed: ${formatErrorMessage(error)}`);
+  });
+  view.disposeCallbacks?.clear();
   view.releaseRuntimeLease?.();
   store.delete(viewId);
   void completeDeferredSessionMcpRuntimeRetirement(view.runtime).catch((error: unknown) => {
@@ -89,12 +144,16 @@ function deleteView(viewId: string, expected?: McpAppViewLease): void {
   });
 }
 
-function pruneViewStore(
-  additionalBytes = 0,
-  options?: { reserveEntry?: boolean; nowMs?: number },
-): void {
+export function releaseMcpAppView(viewId: string, runtime: SessionMcpRuntime): void {
+  const view = getViewStore().get(viewId);
+  if (view?.runtime === runtime) {
+    deleteView(viewId, view);
+  }
+}
+
+function pruneViewStore(additionalBytes = 0, reserveEntry = false): void {
   const store = getViewStore();
-  const nowMs = options?.nowMs ?? Date.now();
+  const nowMs = Date.now();
   for (const [viewId, view] of store) {
     if (view.expiresAtMs <= nowMs) {
       deleteView(viewId, view);
@@ -102,7 +161,7 @@ function pruneViewStore(
   }
   let totalBytes = Array.from(store.values()).reduce((sum, view) => sum + (view.byteSize ?? 0), 0);
   while (
-    store.size + (options?.reserveEntry ? 1 : 0) > MCP_APP_VIEW_MAX_ENTRIES ||
+    store.size + (reserveEntry ? 1 : 0) > MCP_APP_VIEW_MAX_ENTRIES ||
     totalBytes + additionalBytes > MCP_APP_VIEW_STORE_MAX_BYTES
   ) {
     const oldest = store.keys().next().value;
@@ -145,12 +204,6 @@ function assertBoundedViewDescriptor(value: {
   ) {
     throw new Error("MCP App preview descriptor exceeds safe limits");
   }
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
 }
 
 function normalizePermissions(value: unknown): McpAppPermissions | undefined {
@@ -204,8 +257,6 @@ async function resolveListingUiMeta(
     const { _meta: metadata } = resource ?? {};
     return asRecord(asRecord(metadata)?.ui);
   } catch (error) {
-    // UI resources may be omitted from resources/list. Listing metadata is only
-    // a fallback, so its failure must not discard valid resources/read content.
     logWarn(
       `mcp-app: failed to read optional listing metadata for ${uri} from "${serverName}": ${formatErrorMessage(error)}`,
     );
@@ -215,6 +266,7 @@ async function resolveListingUiMeta(
 
 export async function fetchMcpAppView(params: {
   runtime: SessionMcpRuntime;
+  agentId?: string;
   serverName: string;
   toolName: string;
   uiResourceUri: string;
@@ -222,7 +274,16 @@ export async function fetchMcpAppView(params: {
   toolInput: unknown;
   toolResult: CallToolResult;
   allowedAppToolNames?: ReadonlySet<string>;
+  appToolPolicyNames?: ReadonlyMap<string, string>;
+  prepareToolCall?: McpAppPrepareToolCall;
+  uploadResources?: McpFormResourceUpload;
+  authorizeAppInteraction?: () => boolean | Promise<boolean>;
   readOnly?: true;
+  requesterId?: string;
+  hostFile?: McpAppHostFile;
+  richModelContextSupported?: boolean;
+  deepLink?: { url: string };
+  displayMode?: "inline" | "fullscreen";
   viewId?: string;
 }): Promise<
   | {
@@ -238,7 +299,13 @@ export async function fetchMcpAppView(params: {
   let releaseRuntimeLease: (() => void) | undefined;
   try {
     assertBoundedViewDescriptor(params);
-    if (!params.runtime.readResource || !params.uiResourceUri.startsWith("ui://")) {
+    const agentId = params.agentId
+      ? normalizeAgentId(params.agentId)
+      : parseAgentSessionKey(params.runtime.sessionKey)?.agentId;
+    if (!agentId) {
+      throw new Error("MCP App view requires a resolved session owner");
+    }
+    if (!params.runtime.readResource) {
       return undefined;
     }
     const result = asRecord(
@@ -261,28 +328,66 @@ export async function fetchMcpAppView(params: {
     const listingUiMeta = contentUiMeta
       ? undefined
       : await resolveListingUiMeta(params.runtime, params.serverName, params.uiResourceUri);
+    getSessionMcpRequestSignal()?.throwIfAborted();
     const uiMeta = contentUiMeta ?? listingUiMeta;
+    const openaiUi = asRecord(asRecord(metadata)?.["openai/ui"]);
+    const supportedModes = ["inline", "fullscreen"] as const;
+    const advertisedDisplayModes = openaiUi?.availableDisplayModes;
+    const availableDisplayModes = Array.isArray(advertisedDisplayModes)
+      ? supportedModes.filter((mode) => advertisedDisplayModes.includes(mode))
+      : undefined;
+    const preferredDisplayMode: "inline" | "fullscreen" | undefined =
+      openaiUi?.preferredDisplayMode === "inline" || openaiUi?.preferredDisplayMode === "fullscreen"
+        ? openaiUi.preferredDisplayMode
+        : undefined;
+    const displayModes: McpAppViewLease["displayModes"] =
+      availableDisplayModes || preferredDisplayMode
+        ? {
+            availableDisplayModes: availableDisplayModes ?? [preferredDisplayMode!],
+            ...(preferredDisplayMode ? { preferredDisplayMode } : {}),
+          }
+        : undefined;
+    const requestedDisplayMode = params.displayMode ?? preferredDisplayMode ?? "inline";
     const csp = normalizeMcpAppCsp(uiMeta?.csp);
     const permissions = normalizePermissions(uiMeta?.permissions);
     const title = `${params.toolName} UI`;
     const viewId = params.viewId ?? `mcp-app-${randomUUID()}`;
     releaseRuntimeLease = params.runtime.acquireLease?.();
     deleteView(viewId);
-    pruneViewStore(byteSize, { reserveEntry: true });
+    pruneViewStore(byteSize, true);
     const view: McpAppViewLease = {
       viewId,
       runtime: params.runtime,
+      agentId,
       sessionId: params.runtime.sessionId,
       serverName: params.serverName,
       toolName: params.toolName,
       uiResourceUri: params.uiResourceUri,
+      ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}),
       html,
       ...(csp ? { csp } : {}),
       ...(permissions ? { permissions } : {}),
       ...(params.allowedAppToolNames
         ? { allowedAppToolNames: new Set(params.allowedAppToolNames) }
         : {}),
+      ...(params.appToolPolicyNames ? { appToolPolicyNames: params.appToolPolicyNames } : {}),
+      ...(params.prepareToolCall ? { prepareToolCall: params.prepareToolCall } : {}),
+      ...(params.uploadResources ? { uploadResources: params.uploadResources } : {}),
+      ...(params.authorizeAppInteraction
+        ? { authorizeAppInteraction: params.authorizeAppInteraction }
+        : {}),
       ...(params.readOnly ? { readOnly: true as const } : {}),
+      requesterId: params.requesterId,
+      ...(params.hostFile ? { hostFile: params.hostFile } : {}),
+      ...(params.richModelContextSupported !== undefined
+        ? { richModelContextSupported: params.richModelContextSupported }
+        : {}),
+      ...(params.deepLink ? { deepLink: params.deepLink } : {}),
+      displayMode:
+        availableDisplayModes?.length && !availableDisplayModes.includes(requestedDisplayMode)
+          ? availableDisplayModes[0]
+          : requestedDisplayMode,
+      ...(displayModes ? { displayModes } : {}),
       toolInput: params.toolInput,
       toolResult: params.toolResult,
       expiresAtMs: Date.now() + MCP_APP_VIEW_TTL_MS,
@@ -297,7 +402,7 @@ export async function fetchMcpAppView(params: {
     view.expiryTimer = setTimeout(() => {
       deleteView(view.viewId, view);
     }, MCP_APP_VIEW_TTL_MS);
-    view.expiryTimer.unref?.();
+    view.expiryTimer.unref();
     getViewStore().set(viewId, view);
     return {
       viewId,
@@ -309,6 +414,7 @@ export async function fetchMcpAppView(params: {
     };
   } catch (error) {
     releaseRuntimeLease?.();
+    getSessionMcpRequestSignal()?.throwIfAborted();
     logWarn(
       `mcp-app: failed to prepare ${params.uiResourceUri} from "${params.serverName}": ${formatErrorMessage(error)}`,
     );
@@ -323,6 +429,82 @@ export function getMcpAppViewLease(
   pruneViewStore();
   const view = getViewStore().get(viewId);
   return view?.runtime === runtime ? view : undefined;
+}
+
+export function getMcpAppViewLeaseForSession(
+  viewId: string,
+  sessionKey: string,
+  agentId: string,
+): McpAppViewLease | undefined {
+  pruneViewStore();
+  const view = getViewStore().get(viewId);
+  return view?.runtime.sessionKey === sessionKey && view.agentId === normalizeAgentId(agentId)
+    ? view
+    : undefined;
+}
+
+export async function leaseMcpAppModelContextForSessionTurn(params: {
+  sessionKey?: string;
+  sessionId: string;
+  agentId?: string;
+  requesterId?: string;
+}) {
+  if (!params.sessionKey) {
+    return undefined;
+  }
+  const agentId = normalizeAgentId(
+    params.agentId ?? parseAgentSessionKey(params.sessionKey)?.agentId,
+  );
+  pruneViewStore();
+  const byRuntime = new Map<SessionMcpRuntime, Set<object>>();
+  for (const view of getViewStore().values()) {
+    if (
+      view.runtime.sessionKey !== params.sessionKey ||
+      view.sessionId !== params.sessionId ||
+      view.agentId !== agentId ||
+      (view.requesterId !== undefined && view.requesterId !== params.requesterId) ||
+      view.readOnly ||
+      view.allowedAppToolNames === undefined
+    ) {
+      continue;
+    }
+    try {
+      view.runtime.assertOwnerCurrent?.();
+      if (view.authorizeAppInteraction && !(await view.authorizeAppInteraction())) {
+        continue;
+      }
+    } catch {
+      continue;
+    }
+    if (
+      getMcpAppViewLease(view.viewId, view.runtime) !== view ||
+      view.runtime.mcpAppModelContextRevoked
+    ) {
+      continue;
+    }
+    const views = byRuntime.get(view.runtime) ?? new Set<object>();
+    views.add(view);
+    byRuntime.set(view.runtime, views);
+  }
+  const leases = [...byRuntime].flatMap(([runtime, views]) => {
+    const lease = leaseMcpAppModelContextForTurn({ runtime, views });
+    return lease ? [lease] : [];
+  });
+  if (!leases.length) {
+    return undefined;
+  }
+  const modelContext = leases.flatMap((lease) => lease.modelContext);
+  const applyToLeases = (operation: "assertCurrent" | "commit" | "rollback") => () => {
+    for (const lease of leases) {
+      lease[operation]();
+    }
+  };
+  return {
+    project: (imageOffset: number) => projectMcpAppModelContextInput(modelContext, imageOffset),
+    assertCurrent: applyToLeases("assertCurrent"),
+    commit: applyToLeases("commit"),
+    rollback: applyToLeases("rollback"),
+  };
 }
 
 export function acquireMcpAppViewRequest(
@@ -350,7 +532,7 @@ export function acquireMcpAppViewRequest(
   return () => {
     if (!released) {
       released = true;
-      view.activeRequests = Math.max(0, view.activeRequests - 1);
+      view.activeRequests -= 1;
     }
   };
 }
@@ -362,6 +544,7 @@ export function buildMcpAppCanvasPayload(view: {
   toolName: string;
   uiResourceUri: string;
   toolCallId?: string;
+  originSessionKey?: string;
   resultMetaState?: "unavailable";
 }) {
   assertBoundedViewDescriptor(view);
@@ -380,6 +563,7 @@ export function buildMcpAppCanvasPayload(view: {
       toolName: view.toolName,
       uiResourceUri: view.uiResourceUri,
       ...(view.toolCallId ? { toolCallId: view.toolCallId } : {}),
+      ...(view.originSessionKey ? { originSessionKey: view.originSessionKey } : {}),
       ...(view.resultMetaState ? { resultMetaState: view.resultMetaState } : {}),
     },
   };

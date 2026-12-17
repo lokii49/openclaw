@@ -4,34 +4,47 @@ import type {
 } from "./tunnel-contract.js";
 import type { WorkerWorkspaceApplyResult } from "./workspace-reconcile.js";
 
-/** Rechecks both owners after renewing the remote quiescence lease. */
+export class WorkerWorkspaceFinalFenceError extends Error {
+  readonly reclaimDisposition: "retry" | "preserve-result";
+
+  constructor(cause: unknown, reclaimDisposition: "retry" | "preserve-result") {
+    super(cause instanceof Error ? cause.message : "Worker workspace quiescence failed", { cause });
+    this.name = "WorkerWorkspaceFinalFenceError";
+    this.reclaimDisposition = reclaimDisposition;
+  }
+}
+
 export async function verifyReconciledWorkspaceFinal(
   reconciliation: WorkerWorkspaceReconcileResult,
   quiescence: WorkerWorkspaceQuiescence,
 ): Promise<WorkerWorkspaceApplyResult | undefined> {
-  if (reconciliation.applyPreparedStagedResult && reconciliation.publishStagedResult) {
+  const acceptUnchanged = reconciliation.acceptUnchangedStagedResult;
+  let disposition: WorkerWorkspaceFinalFenceError["reclaimDisposition"] = "retry";
+  const fence = async (operation: () => Promise<void>) => {
     try {
-      await reconciliation.verifyStable();
-      await quiescence.assertActive();
-      await reconciliation.verifyStable();
-      await reconciliation.applyPreparedStagedResult();
-      await reconciliation.verifyLocalStable();
-      // Applying can outlive the lease renewed above. Only publish the candidate
-      // after both owners pass a fresh fence, so restart recovery cannot adopt it early.
-      await quiescence.assertActive();
-      await reconciliation.verifyStable();
-      await reconciliation.verifyLocalStable();
-      await reconciliation.publishStagedResult();
-      return reconciliation.getAppliedWorkspaceResult?.();
+      await operation();
     } catch (error) {
-      await reconciliation.discardPreparedStagedResult?.().catch(() => undefined);
-      throw error;
+      throw new WorkerWorkspaceFinalFenceError(error, disposition);
     }
+  };
+  try {
+    await fence(() => quiescence.assertActive());
+    await fence(() => reconciliation.verifyStable());
+    if (acceptUnchanged) {
+      await fence(acceptUnchanged);
+    } else {
+      await reconciliation.applyPreparedStagedResult?.();
+      await reconciliation.verifyLocalStable();
+      disposition = "preserve-result";
+      await fence(() => quiescence.assertActive());
+      await fence(() => reconciliation.verifyStable());
+      await fence(() => reconciliation.verifyLocalStable());
+    }
+    await reconciliation.publishStagedResult();
+    const applied = reconciliation.getAppliedWorkspaceResult?.();
+    return applied;
+  } catch (error) {
+    await reconciliation.discardPreparedStagedResult().catch(() => undefined);
+    throw error;
   }
-  await reconciliation.verifyStable();
-  await reconciliation.verifyLocalStable();
-  await quiescence.assertActive();
-  await reconciliation.verifyStable();
-  await reconciliation.verifyLocalStable();
-  return reconciliation.getAppliedWorkspaceResult?.();
 }

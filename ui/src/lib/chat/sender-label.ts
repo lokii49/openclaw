@@ -1,4 +1,13 @@
+import { asOptionalRecord, readStringField } from "@openclaw/normalization-core/record-coerce";
+import { normalizeNullableString as normalizeLabelPart } from "@openclaw/normalization-core/string-coerce";
+import type { SessionParticipantIdentity } from "../../../../packages/gateway-protocol/src/schema/session-participant.js";
+import { readTranscriptSenderIdentity } from "./sender-identity.ts";
+
+const OPAQUE_ID_LABEL_SUFFIX_RE =
+  /\s+\(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)$/iu;
+
 export type SenderIdentity = {
+  identity?: SessionParticipantIdentity;
   id?: string;
   name?: string;
   username?: string;
@@ -6,17 +15,13 @@ export type SenderIdentity = {
 };
 
 type SenderIdentityInput = {
+  identity?: unknown;
   id?: unknown;
   name?: unknown;
   username?: unknown;
   profileAvatarUrl?: unknown;
 };
 
-function normalizeLabelPart(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-/** Formats durable sender identity without assuming ids will always be email addresses. */
 export function formatSenderLabel(sender: SenderIdentity | null | undefined): string | null {
   const displayName = normalizeLabelPart(sender?.name) ?? normalizeLabelPart(sender?.username);
   if (displayName) {
@@ -36,10 +41,12 @@ export function normalizeSenderIdentity(
   const name = normalizeLabelPart(sender?.name);
   const username = normalizeLabelPart(sender?.username);
   const profileAvatarUrl = normalizeLabelPart(sender?.profileAvatarUrl);
+  const identity = readTranscriptSenderIdentity(sender?.identity);
   if (!id && !name && !username && !profileAvatarUrl) {
     return null;
   }
   return {
+    ...(identity ? { identity } : {}),
     ...(id ? { id } : {}),
     ...(name ? { name } : {}),
     ...(username ? { username } : {}),
@@ -47,9 +54,39 @@ export function normalizeSenderIdentity(
   };
 }
 
+export function resolveMessageSender(
+  metadata: Record<string, unknown> | undefined,
+): SenderIdentity | null {
+  const identity = readTranscriptSenderIdentity(metadata?.senderIdentity);
+  return normalizeSenderIdentity({
+    identity,
+    id: metadata?.senderId,
+    name: metadata?.senderName,
+    username: metadata?.senderUsername,
+    profileAvatarUrl: identity?.type === "profile" ? metadata?.senderProfileAvatarUrl : undefined,
+  });
+}
+
+export function resolveMessageSenderLabel(
+  message: unknown,
+  sender?: SenderIdentity | null,
+): string | null {
+  const m = asOptionalRecord(message);
+  const rawLabel = readStringField(m, "senderLabel")?.trim() ?? "";
+  if (rawLabel) {
+    return rawLabel.replace(OPAQUE_ID_LABEL_SUFFIX_RE, "").trim();
+  }
+  return formatSenderLabel(
+    sender === undefined ? resolveMessageSender(asOptionalRecord(m?.["__openclaw"])) : sender,
+  );
+}
+
 export function senderIdentityKey(sender: SenderIdentity | null | undefined): string | null {
   if (!sender) {
     return null;
+  }
+  if (sender.identity) {
+    return sessionParticipantIdentityKey(sender.identity);
   }
   return [
     sender.id ?? "",
@@ -57,4 +94,14 @@ export function senderIdentityKey(sender: SenderIdentity | null | undefined): st
     sender.username ?? "",
     sender.profileAvatarUrl ?? "",
   ].join("\u0000");
+}
+
+export function sessionParticipantIdentityKey(identity: SessionParticipantIdentity): string {
+  return JSON.stringify(identity, Object.keys(identity).toSorted());
+}
+
+export function localParticipantIdentityKey(userId: string | null | undefined): string {
+  return userId
+    ? sessionParticipantIdentityKey({ type: "profile", id: userId })
+    : JSON.stringify(["local"]);
 }

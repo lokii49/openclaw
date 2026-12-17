@@ -1,28 +1,33 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { EmbeddedBlockChunker } from "openclaw/plugin-sdk/agent-runtime";
 import {
-  type AgentPlanStep,
   type ChannelProgressDraftLine,
   createChannelProgressDraftCompositor,
-  resolveChannelProgressDraftConfig,
+  createLivePreviewLifecycle,
+  resolveChannelPreviewStreamMode,
+  resolveChannelDraftStreamingChunking,
   resolveChannelStreamingBlockEnabled,
   resolveChannelStreamingPreviewCommandText,
-  resolveChannelStreamingPreviewToolProgress,
   resolveChannelStreamingProgressNarration,
-  resolveChannelStreamingSuppressDefaultToolProgressMessages,
 } from "openclaw/plugin-sdk/channel-outbound";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-// Discord plugin module implements message handlerraft preview behavior.
-import { expectDefined } from "openclaw/plugin-sdk/expect-runtime";
+import { getGlobalHookRunner } from "openclaw/plugin-sdk/plugin-runtime";
 import {
-  convertMarkdownTables,
+  resolveSendableOutboundReplyParts,
+  type ReplyPayload,
+} from "openclaw/plugin-sdk/reply-payload";
+import type { ReplyDispatchRuntimeInfo } from "openclaw/plugin-sdk/reply-runtime";
+import {
   stripInlineDirectiveTagsForDelivery,
   stripReasoningTagsFromText,
 } from "openclaw/plugin-sdk/text-chunking";
-import { chunkDiscordTextWithMode } from "../chunk.js";
-import { resolveDiscordDraftStreamingChunking } from "../draft-chunking.js";
 import { createDiscordDraftStream } from "../draft-stream.js";
 import type { RequestClient } from "../internal/discord.js";
-import { resolveDiscordPreviewStreamMode } from "../preview-streaming.js";
+import {
+  captureDiscordRequestAuthority,
+  withDiscordRequestAuthority,
+} from "../internal/request-authority.js";
+import { DISCORD_TEXT_CHUNK_LIMIT } from "../outbound-payload.js";
 
 type DraftReplyReference = {
   peek: () => string | undefined;
@@ -34,267 +39,369 @@ export function createDiscordDraftPreviewController(params: {
   cfg: OpenClawConfig;
   discordConfig: DiscordConfig;
   accountId: string;
+  abortSignal?: AbortSignal;
   sourceRepliesAreToolOnly: boolean;
+  groupThread?: boolean;
+  isRoomEvent?: boolean;
   textLimit: number;
   deliveryRest: RequestClient;
   deliverChannelId: string;
   replyReference: DraftReplyReference;
-  tableMode: Parameters<typeof convertMarkdownTables>[1];
-  maxLinesPerMessage: number | undefined;
-  chunkMode: Parameters<typeof chunkDiscordTextWithMode>[1]["chunkMode"];
   log: (message: string) => void;
 }) {
-  const discordStreamMode = resolveDiscordPreviewStreamMode(params.discordConfig);
+  const runInChannelScope = AsyncLocalStorage.snapshot();
+  const assertChannelAuthority = captureDiscordRequestAuthority();
+  const discordStreamMode = resolveChannelPreviewStreamMode(params.discordConfig, "progress");
+  const hookRunner = getGlobalHookRunner();
+  const allowProviderPreview =
+    !params.groupThread &&
+    !params.isRoomEvent &&
+    !(
+      (hookRunner?.hasHooks("reply_payload_sending") ?? false) ||
+      (hookRunner?.hasHooks("message_sending") ?? false)
+    );
   const draftMaxChars = Math.min(params.textLimit, 2000);
-  const accountBlockStreamingEnabled =
-    resolveChannelStreamingBlockEnabled(params.discordConfig) ??
-    params.cfg.agents?.defaults?.blockStreamingDefault === "on";
   const canStreamProgressDraftForToolOnlySource =
     params.sourceRepliesAreToolOnly && discordStreamMode === "progress";
-  const canStreamDraft =
+  const previewAvailable =
+    allowProviderPreview &&
     (!params.sourceRepliesAreToolOnly || canStreamProgressDraftForToolOnlySource) &&
-    discordStreamMode !== "off" &&
-    !accountBlockStreamingEnabled;
-  const draftStream = canStreamDraft
-    ? createDiscordDraftStream({
-        rest: params.deliveryRest,
-        channelId: params.deliverChannelId,
-        maxChars: draftMaxChars,
-        replyToMessageId: () => params.replyReference.peek(),
-        minInitialChars: discordStreamMode === "progress" ? 0 : 30,
-        suppressEmbeds: params.discordConfig?.suppressEmbeds ?? true,
-        throttleMs: 1200,
-        log: params.log,
-        warn: params.log,
-      })
-    : undefined;
+    discordStreamMode !== "off";
+  const accountBlockStreamingEnabled = resolveChannelStreamingBlockEnabled(params.discordConfig, {
+    previewAvailable,
+    blockStreamingDefault: params.cfg.agents?.defaults?.blockStreamingDefault,
+  });
+  const canStreamDraft = previewAvailable && !accountBlockStreamingEnabled;
+  let currentChannelId = params.deliverChannelId;
+  const createDraftStream = () =>
+    createDiscordDraftStream({
+      rest: params.deliveryRest,
+      channelId: currentChannelId,
+      maxChars: draftMaxChars,
+      replyToMessageId: () => params.replyReference.peek(),
+      minInitialChars: discordStreamMode === "progress" ? 0 : 30,
+      suppressEmbeds: params.discordConfig?.suppressEmbeds ?? true,
+      throttleMs: 1200,
+      log: params.log,
+      warn: params.log,
+    });
+  let draftStream = canStreamDraft ? createDraftStream() : undefined;
   const draftChunking =
     draftStream && discordStreamMode === "block"
-      ? resolveDiscordDraftStreamingChunking(params.cfg, params.accountId)
+      ? resolveChannelDraftStreamingChunking(params.cfg, "discord", params.accountId, {
+          fallbackLimit: DISCORD_TEXT_CHUNK_LIMIT,
+        })
       : undefined;
-  const shouldSplitPreviewMessages = discordStreamMode === "block";
   const draftChunker = draftChunking ? new EmbeddedBlockChunker(draftChunking) : undefined;
   let lastPartialText = "";
   let draftText = "";
-  let hasStreamedMessage = false;
-  let finalizedViaPreviewMessage = false;
-  let finalReplyDelivered = false;
-  // Final delivery can cancel the gate before Discord consumes collapse
-  // eligibility, so keep the pre-final state until that transition occurs.
-  let progressDraftStartedBeforeFinal = false;
-  let progressDraftCollapsed = false;
+  let hasStreamedAssistantText = false;
   let progressNarratorLifecycle: { beginTurn: () => void; stopTurn: () => void } | undefined;
-  const progressConfig = resolveChannelProgressDraftConfig(params.discordConfig);
-  const progressHasExplicitLabel =
-    progressConfig.label !== undefined || progressConfig.labels !== undefined;
-  // Discord defaults to progress mode even when `streaming.mode` is omitted,
-  // so pass that resolved mode into the shared default through this fallback.
-  const progressToolDefault = progressConfig.toolProgress ?? progressHasExplicitLabel;
-  const previewToolProgressEnabled =
-    Boolean(draftStream) &&
-    resolveChannelStreamingPreviewToolProgress(
-      params.discordConfig,
-      discordStreamMode === "progress" ? progressToolDefault : true,
-    );
   const narrationProgressEnabled =
     Boolean(draftStream) &&
     discordStreamMode === "progress" &&
     resolveChannelStreamingProgressNarration(params.discordConfig);
-  // Narration model input follows the channel's command-text display policy:
-  // "status" hides raw exec/bash text from viewers, so it must not reach the
-  // utility model either.
   const narrationHideCommandText =
     narrationProgressEnabled &&
     resolveChannelStreamingPreviewCommandText(params.discordConfig) === "status";
-  const suppressDefaultToolProgressMessages =
-    Boolean(draftStream) &&
-    resolveChannelStreamingSuppressDefaultToolProgressMessages(params.discordConfig, {
-      draftStreamActive: true,
-      previewToolProgressEnabled,
-    });
   const progressSeed = `${params.accountId}:${params.deliverChannelId}`;
   const progressDraft = createChannelProgressDraftCompositor({
+    preparedItems: true,
     entry: params.discordConfig,
     mode: discordStreamMode,
     active: Boolean(draftStream),
     seed: progressSeed,
     reasoningLinePrefix: "🧠 ",
     commentaryLinePrefix: "💬 ",
-    reasoningGate: previewToolProgressEnabled,
+    toolIcons: true,
     commentaryItalics: false,
     update: async (previewText, options) => {
+      if (!draftStream) {
+        return false;
+      }
       lastPartialText = previewText;
       draftText = previewText;
-      hasStreamedMessage = true;
       draftChunker?.reset();
-      draftStream?.update(previewText);
+      draftStream.update(previewText, { complete: true });
       if (options?.flush) {
-        await draftStream?.flush();
+        await draftStream.flush();
       }
+      return Boolean(draftStream.messageId());
     },
     deleteCurrent: async () => {
       lastPartialText = "";
       draftText = "";
-      hasStreamedMessage = false;
-      if (draftStream?.messageId()) {
-        await draftStream.deleteCurrentMessage();
-      }
+      hasStreamedAssistantText = false;
+      await draftStream?.deleteCurrentMessage();
     },
     isEmptyLine: isEmptyDiscordProgressLine,
     shouldStartNow: shouldStartDiscordProgressDraftNow,
   });
 
+  const freezeProgress = () => {
+    progressDraft.markFinalReplyStarted();
+    progressNarratorLifecycle?.stopTurn();
+  };
+  const flush = async () => {
+    if (!draftStream) {
+      return;
+    }
+    if (draftChunker?.hasBuffered()) {
+      draftChunker.drain({
+        force: true,
+        emit: (chunk, metadata) => {
+          draftText += metadata?.sourceText ?? chunk;
+        },
+      });
+      draftChunker.reset();
+      if (draftText) {
+        draftStream.update(draftText);
+      }
+    }
+    await draftStream.flush();
+  };
+  const lifecycle = createLivePreviewLifecycle<ReplyPayload, string>({
+    draft: draftStream
+      ? {
+          flush,
+          id: () => draftStream?.messageId(),
+          seal: async () => {
+            await draftStream?.seal();
+          },
+          discardPending: async () => {
+            await draftStream?.discardPending();
+          },
+          clear: async () => await draftStream?.clear(),
+        }
+      : undefined,
+    retainOnError: true,
+    cleanupUndelivered: true,
+    onFinalStarted: freezeProgress,
+    onFinalDelivered: () => {
+      progressDraft.markFinalReplyDelivered();
+    },
+    onCleanupFailure: (err) => params.log(`discord: draft cleanup failed: ${String(err)}`),
+  });
+
   const resetProgressState = () => {
     lastPartialText = "";
     draftText = "";
+    hasStreamedAssistantText = false;
     draftChunker?.reset();
-    progressDraft.reset();
   };
 
-  const forceNewMessageIfNeeded = () => {
-    if (shouldSplitPreviewMessages && hasStreamedMessage) {
-      params.log("discord: calling forceNewMessage() for draft stream");
-      draftStream?.forceNewMessage();
+  const beginNewProgressTurn = (options?: { force?: boolean }) => {
+    const beganNewTurn = progressDraft.beginNewTurn(options);
+    if (beganNewTurn) {
+      if (!draftStream && canStreamDraft) {
+        draftStream = createDraftStream();
+      }
+      lifecycle.reset();
+      progressNarratorLifecycle?.beginTurn();
+    } else {
+      progressDraft.beginAssistantMessage();
     }
-    resetProgressState();
-  };
-
-  const pushPreambleHeadline = async (text?: string, options?: { itemId?: string }) => {
     if (discordStreamMode === "progress") {
-      await progressDraft.pushPreambleHeadline(text, options);
+      if (beganNewTurn) {
+        draftStream?.forceNewMessage("discard");
+      }
+    } else {
+      if (discordStreamMode === "block" && hasStreamedAssistantText) {
+        params.log("discord: calling forceNewMessage() for draft stream");
+        draftStream?.forceNewMessage();
+      }
+      resetProgressState();
     }
+    return beganNewTurn;
   };
 
   return {
-    draftStream,
-    previewToolProgressEnabled,
+    get draftStream() {
+      return draftStream;
+    },
+    lifecycle,
     narrationProgressEnabled,
     narrationHideCommandText,
     commentaryProgressEnabled: progressDraft.commentaryProgressEnabled,
-    suppressDefaultToolProgressMessages,
+    suppressDefaultToolProgressMessages: progressDraft.suppressDefaultToolProgressMessages,
     get isProgressMode() {
       return discordStreamMode === "progress";
-    },
-    get hasProgressDraftStarted() {
-      return progressDraft.hasStarted;
     },
     get isProgressDraftVisible() {
       return progressDraft.isVisible;
     },
-    get hasProgressDraftToCollapse() {
-      return (
-        !progressDraftCollapsed && (progressDraft.hasStarted || progressDraftStartedBeforeFinal)
-      );
+    setProgressNarratorLifecycle(narratorLifecycle: {
+      beginTurn: () => void;
+      stopTurn: () => void;
+    }) {
+      progressNarratorLifecycle = narratorLifecycle;
     },
-    markProgressDraftCollapsed() {
-      progressDraftCollapsed = true;
-      progressDraftStartedBeforeFinal = false;
+    freezeProgress,
+    async adoptProgressDraft(payload: ReplyPayload, info: ReplyDispatchRuntimeInfo) {
+      const stream = draftStream;
+      const adopt = info.adoptProgressDraft;
+      if (
+        !stream ||
+        discordStreamMode !== "progress" ||
+        !adopt ||
+        info.kind !== "final" ||
+        payload.isError ||
+        payload.isCommentary ||
+        payload.isReasoning ||
+        resolveSendableOutboundReplyParts(payload).hasMedia ||
+        payload.interactive !== undefined ||
+        payload.presentation !== undefined ||
+        payload.channelData !== undefined ||
+        lifecycle.previewFinalized
+      ) {
+        return false;
+      }
+      const snapshot = progressDraft.getSnapshot();
+      const text = progressDraft.getText().trimEnd();
+      if (
+        !text ||
+        (!progressDraft.hasStatusHeadline &&
+          !progressDraft.hasPlanProgress &&
+          !snapshot.lines.length)
+      ) {
+        return false;
+      }
+      const assertCurrent = () => {
+        params.abortSignal?.throwIfAborted();
+        info.assertPlatformSendAuthorized?.();
+      };
+      freezeProgress();
+      await withDiscordRequestAuthority(assertCurrent, async () => {
+        await info.onPlatformSendDispatch?.();
+        assertCurrent();
+        stream.update(text, { complete: true });
+        await stream.flush();
+        assertCurrent();
+      });
+      if (
+        !stream.messageId() ||
+        stream.isStopped() ||
+        stream.lastDeliveredText() !== text ||
+        draftStream !== stream
+      ) {
+        return false;
+      }
+      assertCurrent();
+      const retainedEntry = params.discordConfig;
+      const retainedLog = params.log;
+      let retired = false;
+      const assertRetainedCurrent = () => {
+        assertChannelAuthority?.();
+        if (retired) {
+          throw new Error("Discord retained progress ended. Start a new turn to retry.");
+        }
+      };
+      const retainedCompositor = createChannelProgressDraftCompositor({
+        preparedItems: true,
+        entry: retainedEntry,
+        mode: "progress",
+        active: true,
+        seed: progressSeed,
+        reasoningGate: false,
+        toolIcons: true,
+        initialSnapshot: snapshot,
+        update: async (retainedText, options) => {
+          if (retired) {
+            return false;
+          }
+          stream.update(retainedText, { complete: true, assertCurrent: assertRetainedCurrent });
+          if (options.flush) {
+            await stream.flush();
+          }
+          return stream.lastDeliveredText() === retainedText;
+        },
+      });
+      let queue: Promise<unknown> = Promise.resolve();
+      const enqueue = (work: () => Promise<unknown>) => {
+        queue = runInChannelScope(() =>
+          queue.then(work).catch((error: unknown) => {
+            retainedLog("discord: retained progress failed (" + String(error) + ")");
+          }),
+        );
+      };
+      let started = false;
+      if (
+        !adopt({
+          push: (item) =>
+            enqueue(async () => {
+              if (retired) {
+                return;
+              }
+              if (!started) {
+                started = true;
+                await retainedCompositor.start();
+              }
+              await retainedCompositor.pushItemEvent(item);
+            }),
+          retire: () => {
+            if (retired) {
+              return;
+            }
+            retired = true;
+            retainedCompositor.markFinalReplyStarted();
+            enqueue(() =>
+              withDiscordRequestAuthority(assertChannelAuthority, async () => {
+                await stream.clear();
+                await stream.cleanupPendingMessages();
+              }),
+            );
+          },
+        })
+      ) {
+        return false;
+      }
+      lifecycle.retainPreview();
+      draftStream = undefined;
+      resetProgressState();
+      return true;
     },
-    get finalizedViaPreviewMessage() {
-      return finalizedViaPreviewMessage;
+    async retarget(channelId: string) {
+      await draftStream?.retarget(channelId);
+      currentChannelId = channelId;
     },
-    setProgressNarratorLifecycle(lifecycle: { beginTurn: () => void; stopTurn: () => void }) {
-      progressNarratorLifecycle = lifecycle;
-    },
-    markFinalReplyStarted() {
-      progressDraftStartedBeforeFinal ||= progressDraft.hasStarted;
-      progressDraft.markFinalReplyStarted();
-      progressNarratorLifecycle?.stopTurn();
-    },
-    markFinalReplyDelivered() {
-      finalReplyDelivered = true;
-      progressDraft.markFinalReplyDelivered();
-    },
-    markPreviewFinalized() {
-      finalizedViaPreviewMessage = true;
+    async finalizeProgressDraft() {
+      if (!draftStream || discordStreamMode !== "progress") {
+        return false;
+      }
+      const progressText = lastPartialText.trimEnd();
+      if (!progressText) {
+        return false;
+      }
+      lifecycle.retainPreview();
+      draftStream.update(progressText);
+      await draftStream.stop();
+      return Boolean(draftStream.messageId());
     },
     disableBlockStreamingForDraft: draftStream ? true : undefined,
-    async pushToolProgress(
-      line?: string | ChannelProgressDraftLine,
-      options?: { toolName?: string },
-    ) {
-      await progressDraft.pushToolProgress(line, options);
-    },
-    async pushPlanProgress(steps?: AgentPlanStep[], options?: { explanation?: string }) {
-      await progressDraft.pushPlanProgress(steps, options);
-    },
-    async pushReasoningProgress(text?: string, options?: { snapshot?: boolean }) {
-      await progressDraft.pushReasoningProgress(text, options);
-    },
-    async pushNarrationProgress(text?: string) {
-      await progressDraft.pushNarrationProgress(text);
-    },
-    pushPreambleHeadline,
-    async pushPreambleItemEvent(
-      payload: { itemId?: string; progressText?: string },
-      noteCommentary: (itemId?: string, text?: string) => void,
-    ) {
-      await pushPreambleHeadline(payload.progressText, { itemId: payload.itemId });
-      if (!progressDraft.commentaryProgressEnabled) {
-        return;
-      }
-      const accepted = await progressDraft.pushCommentaryProgress(payload.progressText, {
-        itemId: payload.itemId,
-      });
-      // Count only sanitized commentary that actually streamed to the window.
-      if (accepted) {
-        noteCommentary(payload.itemId, payload.progressText);
-      }
-    },
-    async pushCommentaryProgress(text?: string, options?: { itemId?: string }) {
-      await progressDraft.pushCommentaryProgress(text, options);
-    },
-    resolvePreviewFinalText(text?: string) {
-      if (typeof text !== "string") {
-        return undefined;
-      }
-      const formatted = convertMarkdownTables(
-        stripInlineDirectiveTagsForDelivery(text).text,
-        params.tableMode,
-      );
-      const chunks = chunkDiscordTextWithMode(formatted, {
-        maxChars: draftMaxChars,
-        maxLines: params.maxLinesPerMessage,
-        chunkMode: params.chunkMode,
-      });
-      if (!chunks.length && formatted) {
-        chunks.push(formatted);
-      }
-      if (chunks.length !== 1) {
-        return undefined;
-      }
-      const trimmed = expectDefined(chunks.at(0), "single Discord preview chunk").trim();
-      if (!trimmed) {
-        return undefined;
-      }
-      const currentPreviewText = discordStreamMode === "block" ? draftText : lastPartialText;
-      if (
-        currentPreviewText &&
-        currentPreviewText.startsWith(trimmed) &&
-        trimmed.length < currentPreviewText.length
-      ) {
-        return undefined;
-      }
-      return trimmed;
-    },
+    pushToolEvent: progressDraft.pushToolEvent,
+    pushItemEvent: progressDraft.pushItemEvent.bind(progressDraft),
+    pushApprovalEvent: progressDraft.pushApprovalEvent.bind(progressDraft),
+    pushPlanProgress: progressDraft.pushPlanProgress.bind(progressDraft),
+    pushReasoningProgress: progressDraft.pushReasoningProgress.bind(progressDraft),
+    pushNarrationProgress: progressDraft.pushNarrationProgress.bind(progressDraft),
     updateFromPartial(text?: string) {
-      if (!draftStream || !text) {
+      const stream = draftStream;
+      if (!stream || !text) {
         return;
       }
       const cleaned = stripInlineDirectiveTagsForDelivery(
         stripReasoningTagsFromText(text, { mode: "strict", trim: "both" }),
       ).text;
-      if (!cleaned || cleaned.startsWith("Reasoning:\n")) {
+      if (
+        !cleaned ||
+        cleaned.startsWith("Reasoning:\n") ||
+        cleaned === lastPartialText ||
+        discordStreamMode === "progress"
+      ) {
         return;
       }
-      if (cleaned === lastPartialText) {
-        return;
-      }
-      if (discordStreamMode === "progress") {
-        return;
-      }
-      progressDraft.suppress();
-      hasStreamedMessage = true;
+      progressDraft.resetActivity({ suppressed: true });
+      hasStreamedAssistantText = true;
       if (discordStreamMode === "partial") {
         if (
           lastPartialText &&
@@ -304,7 +411,7 @@ export function createDiscordDraftPreviewController(params: {
           return;
         }
         lastPartialText = cleaned;
-        draftStream.update(cleaned);
+        stream.update(cleaned);
         return;
       }
 
@@ -321,64 +428,33 @@ export function createDiscordDraftPreviewController(params: {
       }
       if (!draftChunker) {
         draftText = cleaned;
-        draftStream.update(draftText);
+        stream.update(draftText);
         return;
       }
       draftChunker.append(delta);
       draftChunker.drain({
         force: false,
-        emit: (chunk) => {
-          draftText += chunk;
-          draftStream.update(draftText);
+        mutablePreview: true,
+        emit: (chunk, metadata) => {
+          draftText += metadata?.sourceText ?? chunk;
+          stream.update(draftText);
         },
       });
     },
     handleAssistantMessageBoundary() {
-      // Queued/followup turns need a fresh progress draft after the primary final.
-      const beganNewTurn = progressDraft.beginNewTurn();
-      if (beganNewTurn) {
-        progressDraftCollapsed = false;
-        progressDraftStartedBeforeFinal = false;
-        finalReplyDelivered = false;
-        finalizedViaPreviewMessage = false;
-        progressNarratorLifecycle?.beginTurn();
-      }
-      if (discordStreamMode === "progress") {
-        if (beganNewTurn) {
-          draftStream?.forceNewMessage("discard");
-        }
-        return beganNewTurn;
-      }
-      forceNewMessageIfNeeded();
-      return beganNewTurn;
+      return beginNewProgressTurn();
     },
-    async flush() {
-      if (!draftStream) {
-        return;
-      }
-      if (draftChunker?.hasBuffered()) {
-        draftChunker.drain({
-          force: true,
-          emit: (chunk) => {
-            draftText += chunk;
-          },
-        });
-        draftChunker.reset();
-        if (draftText) {
-          draftStream.update(draftText);
-        }
-      }
-      await draftStream.flush();
+    resetReasoningProgress: progressDraft.resetReasoningProgress,
+    handleQueuedFollowupAdmitted() {
+      return beginNewProgressTurn({ force: true });
     },
-    async cleanup() {
+    flush,
+    async cleanup({ failed = false }: { failed?: boolean } = {}) {
       try {
+        progressNarratorLifecycle?.stopTurn();
         progressDraft.cancel();
-        if (!finalReplyDelivered) {
-          await draftStream?.discardPending();
-        }
-        if (!finalizedViaPreviewMessage && draftStream?.messageId()) {
-          await draftStream.clear();
-        }
+        await lifecycle.cleanup({ failed });
+        await draftStream?.cleanupPendingMessages();
       } catch (err) {
         params.log(`discord: draft cleanup failed: ${String(err)}`);
       }

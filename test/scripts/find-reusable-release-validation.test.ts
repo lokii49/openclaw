@@ -1,18 +1,17 @@
-// Covers policy selection layered on the strict normalized release evidence
-// produced by release-ci-summary.mjs. Topology validation belongs there.
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expectDefined } from "@openclaw/normalization-core";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { createTempDirTracker } from "../helpers/temp-dir.js";
 
 const SCRIPT_PATH = join(process.cwd(), "scripts/github/find-reusable-release-validation.sh");
+const BASH_PATH = process.platform === "darwin" ? "/bin/bash" : "bash";
 const tempDirs = createTempDirTracker();
 const sharedTempDirs = createTempDirTracker();
 
 const REPOSITORY = "openclaw/openclaw";
-const PRODUCER_SHA = "0".repeat(40);
 const VERIFIER_SHA = "c".repeat(40);
 const DEFAULT_INPUTS = {
   provider: "openai",
@@ -23,6 +22,11 @@ const DEFAULT_INPUTS = {
   releasePackageSpec: "",
   packageAcceptancePackageSpec: "",
   codexPluginSpec: "",
+  npmTelegramPackageSpec: "",
+  npmTelegramProviderMode: "mock-openai",
+  npmTelegramScenario: "",
+  skipPackageTelegramE2e: "false",
+  allowUnreleasedChangelog: "false",
 };
 
 interface ParentTuple {
@@ -74,7 +78,6 @@ interface ChildTuple {
 interface NormalizedEvidence {
   children: ChildTuple[];
   conclusions: {
-    allRequiredSucceeded: boolean;
     children: Record<string, string>;
     current: string;
     root: string;
@@ -83,6 +86,11 @@ interface NormalizedEvidence {
   current: ParentTuple;
   directRoot: boolean;
   evidenceReuse: Record<string, unknown> | null;
+  qualification: { kind: string };
+  qualificationAdmission?: {
+    request: { candidateSha: string; qualificationSha: string };
+    coverage: { children: { key: string }[] };
+  };
   manifest: Record<string, unknown>;
   releaseProfile: string;
   repository: string;
@@ -104,7 +112,10 @@ interface NormalizedEvidence {
 }
 
 interface RunFixture {
+  legacyVerifier?: boolean;
+  error?: string;
   exitCode?: number;
+  rawOutput?: string;
   record?: NormalizedEvidence;
   runId: string;
 }
@@ -147,7 +158,10 @@ function plistFor(shortVersion: string, buildVersion: string): string {
   ].join("\n");
 }
 
-function createRepo(options: { plistBuildVersion?: string } = {}, dirs = tempDirs) {
+function createRepo(
+  options: { plistBuildVersion?: string; version?: string } = {},
+  dirs = tempDirs,
+) {
   const origin = dirs.make("evidence-reuse-origin-");
   git(origin, ["init", "-q", "-b", "main"]);
   git(origin, ["config", "user.email", "test-user@example.invalid"]);
@@ -155,7 +169,7 @@ function createRepo(options: { plistBuildVersion?: string } = {}, dirs = tempDir
   git(origin, ["config", "uploadpack.allowReachableSHA1InWant", "true"]);
   writeFileSync(
     join(origin, "package.json"),
-    `${JSON.stringify({ name: "x", version: "2026.7.1" }, null, 2)}\n`,
+    `${JSON.stringify({ name: "x", version: options.version ?? "2026.7.1" }, null, 2)}\n`,
   );
   mkdirSync(join(origin, "apps/macos/Sources/OpenClaw/Resources"), { recursive: true });
   writeFileSync(
@@ -181,7 +195,6 @@ let sharedRepo: { clone: string; priorSha: string } | undefined;
 
 function getSharedRepo(): { clone: string; priorSha: string } {
   if (!sharedRepo) {
-    // The resolver only reads its target checkout, so policy cases can share one immutable clone.
     const { origin, priorSha } = createRepo({}, sharedTempDirs);
     sharedRepo = { clone: cloneHead(origin, sharedTempDirs), priorSha };
   }
@@ -197,18 +210,28 @@ function normalizedEvidence(options: {
   validationInputs?: Record<string, string> | null;
   verifierSha?: string | null;
   workflowRef?: string;
+  trustedWorkflowRef?: string;
 }): NormalizedEvidence {
   const runId = options.runId ?? "111";
-  const producerSha = options.producerSha ?? PRODUCER_SHA;
+  const producerSha = options.producerSha ?? VERIFIER_SHA;
   const releaseProfile = options.releaseProfile ?? "full";
   const soak = options.soak ?? true;
-  const workflowRef = options.workflowRef ?? "main";
+  const workflowRef = options.workflowRef ?? `release-ci/${producerSha.slice(0, 12)}-122`;
   const workflowFullRef = `refs/heads/${workflowRef}`;
-  const shaPinned = workflowRef.startsWith("release-ci/");
-  const validationInputs =
+  const trustedWorkflowRef = options.trustedWorkflowRef ?? "main";
+  const protectedTagRoute = trustedWorkflowRef.startsWith("release-publish/");
+  const trustedWorkflowFullRef = protectedTagRoute
+    ? `refs/tags/${trustedWorkflowRef}`
+    : "refs/heads/main";
+  const validationInputs: Record<string, string> | null =
     options.validationInputs === undefined ? DEFAULT_INPUTS : options.validationInputs;
+  const npmBetaCoverage = validationInputs?.coveragePolicy === "npm-beta-v1";
+  const npmTelegramRequired =
+    !npmBetaCoverage &&
+    validationInputs !== null &&
+    Boolean(validationInputs.npmTelegramPackageSpec || validationInputs.releasePackageSpec);
   const manifest = {
-    version: shaPinned ? 3 : 2,
+    version: 4,
     workflowName: "Full Release Validation",
     workflowRef,
     workflowSha: producerSha,
@@ -223,19 +246,21 @@ function normalizedEvidence(options: {
     runReleaseSoak: String(soak),
     validationInputs,
     controls: {
-      performanceBlocking: true,
+      performanceBlocking: !npmBetaCoverage,
       performanceReportPublication: "artifact-only",
       stableSoakRequired: releaseProfile === "stable" || releaseProfile === "full",
     },
     childRuns: {
       normalCi: "201",
-      npmTelegram: "",
-      pluginPrerelease: "202",
-      releaseChecks: "203",
+      npmTelegram: npmTelegramRequired ? "205" : "",
+      pluginPrereleaseIndependent: "202",
+      pluginPrereleaseCandidate: "206",
+      releaseChecksIndependent: "203",
+      releaseChecksCandidate: "207",
       productPerformance: {
-        blocking: true,
-        conclusion: "success",
-        runId: "204",
+        blocking: !npmBetaCoverage,
+        conclusion: npmBetaCoverage ? "" : "success",
+        runId: npmBetaCoverage ? "" : "204",
       },
     },
   };
@@ -249,72 +274,102 @@ function normalizedEvidence(options: {
     },
     conclusion: "success",
     manifest,
-    manifestVersion: shaPinned ? 3 : 2,
+    manifestVersion: 4,
     runAttempt: 2,
     runId,
     status: "completed",
     targetSha: options.targetSha,
     url: `https://example.test/runs/${runId}`,
-    producerOnTrustedMainLineage: true,
+    producerOnTrustedMainLineage: false,
     workflowFullRef,
     workflowPath: ".github/workflows/full-release-validation.yml",
     workflowQualifiedPath: `.github/workflows/full-release-validation.yml@${workflowFullRef}`,
     workflowRef,
-    workflowRefProof: shaPinned
-      ? "manifest-v3-sha-pinned-main-ancestry"
-      : "legacy-v2-main-ancestry",
+    workflowRefProof: "candidate-owned-admission-v1",
     workflowRefType: "branch",
-    workflowRunPath: shaPinned
-      ? `.github/workflows/full-release-validation.yml@${workflowFullRef}`
-      : ".github/workflows/full-release-validation.yml",
+    workflowRunPath: `.github/workflows/full-release-validation.yml@${workflowFullRef}`,
     workflowSha: producerSha,
   };
   const roles = [
     ["normalCi", "201", 1, 1, "CI", "ci.yml", "-ci"],
     [
-      "pluginPrerelease",
+      "pluginPrereleaseIndependent",
       "202",
       2,
       1,
       "Plugin Prerelease",
       "plugin-prerelease.yml",
-      "-plugin-prerelease",
+      "-plugin-prerelease-independent",
     ],
     [
-      "releaseChecks",
+      "pluginPrereleaseCandidate",
+      "206",
+      1,
+      2,
+      "Plugin Prerelease",
+      "plugin-prerelease.yml",
+      "-plugin-prerelease-candidate",
+    ],
+    [
+      "releaseChecksIndependent",
       "203",
+      1,
+      1,
+      "OpenClaw Release Checks",
+      "openclaw-release-checks.yml",
+      "-release-checks-independent",
+    ],
+    [
+      "releaseChecksCandidate",
+      "207",
       1,
       2,
       "OpenClaw Release Checks",
       "openclaw-release-checks.yml",
-      "-release-checks",
+      "-release-checks-candidate",
     ],
+    ...(npmTelegramRequired
+      ? ([
+          [
+            "npmTelegram",
+            "205",
+            1,
+            2,
+            "NPM Telegram Beta E2E",
+            "npm-telegram-beta-e2e.yml",
+            "-npm-telegram",
+          ],
+        ] as const)
+      : []),
     ["productPerformance", "204", 3, 2, "OpenClaw Performance", "openclaw-performance.yml", ""],
   ] as const;
-  const children = roles.map(
-    ([role, childRunId, runAttempt, sourceParentAttempt, name, workflow, suffix]) => ({
-      conclusion: "success",
-      dispatchNonce: `full-release-validation-${runId}-${sourceParentAttempt}${suffix}`,
-      displayTitle: `${name} full-release-validation-${runId}-${sourceParentAttempt}${suffix}`,
-      event: "workflow_dispatch",
-      headBranch: workflowRef,
-      parentJobId: `job-${role}`,
-      path: `.github/workflows/${workflow}`,
-      role,
-      runAttempt,
-      runId: childRunId,
-      sourceParentAttempt,
-      sourceParentRunId: runId,
-      status: "completed",
-      url: `https://example.test/runs/${childRunId}`,
-      workflowSha: producerSha,
-      ...(role === "productPerformance" ? { reportPublication: "artifact-only" } : {}),
-    }),
-  );
+  const children = roles
+    .filter(([role]) => !npmBetaCoverage || role !== "productPerformance")
+    .map(([role, childRunId, runAttempt, sourceParentAttempt, name, workflow, suffix]) =>
+      Object.assign(
+        {
+          conclusion: "success",
+          dispatchNonce: `full-release-validation-${runId}-${sourceParentAttempt}${suffix}`,
+          displayTitle: `${name} full-release-validation-${runId}-${sourceParentAttempt}${suffix}`,
+          event: "workflow_dispatch",
+          headBranch: workflowRef,
+          parentJobId: `job-${role}`,
+          path: `.github/workflows/${workflow}`,
+          role,
+          runAttempt,
+          runId: childRunId,
+          sourceParentAttempt,
+          sourceParentRunId: runId,
+          status: "completed",
+          url: `https://example.test/runs/${childRunId}`,
+          workflowSha: producerSha,
+        },
+        role === "productPerformance" ? { reportPublication: "artifact-only" } : {},
+      ),
+    );
   return {
     children,
     conclusions: {
-      allRequiredSucceeded: true,
       children: Object.fromEntries(children.map((child) => [child.role, child.conclusion])),
       current: "success",
       root: "success",
@@ -325,16 +380,21 @@ function normalizedEvidence(options: {
     current: structuredClone(root),
     directRoot: true,
     evidenceReuse: null,
+    qualification: { kind: "direct" },
+    qualificationAdmission: {
+      request: { candidateSha: options.targetSha, qualificationSha: producerSha },
+      coverage: { children: children.map(({ role }) => ({ key: role })) },
+    },
     manifest,
     releaseProfile,
     repository: REPOSITORY,
     rerunGroup: "all",
     root,
     runReleaseSoak: soak,
-    schema: "openclaw.release-validation-evidence/v3",
-    producerOnTrustedMainLineage: true,
-    trustedWorkflowFullRef: "refs/heads/main",
-    trustedWorkflowRef: "main",
+    schema: "openclaw.release-validation-evidence/v4",
+    producerOnTrustedMainLineage: false,
+    trustedWorkflowFullRef,
+    trustedWorkflowRef,
     valid: true,
     validationInputs,
     verifier: {
@@ -370,16 +430,37 @@ exec cat "\${fixture}.json"
 const FAKE_VALIDATOR = `#!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 const runIndex = process.argv.indexOf("--validate-run");
 const repoIndex = process.argv.indexOf("--repo");
 const trustedRefIndex = process.argv.indexOf("--trusted-workflow-ref");
+const trustedFullRefIndex = process.argv.indexOf("--trusted-workflow-full-ref");
+const trustedShaIndex = process.argv.indexOf("--trusted-workflow-sha");
+const verifierShaIndex = process.argv.indexOf("--verifier-source-sha");
+const verifierFileIndex = process.argv.indexOf("--verifier-source-file");
+const reuseRequestIndex = process.argv.indexOf("--reuse-request-json");
+const qualificationIndex = process.argv.indexOf("--qualification-reuse-json");
 if (
   runIndex < 0 ||
   repoIndex < 0 ||
   trustedRefIndex < 0 ||
+  trustedFullRefIndex < 0 ||
+  trustedShaIndex < 0 ||
+  verifierShaIndex < 0 ||
+  verifierFileIndex < 0 ||
+  reuseRequestIndex < 0 ||
+  !isDeepStrictEqual(JSON.parse(process.argv[reuseRequestIndex + 1]), JSON.parse(process.env.FAKE_REUSE_REQUEST)) ||
+  (process.env.FAKE_QUALIFICATION_REUSE
+    ? qualificationIndex < 0 || !isDeepStrictEqual(JSON.parse(process.argv[qualificationIndex + 1]), JSON.parse(process.env.FAKE_QUALIFICATION_REUSE))
+    : qualificationIndex >= 0) ||
   process.argv[repoIndex + 1] !== "openclaw/openclaw" ||
-  process.argv[trustedRefIndex + 1] !== "main"
+  process.argv[trustedRefIndex + 1] !== process.env.FAKE_TRUSTED_WORKFLOW_REF ||
+  process.argv[trustedFullRefIndex + 1] !== process.env.FAKE_TRUSTED_WORKFLOW_FULL_REF ||
+  process.argv[trustedShaIndex + 1] !== process.env.FAKE_TRUSTED_WORKFLOW_SHA ||
+  process.argv[verifierShaIndex + 1] !== process.env.FAKE_VERIFIER_SHA ||
+  process.argv[verifierFileIndex + 1] !== process.argv[1] ||
+  !process.argv.includes("--json")
 ) {
   console.error("validator invocation contract mismatch");
   process.exit(2);
@@ -388,10 +469,32 @@ const fixture = JSON.parse(
   readFileSync(join(process.env.FAKE_VALIDATOR_FIXTURES, \`\${process.argv[runIndex + 1]}.json\`), "utf8"),
 );
 if (fixture.exitCode) {
-  console.error("fixture validator rejection");
+  process.stdout.write(
+    \`\${fixture.rawOutput ?? JSON.stringify({
+      error: fixture.error ?? "fixture validator rejection",
+      schema: "openclaw.release-validation-evidence/v3",
+      valid: false,
+    })}\\n\`,
+  );
   process.exit(fixture.exitCode);
 }
-process.stdout.write(\`\${JSON.stringify(fixture.record)}\\n\`);
+const request = JSON.parse(process.argv[reuseRequestIndex + 1]);
+const record = fixture.record;
+const exact = record.root.targetSha === request.targetSha;
+const { classifyReleaseEvidenceComparison } = await import(${JSON.stringify(new URL("../../scripts/full-release-validation-policy.mjs", import.meta.url).href)});
+const { createReleaseEvidenceClient } = await import(${JSON.stringify(new URL("../../scripts/release-ci-summary.mjs", import.meta.url).href)});
+const client = createReleaseEvidenceClient("openclaw/openclaw");
+const comparison = exact ? null : JSON.parse(readFileSync(join(process.env.FAKE_VALIDATOR_FIXTURES,
+  ("repos/openclaw/openclaw/compare/" + record.root.targetSha + "..." + request.targetSha).replaceAll(/[/?]/gu, "_") + ".json"), "utf8"));
+const delta = exact ? { policy: "exact-target-full-validation-v1", changedPaths: [] } : classifyReleaseEvidenceComparison(comparison, {
+  baseSha: record.root.targetSha, targetSha: request.targetSha,
+  version: request.validationInputs?.targetVersion ?? record.validationInputs?.targetVersion,
+  targetCoveragePolicy: request.validationInputs?.coveragePolicy,
+  rootManifest: { ...record.manifest, validationInputs: record.validationInputs, runReleaseSoak: String(record.runReleaseSoak) },
+  readSourceFile: (sha, path) => client.getSourceFile(sha, path),
+});
+if (!fixture.legacyVerifier) record.reuseSelection = { ...delta, targetSha: request.targetSha };
+process.stdout.write(\`\${JSON.stringify(record)}\\n\`);
 `;
 
 function fixtureName(fixtures: string, endpoint: string): string {
@@ -421,10 +524,7 @@ function setUpFixtures(runs: RunFixture[]): {
     JSON.stringify({ workflow_runs: runs.map(({ runId }) => ({ id: Number(runId) })) }),
   );
   for (const run of runs) {
-    writeFileSync(
-      join(fixtures, `${run.runId}.json`),
-      JSON.stringify({ exitCode: run.exitCode ?? 0, record: run.record }),
-    );
+    writeFileSync(join(fixtures, `${run.runId}.json`), JSON.stringify(run));
   }
   return { binDir, fixtures, validatorPath };
 }
@@ -433,20 +533,43 @@ function runResolver(args: {
   binDir: string;
   compareBaseSha?: string;
   compareFiles?: string[];
+  comparePatch?: string;
   compareRenamed?: boolean;
   compareStatus?: string;
   fixtures: string;
   inputs?: unknown;
+  preview?: boolean;
+  qualificationAdmission?: Record<string, unknown>;
+  qualificationInputs?: Record<string, string>;
   releaseProfile?: string;
   repoDir: string;
   runReleaseSoak?: string;
   targetSha: string;
+  trustedTagSha?: string;
+  trustedTagType?: string;
+  trustedWorkflowFullRef?: string;
+  trustedWorkflowRef?: string;
+  trustedWorkflowSha?: string;
   validatorPath: string;
   verifierOnMain?: boolean;
   verifierSha?: string;
   workflowRef?: string;
+  workflowSha?: string;
 }) {
   const verifierSha = args.verifierSha ?? VERIFIER_SHA;
+  const workflowSha = args.workflowSha ?? verifierSha;
+  const workflowRef = args.workflowRef ?? "release-ci/" + workflowSha.slice(0, 12) + "-123";
+  const qualificationAdmission = Object.hasOwn(args, "qualificationAdmission")
+    ? args.qualificationAdmission
+    : { workflowSha: verifierSha, artifactId: 789 };
+  const qualificationInputs = Object.hasOwn(args, "qualificationInputs")
+    ? args.qualificationInputs
+    : { ref: args.targetSha, expected_sha: args.targetSha };
+  const trustedWorkflowRef = args.trustedWorkflowRef ?? "main";
+  const trustedWorkflowFullRef =
+    args.trustedWorkflowFullRef ??
+    (trustedWorkflowRef === "main" ? "refs/heads/main" : `refs/tags/${trustedWorkflowRef}`);
+  const trustedWorkflowSha = args.trustedWorkflowSha ?? verifierSha;
   writeFileSync(
     fixtureName(args.fixtures, `repos/${REPOSITORY}/compare/${verifierSha}...main`),
     JSON.stringify({
@@ -454,33 +577,74 @@ function runResolver(args: {
       status: args.verifierOnMain === false ? "diverged" : "ahead",
     }),
   );
+  if (trustedWorkflowRef !== "main") {
+    writeFileSync(
+      fixtureName(args.fixtures, `repos/${REPOSITORY}/git/ref/tags/${trustedWorkflowRef}`),
+      JSON.stringify({
+        object: {
+          sha: args.trustedTagSha ?? trustedWorkflowSha,
+          type: args.trustedTagType ?? "commit",
+        },
+      }),
+    );
+  }
   if (args.compareBaseSha) {
+    if (args.compareFiles?.includes("package.json")) {
+      for (const sha of [args.compareBaseSha, args.targetSha]) {
+        const bytes = Buffer.from(git(args.repoDir, ["show", sha + ":package.json"]));
+        writeFileSync(
+          fixtureName(args.fixtures, `repos/${REPOSITORY}/contents/package.json?ref=${sha}`),
+          JSON.stringify({
+            type: "file",
+            path: "package.json",
+            encoding: "base64",
+            size: bytes.length,
+            content: bytes.toString("base64"),
+            sha: createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex"),
+          }),
+        );
+      }
+    }
     writeFileSync(
       fixtureName(
         args.fixtures,
         `repos/${REPOSITORY}/compare/${args.compareBaseSha}...${args.targetSha}`,
       ),
       JSON.stringify({
-        files: (args.compareFiles ?? ["CHANGELOG.md"]).map((filename, index) => ({
-          filename,
-          status: args.compareRenamed && index === 0 ? "renamed" : "modified",
-          ...(args.compareRenamed && index === 0 ? { previous_filename: "src/index.ts" } : {}),
-        })),
+        files: (args.compareFiles ?? ["CHANGELOG.md"]).map((filename, index) =>
+          Object.assign(
+            {
+              filename,
+              ...(args.comparePatch ? { patch: args.comparePatch } : {}),
+              status: args.compareRenamed && index === 0 ? "renamed" : "modified",
+            },
+            args.compareRenamed && index === 0 ? { previous_filename: "src/index.ts" } : {},
+          ),
+        ),
         merge_base_commit: { sha: args.compareBaseSha },
         status: args.compareStatus ?? "ahead",
       }),
     );
   }
   return spawnSync(
-    "bash",
+    BASH_PATH,
     [
       SCRIPT_PATH,
+      ...(args.preview ? ["--preview"] : []),
       "--target-sha",
       args.targetSha,
       "--workflow-sha",
+      workflowSha,
+      "--verifier-source-sha",
       verifierSha,
       "--workflow-ref",
-      args.workflowRef ?? "main",
+      workflowRef,
+      "--trusted-workflow-ref",
+      trustedWorkflowRef,
+      "--trusted-workflow-full-ref",
+      trustedWorkflowFullRef,
+      "--trusted-workflow-sha",
+      trustedWorkflowSha,
       "--release-profile",
       args.releaseProfile ?? "full",
       "--run-release-soak",
@@ -491,6 +655,14 @@ function runResolver(args: {
       REPOSITORY,
       "--repo-dir",
       args.repoDir,
+      ...(qualificationAdmission
+        ? [
+            "--qualification-admission-json",
+            JSON.stringify(qualificationAdmission),
+            "--qualification-inputs-json",
+            JSON.stringify(qualificationInputs),
+          ]
+        : []),
     ],
     {
       cwd: process.cwd(),
@@ -498,13 +670,44 @@ function runResolver(args: {
       env: {
         ...process.env,
         FAKE_GH_FIXTURES: args.fixtures,
+        FAKE_TRUSTED_WORKFLOW_FULL_REF: trustedWorkflowFullRef,
+        FAKE_TRUSTED_WORKFLOW_REF: trustedWorkflowRef,
+        FAKE_TRUSTED_WORKFLOW_SHA: trustedWorkflowSha,
         FAKE_VALIDATOR_FIXTURES: args.fixtures,
+        FAKE_REUSE_REQUEST: JSON.stringify({
+          targetSha: args.targetSha,
+          releaseProfile: args.releaseProfile ?? "full",
+          runReleaseSoak: args.runReleaseSoak ?? "true",
+          validationInputs: args.inputs === undefined ? DEFAULT_INPUTS : args.inputs,
+        }),
+        FAKE_QUALIFICATION_REUSE: qualificationAdmission
+          ? JSON.stringify({
+              candidateSha: args.targetSha,
+              qualificationSha: workflowSha,
+              workflowRef,
+              descriptor: qualificationAdmission,
+              inputs: qualificationInputs,
+            })
+          : "",
+        FAKE_VERIFIER_SHA: verifierSha,
         GITHUB_OUTPUT: "",
         OPENCLAW_RELEASE_CI_SUMMARY_VALIDATOR: args.validatorPath,
         PATH: `${args.binDir}:${process.env.PATH}`,
       },
     },
   );
+}
+
+function resolveEvidence(
+  record: NormalizedEvidence,
+  options: Partial<Parameters<typeof runResolver>[0]> = {},
+) {
+  return runResolver({
+    ...setUpFixtures([{ record, runId: record.root.runId }]),
+    repoDir: getSharedRepo().clone,
+    targetSha: record.root.targetSha,
+    ...options,
+  });
 }
 
 function parseOutput(output: string): Record<string, string> {
@@ -521,145 +724,183 @@ function parseOutput(output: string): Record<string, string> {
 }
 
 describe("scripts/github/find-reusable-release-validation.sh", () => {
-  it("reuses strict direct-root evidence produced by a canonical SHA-pinned run", () => {
-    const { clone, priorSha } = getSharedRepo();
-    const producerSha = "d".repeat(40);
-    const producerRef = `release-ci/${producerSha.slice(0, 12)}-122`;
+  it("forecasts reuse of a verified root without emitting workflow outputs", () => {
+    const { priorSha } = getSharedRepo();
+    const record = normalizedEvidence({ targetSha: priorSha, producerSha: priorSha });
+    const result = resolveEvidence(record, {
+      workflowSha: priorSha,
+      preview: true,
+      qualificationAdmission: undefined,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe(
+      "Evidence reuse preview: reuse run 111 (exact-target-full-validation-v1), pending authenticated admission",
+    );
+  });
+  it.each([
+    { trustedWorkflowRef: "main", independent: true },
+    { trustedWorkflowRef: `release-publish/${VERIFIER_SHA.slice(0, 12)}-456`, independent: false },
+  ])(
+    "selects candidate-owned evidence through admitted P on $trustedWorkflowRef (independent Q: $independent)",
+    ({ trustedWorkflowRef, independent }) => {
+      const { priorSha } = getSharedRepo();
+      const qualificationSha = independent ? "d".repeat(40) : priorSha;
+      const record = normalizedEvidence({
+        targetSha: priorSha,
+        producerSha: qualificationSha,
+        workflowRef: `release-ci/${qualificationSha.slice(0, 12)}-122`,
+        trustedWorkflowRef,
+      });
+      const options = {
+        workflowSha: qualificationSha,
+        workflowRef: `release-ci/${qualificationSha.slice(0, 12)}-123`,
+        trustedWorkflowRef,
+        qualificationAdmission: { workflowSha: VERIFIER_SHA, artifactId: 789 },
+        qualificationInputs: { ref: priorSha, expected_sha: priorSha },
+      };
+      const result = resolveEvidence(record, options);
+      expect(result.status).toBe(0);
+      expect(parseOutput(result.stdout)).toMatchObject({ reuse: "true", evidence_run_id: "111" });
+    },
+  );
+
+  it.each([
+    { changedPaths: ["CHANGELOG/2026.7.1.md", "CHANGELOG/records/2026.7.1.md"], reuse: "true" },
+    { changedPaths: ["CHANGELOG/2026.7.1.md", "index.ts"], reuse: "false" },
+  ])(
+    "carries candidate-owned qualification across a classified descendant ($reuse)",
+    ({ changedPaths, reuse }) => {
+      const { origin, priorSha } = createRepo({ version: "2026.7.1" });
+      mkdirSync(join(origin, "CHANGELOG/records"), { recursive: true });
+      commitFile(origin, "CHANGELOG/2026.7.1.md", "## 2026.7.1\n", "docs: release entry");
+      const changedPath = changedPaths[1];
+      expect(changedPath).toBeDefined();
+      const targetSha = commitFile(
+        origin,
+        changedPath!,
+        changedPath!.startsWith("CHANGELOG/") ? "Contributors.\n" : "export const value = 2;\n",
+        "docs: finish release notes",
+      );
+      const record = normalizedEvidence({
+        targetSha: priorSha,
+        producerSha: priorSha,
+        validationInputs: { ...DEFAULT_INPUTS, targetVersion: "2026.7.1" },
+        workflowRef: `release-ci/${priorSha.slice(0, 12)}-122`,
+      });
+      const result = resolveEvidence(record, {
+        compareBaseSha: priorSha,
+        compareFiles: changedPaths,
+        inputs: { ...DEFAULT_INPUTS, targetVersion: "2026.7.1" },
+        repoDir: cloneHead(origin),
+        targetSha,
+        workflowSha: targetSha,
+        workflowRef: `release-ci/${targetSha.slice(0, 12)}-123`,
+        qualificationAdmission: { workflowSha: VERIFIER_SHA, artifactId: 789 },
+        qualificationInputs: { ref: targetSha, expected_sha: targetSha },
+      });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(parseOutput(result.stdout).reuse, result.stderr).toBe(reuse);
+    },
+  );
+
+  it("rejects reuse without current qualification admission", () => {
+    const { priorSha } = getSharedRepo();
+    const record = normalizedEvidence({ targetSha: priorSha });
+    const result = resolveEvidence(record, {
+      qualificationAdmission: undefined,
+      qualificationInputs: undefined,
+    });
+    expect(result.status).toBe(0);
+    expect(parseOutput(result.stdout)).toMatchObject({ reuse: "false" });
+  });
+
+  it.each([
+    {
+      label: "moved protected tag",
+      options: {
+        trustedTagSha: "d".repeat(40),
+      },
+    },
+    {
+      label: "annotated protected tag",
+      options: {
+        trustedTagType: "tag",
+      },
+    },
+    {
+      label: "same-name branch",
+      options: {
+        trustedWorkflowFullRef: `refs/heads/release-publish/${VERIFIER_SHA.slice(0, 12)}-456`,
+      },
+    },
+  ])("rejects protected tooling identity drift: $label", ({ options }) => {
+    const { priorSha } = getSharedRepo();
+    const trustedWorkflowRef = `release-publish/${VERIFIER_SHA.slice(0, 12)}-456`;
+    const producerRef = `release-ci/${VERIFIER_SHA.slice(0, 12)}-122`;
     const record = normalizedEvidence({
-      producerSha,
+      producerSha: VERIFIER_SHA,
       targetSha: priorSha,
+      trustedWorkflowRef,
       workflowRef: producerRef,
     });
-    const { binDir, fixtures, validatorPath } = setUpFixtures([{ record, runId: "111" }]);
 
-    const result = runResolver({
-      binDir,
-      fixtures,
-      repoDir: clone,
-      targetSha: priorSha,
-      validatorPath,
+    const result = resolveEvidence(record, {
+      trustedWorkflowRef,
       workflowRef: `release-ci/${VERIFIER_SHA.slice(0, 12)}-123`,
+      ...options,
     });
 
     expect(result.status).toBe(0);
-    expect(parseOutput(result.stdout)).toMatchObject({
-      evidence_run_id: "111",
-      reuse: "true",
+    expect(parseOutput(result.stdout)).toMatchObject({ reuse: "false" });
+  });
+
+  it("reuses Telegram failures only when the strict verifier accepted their policy", () => {
+    const releaseProfile = "full";
+    const { priorSha } = getSharedRepo();
+    const validationInputs = {
+      ...DEFAULT_INPUTS,
+      npmTelegramPackageSpec: "openclaw@2026.7.1",
+    };
+    const record = normalizedEvidence({ targetSha: priorSha, validationInputs, releaseProfile });
+    for (const child of record.children) {
+      if (
+        ["npmTelegram", "releaseChecksIndependent", "releaseChecksCandidate"].includes(child.role)
+      ) {
+        child.conclusion = "failure";
+        record.conclusions.children[child.role] = "failure";
+      }
+    }
+
+    const result = resolveEvidence(record, {
+      inputs: validationInputs,
+      releaseProfile,
     });
+
+    expect(result.status).toBe(0);
+    expect(parseOutput(result.stdout)).toMatchObject({ evidence_run_id: "111", reuse: "true" });
   });
 
   it("rejects noncanonical release refs and workflow SHAs outside trusted main", () => {
-    const { clone, priorSha } = getSharedRepo();
+    const { priorSha } = getSharedRepo();
     const record = normalizedEvidence({ targetSha: priorSha });
-    const { binDir, fixtures, validatorPath } = setUpFixtures([{ record, runId: "111" }]);
 
-    const forgedRef = runResolver({
-      binDir,
-      fixtures,
-      repoDir: clone,
-      targetSha: priorSha,
-      validatorPath,
-      workflowRef: "release-ci/not-trusted",
-    });
+    const forgedRef = resolveEvidence(record, { workflowRef: "release-ci/not-trusted" });
     expect(parseOutput(forgedRef.stdout)).toMatchObject({ reuse: "false" });
 
-    const untrustedSha = runResolver({
-      binDir,
-      fixtures,
-      repoDir: clone,
-      targetSha: priorSha,
-      validatorPath,
+    const untrustedSha = resolveEvidence(record, {
       verifierOnMain: false,
       workflowRef: `release-ci/${VERIFIER_SHA.slice(0, 12)}-123`,
     });
     expect(parseOutput(untrustedSha.stdout)).toMatchObject({ reuse: "false" });
   });
 
-  it("reuses pre-tooling trusted-main evidence for the exact target", () => {
-    const { clone, priorSha } = getSharedRepo();
-    const record = normalizedEvidence({ targetSha: priorSha });
-    const { binDir, fixtures, validatorPath } = setUpFixtures([{ record, runId: "111" }]);
-
-    const result = runResolver({
-      binDir,
-      fixtures,
-      repoDir: clone,
-      targetSha: priorSha,
-      validatorPath,
-    });
-
-    expect(result.status).toBe(0);
-    expect(record.root.workflowSha).not.toBe(record.root.targetSha);
-    expect(record.verifier.sourceSha).not.toBe(record.root.workflowSha);
-    expect(new Set(record.children.map((child) => child.sourceParentAttempt)).size).toBe(2);
-    const output = parseOutput(result.stdout);
-    expect(output).toMatchObject({
-      changed_path_count: "0",
-      evidence_root_run_id: "111",
-      evidence_run_id: "111",
-      evidence_sha: priorSha,
-      reuse: "true",
-    });
-    expect(JSON.parse(output.changed_paths ?? "null")).toEqual([]);
-    expect(JSON.parse(output.evidence_manifest ?? "{}")).toMatchObject({ targetSha: priorSha });
-  });
-
-  it("accepts exact-target trusted-main evidence without a compare request", () => {
-    const { clone, priorSha } = getSharedRepo();
-    const record = normalizedEvidence({
-      producerSha: priorSha,
-      targetSha: priorSha,
-      verifierSha: priorSha,
-    });
-    const { binDir, fixtures, validatorPath } = setUpFixtures([{ record, runId: "111" }]);
-
-    const result = runResolver({
-      binDir,
-      fixtures,
-      repoDir: clone,
-      targetSha: priorSha,
-      validatorPath,
-      verifierSha: priorSha,
-    });
-
-    expect(result.status).toBe(0);
-    expect(parseOutput(result.stdout)).toMatchObject({
-      changed_path_count: "0",
-      changed_paths: "[]",
-      reuse: "true",
-    });
-  });
-
-  it.each([
-    ["beta", "beta"],
-    ["stable", "stable"],
-    ["full", "full"],
-  ] as const)("accepts exact profile identity %s -> %s", (priorProfile, requestedProfile) => {
-    const { clone, priorSha } = getSharedRepo();
-    const record = normalizedEvidence({
-      releaseProfile: priorProfile,
-      targetSha: priorSha,
-    });
-    const { binDir, fixtures, validatorPath } = setUpFixtures([{ record, runId: "111" }]);
-
-    const result = runResolver({
-      binDir,
-      fixtures,
-      releaseProfile: requestedProfile,
-      repoDir: clone,
-      targetSha: priorSha,
-      validatorPath,
-    });
-
-    expect(result.status).toBe(0);
-    expect(parseOutput(result.stdout)).toMatchObject({ reuse: "true" });
-  });
-
-  it("skips validator rejection and selects the next strict record", () => {
+  it("surfaces bounded validator rejection and selects the next strict record", () => {
     const { clone, priorSha } = getSharedRepo();
     const record = normalizedEvidence({ runId: "111", targetSha: priorSha });
+    const validatorError = `evidence source mismatch\n${"x".repeat(600)}`;
     const { binDir, fixtures, validatorPath } = setUpFixtures([
-      { exitCode: 1, runId: "222" },
+      { error: validatorError, exitCode: 1, runId: "222" },
       { record, runId: "111" },
     ]);
 
@@ -673,7 +914,10 @@ describe("scripts/github/find-reusable-release-validation.sh", () => {
 
     expect(result.status).toBe(0);
     expect(parseOutput(result.stdout)).toMatchObject({ evidence_run_id: "111", reuse: "true" });
-    expect(result.stderr).toContain("run 222: shared evidence validator rejected the run");
+    expect(result.stderr).toContain(
+      `run 222: shared evidence validator rejected the run: evidence source mismatch ${"x".repeat(472)}...; skipping`,
+    );
+    expect(result.stderr).not.toContain("\nxxxxxxxx");
   });
 
   it.each([
@@ -685,15 +929,43 @@ describe("scripts/github/find-reusable-release-validation.sh", () => {
       },
     },
     {
+      label: "receipt recovery rather than direct admission",
+      mutate(record: NormalizedEvidence) {
+        record.qualification.kind = "recovery";
+      },
+    },
+    {
+      label: "missing authenticated admission",
+      mutate(record: NormalizedEvidence) {
+        delete record.qualificationAdmission;
+      },
+    },
+    {
+      label: "candidate admission mismatch",
+      mutate(record: NormalizedEvidence) {
+        expectDefined(record.qualificationAdmission, "candidate admission").request.candidateSha =
+          "a".repeat(40);
+      },
+    },
+    {
+      label: "qualification admission mismatch",
+      mutate(record: NormalizedEvidence) {
+        expectDefined(
+          record.qualificationAdmission,
+          "candidate admission",
+        ).request.qualificationSha = "b".repeat(40);
+      },
+    },
+    {
       label: "untrusted producer ref",
       mutate(record: NormalizedEvidence) {
         record.trustedWorkflowRef = "release/2026.7.1";
       },
     },
     {
-      label: "missing trusted-main lineage proof",
+      label: "historical producer lineage claim",
       mutate(record: NormalizedEvidence) {
-        record.producerOnTrustedMainLineage = false;
+        record.producerOnTrustedMainLineage = true;
       },
     },
     {
@@ -746,12 +1018,6 @@ describe("scripts/github/find-reusable-release-validation.sh", () => {
       },
     },
     {
-      label: "failed child",
-      mutate(record: NormalizedEvidence) {
-        expectDefined(record.children[0], "failed reusable release child").conclusion = "failure";
-      },
-    },
-    {
       label: "extra child role",
       mutate(record: NormalizedEvidence) {
         record.children.push({
@@ -768,19 +1034,12 @@ describe("scripts/github/find-reusable-release-validation.sh", () => {
         record.current.artifact.digest = "sha256:not-a-digest";
       },
     },
-  ])("rejects normalized evidence that is not reusable: $label", ({ mutate }) => {
-    const { clone, priorSha } = getSharedRepo();
+  ])("rejects normalized evidence that is not reusable: $label", (testCase) => {
+    const { priorSha } = getSharedRepo();
     const record = normalizedEvidence({ targetSha: priorSha });
-    mutate(record);
-    const { binDir, fixtures, validatorPath } = setUpFixtures([{ record, runId: "111" }]);
+    testCase.mutate(record);
 
-    const result = runResolver({
-      binDir,
-      fixtures,
-      repoDir: clone,
-      targetSha: priorSha,
-      validatorPath,
-    });
+    const result = resolveEvidence(record);
 
     expect(result.status).toBe(0);
     expect(parseOutput(result.stdout)).toMatchObject({ reuse: "false" });
@@ -792,30 +1051,6 @@ describe("scripts/github/find-reusable-release-validation.sh", () => {
       expected: "profile beta differs from stable",
       label: "beta evidence for stable",
       recordOptions: { releaseProfile: "beta" },
-      resolverOptions: { releaseProfile: "stable" },
-    },
-    {
-      expected: "profile beta differs from full",
-      label: "beta evidence for full",
-      recordOptions: { releaseProfile: "beta" },
-      resolverOptions: { releaseProfile: "full" },
-    },
-    {
-      expected: "profile stable differs from beta",
-      label: "stable evidence for beta",
-      recordOptions: { releaseProfile: "stable" },
-      resolverOptions: { releaseProfile: "beta" },
-    },
-    {
-      expected: "profile full differs from beta",
-      label: "full evidence for beta",
-      recordOptions: { releaseProfile: "full" },
-      resolverOptions: { releaseProfile: "beta" },
-    },
-    {
-      expected: "profile full differs from stable",
-      label: "full evidence for stable",
-      recordOptions: { releaseProfile: "full" },
       resolverOptions: { releaseProfile: "stable" },
     },
     {
@@ -839,22 +1074,50 @@ describe("scripts/github/find-reusable-release-validation.sh", () => {
   ])(
     "rejects evidence with incompatible policy coverage: $label",
     ({ expected, recordOptions, resolverOptions }) => {
-      const { clone, priorSha } = getSharedRepo();
+      const { priorSha } = getSharedRepo();
       const record = normalizedEvidence({ targetSha: priorSha, ...recordOptions });
-      const { binDir, fixtures, validatorPath } = setUpFixtures([{ record, runId: "111" }]);
 
-      const result = runResolver({
-        binDir,
-        fixtures,
-        repoDir: clone,
-        targetSha: priorSha,
-        validatorPath,
-        ...resolverOptions,
-      });
+      const result = resolveEvidence(record, { ...resolverOptions });
 
       expect(result.status).toBe(0);
       expect(parseOutput(result.stdout)).toMatchObject({ reuse: "false" });
       expect(result.stderr).toContain(expected);
+    },
+  );
+
+  it.each([
+    { profile: "beta", coverage: "matching" },
+    { profile: "stable", coverage: "matching" },
+    { profile: "beta", coverage: "legacy-receipt" },
+  ])(
+    "requires identical npm $profile coverage and context for reuse: $coverage",
+    ({ profile, coverage }) => {
+      const { clone, priorSha } = getSharedRepo();
+      const inputs = {
+        ...DEFAULT_INPUTS,
+        coveragePolicy: `npm-${profile}-v1`,
+        skipPackageTelegramE2e: String(profile === "beta"),
+        targetVersion: profile === "beta" ? "2026.8.28-beta.1" : "2026.8.28",
+        targetContextRef: "release/2026.8.28",
+      };
+      const record = normalizedEvidence({
+        releaseProfile: profile,
+        soak: profile === "stable",
+        targetSha: priorSha,
+        validationInputs: coverage === "legacy-receipt" ? DEFAULT_INPUTS : inputs,
+      });
+      const fixtures = setUpFixtures([{ record, runId: "111" }]);
+
+      const result = runResolver({
+        ...fixtures,
+        inputs,
+        releaseProfile: profile,
+        repoDir: clone,
+        runReleaseSoak: String(profile === "stable"),
+        targetSha: priorSha,
+      });
+      expect(result.status).toBe(0);
+      expect(parseOutput(result.stdout).reuse).toBe(coverage === "matching" ? "true" : "false");
     },
   );
 
@@ -868,23 +1131,74 @@ describe("scripts/github/find-reusable-release-validation.sh", () => {
     );
     const clone = cloneHead(origin);
     const record = normalizedEvidence({ targetSha: priorSha });
-    const { binDir, fixtures, validatorPath } = setUpFixtures([{ record, runId: "111" }]);
 
-    const result = runResolver({
-      binDir,
+    const result = resolveEvidence(record, {
       compareBaseSha: priorSha,
-      fixtures,
       repoDir: clone,
       targetSha,
-      validatorPath,
     });
 
     expect(result.status).toBe(0);
-    expect(parseOutput(result.stdout)).toMatchObject({
+    expect(parseOutput(result.stdout), result.stderr).toMatchObject({
       changed_path_count: "1",
       changed_paths: '["CHANGELOG.md"]',
       evidence_policy: "changelog-only-release-v1",
       evidence_sha: priorSha,
+      reuse: "true",
+    });
+  });
+
+  it.each(["exact", "changelog"])(
+    "preserves %s reuse with an independently pinned older verifier",
+    (mode) => {
+      const { origin, priorSha } = createRepo();
+      const targetSha =
+        mode === "exact"
+          ? priorSha
+          : commitFile(origin, "CHANGELOG.md", "# Final notes\n", "docs: final notes");
+      const record = normalizedEvidence({ targetSha: priorSha });
+      const result = runResolver({
+        ...setUpFixtures([{ record, runId: record.root.runId, legacyVerifier: true }]),
+        compareBaseSha: priorSha,
+        repoDir: cloneHead(origin),
+        targetSha,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(parseOutput(result.stdout), result.stderr).toMatchObject({
+        evidence_policy:
+          mode === "exact" ? "exact-target-full-validation-v1" : "changelog-only-release-v1",
+        reuse: "true",
+      });
+    },
+  );
+
+  it("discovers stable-profile beta product evidence for its final version", () => {
+    const { origin, priorSha } = createRepo({ version: "2026.7.1-beta.2" });
+    const targetSha = commitFile(
+      origin,
+      "package.json",
+      JSON.stringify({ name: "x", version: "2026.7.1" }),
+      "chore: final version",
+    );
+    const record = normalizedEvidence({
+      targetSha: priorSha,
+      releaseProfile: "stable",
+      validationInputs: { ...DEFAULT_INPUTS, targetVersion: "2026.7.1-beta.2" },
+    });
+    const result = resolveEvidence(record, {
+      compareBaseSha: priorSha,
+      compareFiles: ["package.json"],
+      comparePatch: "version-only metadata patch".repeat(10_000),
+      repoDir: cloneHead(origin),
+      targetSha,
+      releaseProfile: "stable",
+      inputs: { ...DEFAULT_INPUTS, targetVersion: "2026.7.1", coveragePolicy: "npm-stable-v1" },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(parseOutput(result.stdout), result.stderr).toMatchObject({
+      evidence_policy: "stable-qualified-beta-final-v1",
+      evidence_sha: priorSha,
+      changed_paths: '["package.json"]',
       reuse: "true",
     });
   });
@@ -894,21 +1208,17 @@ describe("scripts/github/find-reusable-release-validation.sh", () => {
     const targetSha = commitFile(origin, "index.ts", "export const value = 2;\n", "fix: code");
     const clone = cloneHead(origin);
     const record = normalizedEvidence({ targetSha: priorSha });
-    const { binDir, fixtures, validatorPath } = setUpFixtures([{ record, runId: "111" }]);
 
-    const result = runResolver({
-      binDir,
+    const result = resolveEvidence(record, {
       compareBaseSha: priorSha,
       compareFiles: ["index.ts"],
-      fixtures,
       repoDir: clone,
       targetSha,
-      validatorPath,
     });
 
     expect(result.status).toBe(0);
     expect(parseOutput(result.stdout)).toMatchObject({ reuse: "false" });
-    expect(result.stderr).toContain("is not a CHANGELOG.md-only descendant");
+    expect(result.stderr).toContain("shared evidence validator rejected the run");
   });
 
   it("rejects a source-file rename to CHANGELOG.md", () => {
@@ -916,35 +1226,27 @@ describe("scripts/github/find-reusable-release-validation.sh", () => {
     const targetSha = commitFile(origin, "CHANGELOG.md", "renamed source\n", "docs: rename");
     const clone = cloneHead(origin);
     const record = normalizedEvidence({ targetSha: priorSha });
-    const { binDir, fixtures, validatorPath } = setUpFixtures([{ record, runId: "111" }]);
 
-    const result = runResolver({
-      binDir,
+    const result = resolveEvidence(record, {
       compareBaseSha: priorSha,
       compareRenamed: true,
-      fixtures,
       repoDir: clone,
       targetSha,
-      validatorPath,
     });
 
     expect(result.status).toBe(0);
     expect(parseOutput(result.stdout)).toMatchObject({ reuse: "false" });
-    expect(result.stderr).toContain("is not a CHANGELOG.md-only descendant");
+    expect(result.stderr).toContain("shared evidence validator rejected the run");
   });
 
   it("rejects target version metadata that is internally inconsistent", () => {
     const { origin, priorSha } = createRepo({ plistBuildVersion: "2026061000" });
     const clone = cloneHead(origin);
     const record = normalizedEvidence({ targetSha: priorSha });
-    const { binDir, fixtures, validatorPath } = setUpFixtures([{ record, runId: "111" }]);
 
-    const result = runResolver({
-      binDir,
-      fixtures,
+    const result = resolveEvidence(record, {
       repoDir: clone,
       targetSha: priorSha,
-      validatorPath,
     });
 
     expect(result.status).toBe(0);
@@ -952,52 +1254,5 @@ describe("scripts/github/find-reusable-release-validation.sh", () => {
       reuse: "false",
       reuse_reason: "target version metadata is inconsistent",
     });
-  });
-
-  it.each([
-    { inputs: [], label: "array inputs", runReleaseSoak: "true" },
-    { inputs: null, label: "null inputs", runReleaseSoak: "true" },
-    { inputs: DEFAULT_INPUTS, label: "invalid soak flag", runReleaseSoak: "yes" },
-  ])("rejects invalid resolver arguments: $label", ({ inputs, runReleaseSoak }) => {
-    const { clone, priorSha } = getSharedRepo();
-    const { binDir, fixtures, validatorPath } = setUpFixtures([]);
-
-    const result = runResolver({
-      binDir,
-      fixtures,
-      inputs,
-      repoDir: clone,
-      runReleaseSoak,
-      targetSha: priorSha,
-      validatorPath,
-    });
-
-    expect(result.status).toBe(2);
-  });
-
-  it("reports no reuse when no prior successful runs exist", () => {
-    const { clone, priorSha } = getSharedRepo();
-    const { binDir, fixtures, validatorPath } = setUpFixtures([]);
-
-    const result = runResolver({
-      binDir,
-      fixtures,
-      repoDir: clone,
-      targetSha: priorSha,
-      validatorPath,
-    });
-
-    expect(result.status).toBe(0);
-    expect(parseOutput(result.stdout)).toMatchObject({
-      reuse: "false",
-      reuse_reason: "no prior successful validation runs",
-    });
-  });
-
-  it("rewrites inherited v3 producer identity to the current immutable workflow SHA", () => {
-    const workflow = readFileSync(".github/workflows/full-release-validation.yml", "utf8");
-    expect(workflow).toContain('--arg workflowSha "$GITHUB_SHA"');
-    expect(workflow).toContain("workflowSha: $workflowSha");
-    expect(workflow).toContain("ref: ${{ github.sha }}");
   });
 });

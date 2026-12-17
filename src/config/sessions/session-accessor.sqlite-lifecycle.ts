@@ -1,211 +1,261 @@
+import { isMainThread } from "node:worker_threads";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
-import { executeSqliteQuerySync, getNodeSqliteKysely } from "../../infra/kysely-sync.js";
+import { removeSpillFiles } from "../../agents/sessions/tools/private-temp-file.js";
+import { assertExistingDatabaseIdentity } from "../../infra/sqlite-worker-identity.js";
+import type { RetainedWorkerTransactionAdmission } from "../../infra/sqlite-worker-operation-settlement.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { parseAgentSessionKey } from "../../routing/session-key.js";
 import {
   isAgentHarnessSessionKey,
   isValidAgentHarnessSessionStoreEntry,
   MODEL_SELECTION_LOCK_REMOVAL_MESSAGE,
   resolveAgentHarnessSessionStoreEntryError,
 } from "../../sessions/agent-harness-session-key.js";
+import { collectSessionControllerTargets } from "../../sessions/session-controller.lifecycle.js";
 import { emitSessionIdentityMutation } from "../../sessions/session-lifecycle-events.js";
-import type { DB as OpenClawAgentKyselyDatabase } from "../../state/openclaw-agent-db.generated.js";
+import { retainAgentDatabase } from "../../state/openclaw-agent-db-borrower.js";
 import {
+  createOpenClawAgentDatabaseClaim,
+  readOpenClawAgentDatabaseIdentity,
+} from "../../state/openclaw-agent-db-identity.js";
+import { withOpenClawAgentDatabaseReadOnly } from "../../state/openclaw-agent-db-readonly.js";
+import {
+  deferOpenClawAgentPostCommitPublication,
+  getOpenClawAgentDatabaseIfOpen,
   openOpenClawAgentDatabase,
-  runOpenClawAgentWriteTransaction,
   type OpenClawAgentDatabase,
 } from "../../state/openclaw-agent-db.js";
-import { materializeSqliteSessionStateDeletePlans } from "./session-accessor.sqlite-archive.js";
+import type { AgentDatabaseExecutionFileIdentity } from "../../state/openclaw-agent-execution-contract.js";
+import {
+  captureOpenClawAgentDatabaseExecution,
+  supportsOpenClawAgentDatabaseExecution,
+} from "../../state/openclaw-agent-execution.js";
+import type { ResetSessionEntryLifecycleMutation } from "./session-accessor.lifecycle-types.js";
+import {
+  deleteMemorySessionEntryLifecycle,
+  resetMemorySessionEntryLifecycle,
+} from "./session-accessor.memory-lifecycle.js";
+import { withSqliteTranscriptArchiveSession } from "./session-accessor.sqlite-archive-session.js";
+import { publishSessionStateArchives } from "./session-accessor.sqlite-archive-store.js";
+import { materializeSessionStateDeletePlans } from "./session-accessor.sqlite-archive.js";
 import type {
   SessionLifecycleArchivedTranscript,
   DeleteSessionEntryLifecycleParams,
   DeleteSessionEntryLifecycleResult,
   ResetSessionEntryLifecycleParams,
   ResetSessionEntryLifecycleResult,
-  SessionLifecycleArtifactCleanupParams,
-  SessionLifecycleArtifactCleanupResult,
+  SqliteSessionReclamationDiagnostics,
 } from "./session-accessor.sqlite-contract.js";
 import {
-  assertSqliteLifecycleTargetSnapshotUnchanged,
-  assertSqliteLifecycleTargetUnchanged,
-  deleteSqliteLifecycleTargetRows,
-  readSqliteLifecycleTargetSnapshot,
-  sqliteSessionEntriesEqual,
-  writeSessionEntry,
+  runSqliteSessionDeletionTransaction as runOpenClawAgentWriteTransaction,
+  withSqliteSessionDeletions,
+} from "./session-accessor.sqlite-deletion.js";
+import {
+  normalizeLifecycleTarget,
+  readLifecycleTargetSnapshot,
 } from "./session-accessor.sqlite-entry-store.js";
-import { emitArchivedSqliteTranscriptUpdates } from "./session-accessor.sqlite-events.js";
-import { emitCommittedSessionEntryRemovals } from "./session-accessor.sqlite-identity.js";
+import { emitArchivedTranscriptUpdates } from "./session-accessor.sqlite-events.js";
+import { publishCommittedSessionEntryRemoval } from "./session-accessor.sqlite-identity.js";
+import type { SqliteSessionReclamationPlan } from "./session-accessor.sqlite-lifecycle-types.js";
 import {
-  deleteMaterializedSqliteSessionStatePlans,
-  deletePlannedSqliteLifecycleArtifactEntries,
-  planSqliteSessionLifecycleArtifactCleanup,
-  planSqliteSessionStateAfterEntryRemoval,
-  readReferencedSqliteSessionIdsAfterTargetMutation,
-} from "./session-accessor.sqlite-lifecycle-state.js";
+  runSessionDeletionPlanning,
+  runSqliteSessionReclamation,
+} from "./session-accessor.sqlite-reclamation-run.js";
 import {
-  cloneSessionEntry,
-  resolveSqliteReadScope,
+  expectedEntryMismatchResult,
+  prepareHistoricalGenerationDeletions,
+  prepareReclamationDeleteParams,
+  runExclusiveSqliteSessionReclamation,
+  resolveSessionReclamationDatabaseOptions,
+} from "./session-accessor.sqlite-reclamation.js";
+import {
+  captureLifecycleDatabaseScope,
+  withPreparedSqliteScope,
+  resolveSqliteAgentId,
+  resolveSqliteSessionKey,
   resolveSqliteStoreScope,
   resolveSqliteTranscriptArchiveDirectory,
   runExclusiveSqliteSessionWrite,
   toDatabaseOptions,
+  type ResolvedSqliteScope,
 } from "./session-accessor.sqlite-scope.js";
-import type { ResetSessionEntryLifecycleMutation } from "./store.js";
-import type { SessionEntry } from "./types.js";
+import { deleteSessionEntryInWorker } from "./session-entry-deletion.js";
+import { readSessionEntryReadOnlyInWorker } from "./session-entry-read-runtime.js";
+import { kickSessionHistoryDiskBudgetMaintenance } from "./session-history-eviction.js";
+import { prepareMessageCutLocalWorkspace } from "./session-message-cut-local-workspace.js";
+import { resetSessionEntryInWorker } from "./session-reset.js";
+import { applySessionResetInDatabase } from "./session-reset.kernel.js";
+import type { InternalSessionEntry as SessionEntry } from "./types.js";
 
-// Single-target lifecycle owner: cleanup, reset, guarded delete, and trusted rollback.
-
-type SessionBoardCleanupDatabase = Pick<
-  OpenClawAgentKyselyDatabase,
-  "board_tabs" | "board_widgets"
-> & {
-  sqlite_schema: {
-    name: string | null;
-    type: string;
-  };
-};
-
-function deleteSessionBoardRows(
-  database: OpenClawAgentDatabase,
-  sessionKeys: readonly string[],
-): void {
-  const keys = [...new Set(sessionKeys)];
-  if (keys.length === 0) {
-    return;
-  }
-  const db = getNodeSqliteKysely<SessionBoardCleanupDatabase>(database.db);
-  const tableRows = executeSqliteQuerySync(
-    database.db,
-    db
-      .selectFrom("sqlite_schema")
-      .select("name")
-      .where("type", "=", "table")
-      .where("name", "in", ["board_tabs", "board_widgets"]),
-  ).rows;
-  const tables = new Set(tableRows.map((row) => row.name));
-  if (!tables.has("board_tabs") || !tables.has("board_widgets")) {
-    return;
-  }
-  executeSqliteQuerySync(
-    database.db,
-    db.deleteFrom("board_widgets").where("session_key", "in", keys),
-  );
-  executeSqliteQuerySync(database.db, db.deleteFrom("board_tabs").where("session_key", "in", keys));
+function collectControllerIdentities(storePath: string): string[] {
+  return [...(collectSessionControllerTargets(undefined, storePath).get(storePath) ?? [])];
 }
 
-export async function cleanupSqliteSessionLifecycleArtifacts(
-  params: SessionLifecycleArtifactCleanupParams,
-): Promise<SessionLifecycleArtifactCleanupResult> {
-  const sessionKeySegmentPrefix = params.sessionKeySegmentPrefix.trim();
-  const transcriptContentMarker = params.transcriptContentMarker;
-  if (!sessionKeySegmentPrefix || !transcriptContentMarker) {
-    return { removedEntries: 0, archivedTranscriptArtifacts: 0 };
+async function withCommittedHistoryMaintenance<T>(
+  { agentId, env, storePath }: { agentId?: string; env?: NodeJS.ProcessEnv; storePath: string },
+  run: (
+    recordCommit: (database: OpenClawAgentDatabase) => void,
+    markCommitted: () => void,
+  ) => Promise<T>,
+  options: { scheduleNext?: boolean } = {},
+): Promise<T> {
+  let committed = false;
+  try {
+    return await run(
+      (database) => {
+        deferOpenClawAgentPostCommitPublication(database, () => {
+          committed = true;
+        });
+      },
+      () => {
+        committed = true;
+      },
+    );
+  } finally {
+    if (committed && options.scheduleNext !== false) {
+      kickSessionHistoryDiskBudgetMaintenance({ agentId, env, storePath, force: true });
+    }
   }
-
-  const resolved = resolveSqliteReadScope({
-    ...(params.agentId ? { agentId: params.agentId } : {}),
-    storePath: params.storePath,
-  });
-  return await runExclusiveSqliteSessionWrite(resolved, async () => {
-    const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-    const cleanupPlan = planSqliteSessionLifecycleArtifactCleanup(database, {
-      archiveRemovedEntryTranscripts: params.archiveRemovedEntryTranscripts !== false,
-      archiveDirectory: resolveSqliteTranscriptArchiveDirectory(resolved),
-      sessionKeySegmentPrefix,
-      transcriptContentMarker,
-      orphanTranscriptMinAgeMs: params.orphanTranscriptMinAgeMs,
-      nowMs: params.nowMs ?? Date.now(),
-    });
-    const materializedPlans = materializeSqliteSessionStateDeletePlans(cleanupPlan.deletePlans);
-    let removedEntries = 0;
-    let archivedTranscripts: SessionLifecycleArchivedTranscript[] = [];
-    runOpenClawAgentWriteTransaction((transactionDb) => {
-      removedEntries = deletePlannedSqliteLifecycleArtifactEntries(
-        transactionDb,
-        cleanupPlan.entries,
-      );
-      archivedTranscripts = deleteMaterializedSqliteSessionStatePlans(
-        transactionDb,
-        materializedPlans,
-      );
-    }, toDatabaseOptions(resolved));
-    emitCommittedSessionEntryRemovals(cleanupPlan.entries);
-    return {
-      removedEntries,
-      archivedTranscriptArtifacts: archivedTranscripts.length,
-    };
-  });
 }
 
-/** Resets one persisted session entry using SQLite session rows. */
-export async function resetSqliteSessionEntryLifecycle(
+export async function resetSessionEntryLifecycle(
   params: ResetSessionEntryLifecycleParams,
 ): Promise<ResetSessionEntryLifecycleResult> {
-  const resolved = resolveSqliteStoreScope(params.storePath, { agentId: params.agentId });
-  return await runExclusiveSqliteSessionWrite(resolved, async () => {
-    const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-    const targetSnapshot = readSqliteLifecycleTargetSnapshot(database, params.target);
-    const current = targetSnapshot.primary;
-    const nextEntry = await params.buildNextEntry({
-      currentEntry: current ? cloneSessionEntry(current.entry) : undefined,
-      primaryKey: params.target.canonicalKey,
-    });
-    const mutation: ResetSessionEntryLifecycleMutation = {
-      nextEntry: cloneSessionEntry(nextEntry),
-      ...(current ? { previousEntry: cloneSessionEntry(current.entry) } : {}),
-      ...(current?.entry.sessionFile ? { previousSessionFile: current.entry.sessionFile } : {}),
-      ...(current?.entry.sessionId ? { previousSessionId: current.entry.sessionId } : {}),
-    };
-    let archivedTranscripts: SessionLifecycleArchivedTranscript[] = [];
-    const referencedAfterReset = current?.entry.sessionId
-      ? readReferencedSqliteSessionIdsAfterTargetMutation(database, params.target, nextEntry)
-      : new Set<string>();
-    const deletePlans = current?.entry.sessionId
-      ? planSqliteSessionStateAfterEntryRemoval({
-          archiveDirectory: resolveSqliteTranscriptArchiveDirectory(resolved),
-          database,
-          entry: current.entry,
-          reason: "reset",
-          referencedSessionIds: referencedAfterReset,
-        })
-      : [];
-    const materializedPlans = materializeSqliteSessionStateDeletePlans(deletePlans);
-    runOpenClawAgentWriteTransaction((transactionDb) => {
-      assertSqliteLifecycleTargetUnchanged(transactionDb, params.target, current?.entry, "reset");
-      deleteSqliteLifecycleTargetRows(transactionDb, params.target);
-      writeSessionEntry(transactionDb, params.target.canonicalKey, nextEntry);
-      archivedTranscripts = deleteMaterializedSqliteSessionStatePlans(
-        transactionDb,
-        materializedPlans,
-      );
-    }, toDatabaseOptions(resolved));
-    if (current) {
-      emitSessionIdentityMutation({
-        kind: "reset",
-        previous: {
-          ...(current.entry.sessionId ? { sessionId: current.entry.sessionId } : {}),
-          sessionKeys: targetSnapshot.rows.map((row) => row.sessionKey),
-        },
-        current: {
-          ...(nextEntry.sessionId ? { sessionId: nextEntry.sessionId } : {}),
-          sessionKeys: [params.target.canonicalKey],
-        },
-      });
-    } else {
-      emitSessionIdentityMutation({
-        kind: "create",
-        previous: { sessionKeys: [] },
-        current: {
-          ...(nextEntry.sessionId ? { sessionId: nextEntry.sessionId } : {}),
-          sessionKeys: [params.target.canonicalKey],
-        },
+  const agentId = params.agentId ?? parseAgentSessionKey(params.target.canonicalKey)?.agentId;
+  const scope = { agentId, sessionKey: params.target.canonicalKey, storePath: params.storePath };
+  const current = await readSessionEntryReadOnlyInWorker(scope, () => params.commitGuard?.());
+  if (current?.localWorkspaceHandoff) {
+    if (!agentId) {
+      throw new Error("Local workspace handoff requires its original agent before reset");
+    }
+    await prepareMessageCutLocalWorkspace({ ...scope, agentId }, current, () =>
+      params.commitGuard?.(),
+    );
+  }
+  const memory = resetMemorySessionEntryLifecycle(params);
+  if (memory) {
+    return memory;
+  }
+  return withPreparedSqliteScope(
+    { agentId, sessionKey: "", storePath: params.storePath },
+    (prepared) => {
+      const resolved = captureLifecycleDatabaseScope(prepared);
+      const databaseOptions = { ...toDatabaseOptions(resolved), path: resolved.path };
+      if (isMainThread && supportsOpenClawAgentDatabaseExecution(databaseOptions)) {
+        return withCommittedHistoryMaintenance(
+          { agentId: resolved.agentId, env: resolved.env, storePath: params.storePath },
+          (_recordCommit, markCommitted) =>
+            resetSessionEntryInWorker(params, databaseOptions, resolved.agentId, markCommitted),
+        );
+      }
+      return resetSessionEntryLifecycleForMaintenance(params, resolved);
+    },
+  );
+}
+
+async function resetSessionEntryLifecycleForMaintenance(
+  params: ResetSessionEntryLifecycleParams,
+  resolved: ResolvedSqliteScope,
+): Promise<ResetSessionEntryLifecycleResult> {
+  if (params.resetBoundary) {
+    params.commitGuard?.();
+    const source = withOpenClawAgentDatabaseReadOnly(
+      (database) => readLifecycleTargetSnapshot(database, params.target)[0]?.entry.sessionId,
+      toDatabaseOptions(resolved),
+    );
+    if (source.found && source.value) {
+      const { restoreSessionColdTranscript } = await import("./session-cold-storage.js");
+      await restoreSessionColdTranscript({
+        agentId: resolved.agentId,
+        env: resolved.env,
+        storePath: params.storePath,
+        sessionId: source.value,
       });
     }
-    await params.afterEntryMutation?.(mutation);
-    emitArchivedSqliteTranscriptUpdates(archivedTranscripts);
-    return {
-      ...mutation,
-      archivedTranscripts,
-    };
-  });
+  }
+  return await withCommittedHistoryMaintenance(
+    { agentId: resolved.agentId, storePath: params.storePath },
+    async (recordCommit) =>
+      runExclusiveSqliteSessionWrite(
+        resolved,
+        async () => {
+          params.commitGuard?.();
+          const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
+          const targetSnapshot = readLifecycleTargetSnapshot(database, params.target);
+          const current = targetSnapshot[0];
+          const nextEntry = await params.buildNextEntry({
+            currentEntry: current ? structuredClone(current.entry) : undefined,
+            primaryKey: params.target.canonicalKey,
+          });
+          const mutation: ResetSessionEntryLifecycleMutation = {
+            nextEntry: structuredClone(nextEntry),
+            ...(current ? { previousEntry: structuredClone(current.entry) } : {}),
+            ...(current?.entry.sessionId ? { previousSessionId: current.entry.sessionId } : {}),
+          };
+          const databaseIdentity = runOpenClawAgentWriteTransaction(
+            (transactionDb) => {
+              params.commitGuard?.();
+              const { nextEntry: committedEntry } = applySessionResetInDatabase(transactionDb, {
+                agentId: resolved.agentId,
+                target: params.target,
+                prepared: targetSnapshot,
+                nextEntry,
+                creationOperation: params.creationOperation,
+                resetBoundary: params.resetBoundary,
+              });
+              mutation.nextEntry = structuredClone(committedEntry);
+              recordCommit(transactionDb);
+              return readOpenClawAgentDatabaseIdentity(transactionDb).identity;
+            },
+            toDatabaseOptions(resolved),
+            { operationLabel: "session.lifecycle.reset" },
+          );
+          emitSessionIdentityMutation({
+            agentId: resolved.agentId,
+            databaseIdentity,
+            kind: current ? "reset" : "create",
+            previous: current
+              ? {
+                  ...(current.entry.sessionId ? { sessionId: current.entry.sessionId } : {}),
+                  sessionKeys: targetSnapshot.map((row) => row.sessionKey),
+                }
+              : { sessionKeys: [] },
+            current: {
+              ...(nextEntry.sessionId ? { sessionId: nextEntry.sessionId } : {}),
+              sessionKeys: [params.target.canonicalKey],
+            },
+          });
+          const identity = readOpenClawAgentDatabaseIdentity(database);
+          const claim = createOpenClawAgentDatabaseClaim(
+            database,
+            retainAgentDatabase(database.db),
+          );
+          try {
+            await params.afterEntryMutation?.(mutation, {
+              env: Object.freeze({ ...resolved.env }),
+              source: { agentId: resolved.agentId, path: database.path },
+              assertCurrent() {
+                claim.assertCurrent();
+                if (typeof identity.identity === "string") {
+                  assertExistingDatabaseIdentity(
+                    database.path,
+                    `file:${identity.identity}`,
+                    identity.birthtime,
+                  );
+                }
+              },
+            });
+          } finally {
+            claim.release();
+          }
+          return {
+            ...mutation,
+            archivedTranscripts: [],
+          };
+        },
+        "session.lifecycle.reset",
+      ),
+  );
 }
 
 async function deleteSqliteSessionEntryLifecycleInternal(
@@ -213,104 +263,407 @@ async function deleteSqliteSessionEntryLifecycleInternal(
   allowLockedEntryRemoval: boolean,
   expectedPluginOwnerId?: string,
 ): Promise<DeleteSessionEntryLifecycleResult> {
-  const resolved = resolveSqliteStoreScope(params.storePath, { agentId: params.agentId });
-  return await runExclusiveSqliteSessionWrite(resolved, async () => {
-    let result: DeleteSessionEntryLifecycleResult = {
-      archivedTranscripts: [],
-      deleted: false,
-    };
-    const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-    const targetSnapshot = readSqliteLifecycleTargetSnapshot(database, params.target);
-    const current = targetSnapshot.primary;
-    if (!current) {
-      return result;
-    }
-    if (current.entry.modelSelectionLocked === true && !allowLockedEntryRemoval) {
-      throw new Error(MODEL_SELECTION_LOCK_REMOVAL_MESSAGE);
-    }
-    if (
-      expectedPluginOwnerId &&
-      targetSnapshot.rows.some(
-        ({ entry, sessionKey }) =>
-          isAgentHarnessSessionKey(sessionKey) ||
-          entry.agentHarnessId !== undefined ||
-          entry.modelSelectionLocked !== true ||
-          normalizeOptionalString(entry.pluginOwnerId) !== expectedPluginOwnerId,
-      )
-    ) {
-      throw new Error(MODEL_SELECTION_LOCK_REMOVAL_MESSAGE);
-    }
-    const referencedAfterDelete = readReferencedSqliteSessionIdsAfterTargetMutation(
-      database,
-      params.target,
+  const agentId = params.agentId ?? parseAgentSessionKey(params.target.canonicalKey)?.agentId;
+  const target = { agentId, env: params.env, sessionKey: "", storePath: params.storePath };
+  return withPreparedSqliteScope(target, (prepared) => {
+    const resolved = captureLifecycleDatabaseScope(prepared);
+    return withCommittedHistoryMaintenance(
+      { ...params, env: resolved.env },
+      async (recordCommit, markCommitted) =>
+        deleteSqliteSessionEntryLifecycleLocked(
+          resolved,
+          params,
+          allowLockedEntryRemoval,
+          expectedPluginOwnerId,
+          recordCommit,
+          markCommitted,
+        ),
     );
-    // SQLite transcript state is keyed by session id; sessionFile is only its
-    // marker. Materialization dedupes aliases that share the same state owner.
-    const deletePlans = params.archiveTranscript
-      ? targetSnapshot.rows.flatMap(({ entry }) =>
-          planSqliteSessionStateAfterEntryRemoval({
-            archiveDirectory: resolveSqliteTranscriptArchiveDirectory(resolved),
-            archiveTranscript: true,
-            database,
-            entry,
-            reason: "deleted",
-            referencedSessionIds: referencedAfterDelete,
-          }),
-        )
-      : [];
-    const materializedPlans = materializeSqliteSessionStateDeletePlans(deletePlans);
-    runOpenClawAgentWriteTransaction((transactionDb) => {
-      const transactionSnapshot = readSqliteLifecycleTargetSnapshot(transactionDb, params.target);
-      assertSqliteLifecycleTargetSnapshotUnchanged(
-        targetSnapshot,
-        transactionSnapshot,
-        "delete session entry",
-      );
-      const transactionEntry = transactionSnapshot.primary?.entry;
-      if (!shouldDeleteSqliteSessionEntryLifecycle(transactionEntry, params)) {
-        return;
-      }
-      deleteSqliteLifecycleTargetRows(transactionDb, params.target);
-      deleteSessionBoardRows(transactionDb, [
-        params.target.canonicalKey,
-        ...params.target.storeKeys,
-        ...transactionSnapshot.rows.map((row) => row.sessionKey),
-      ]);
-      const archivedTranscripts = deleteMaterializedSqliteSessionStatePlans(
-        transactionDb,
-        materializedPlans,
-      );
-      result = {
-        archivedTranscripts,
-        deleted: true,
-        deletedEntry: cloneSessionEntry(current.entry),
-        ...(current.entry.sessionFile ? { deletedSessionFile: current.entry.sessionFile } : {}),
-        ...(current.entry.sessionId ? { deletedSessionId: current.entry.sessionId } : {}),
-      };
-    }, toDatabaseOptions(resolved));
-    if (result.deleted) {
-      emitSessionIdentityMutation({
-        kind: "delete",
-        previous: {
-          ...(current.entry.sessionId ? { sessionId: current.entry.sessionId } : {}),
-          sessionKeys: targetSnapshot.rows.map((row) => row.sessionKey),
-        },
-      });
-    }
-    emitArchivedSqliteTranscriptUpdates(result.archivedTranscripts);
-    return result;
   });
 }
 
-/** Deletes one persisted session entry using SQLite session rows. */
-export async function deleteSqliteSessionEntryLifecycle(
-  params: DeleteSessionEntryLifecycleParams,
+const DELETE_EXPECTED_ENTRY_MISMATCH = Symbol("delete-expected-entry-mismatch");
+
+async function deleteSqliteSessionEntryLifecycleLocked(
+  requestedScope: ReturnType<typeof resolveSqliteStoreScope>,
+  input: DeleteSessionEntryLifecycleParams,
+  allowLockedEntryRemoval: boolean,
+  expectedPluginOwnerId: string | undefined,
+  recordCommit: (database: OpenClawAgentDatabase) => void,
+  markCommitted: () => void,
 ): Promise<DeleteSessionEntryLifecycleResult> {
-  return await deleteSqliteSessionEntryLifecycleInternal(params, false);
+  // Lookup, reference checks and removal must agree on the exact key. Qualify
+  // a lone request only after choosing the store. Explicit aliases stay distinct.
+  const target = normalizeLifecycleTarget(input.target);
+  if (target.storeKeys.length === 1) {
+    target.canonicalKey = resolveSqliteSessionKey(target.canonicalKey, requestedScope.agentId);
+    target.storeKeys[0] = target.canonicalKey;
+  }
+  const params = { ...input, target };
+  const requestedDatabaseOptions = toDatabaseOptions(requestedScope);
+  const useWorker =
+    isMainThread &&
+    params.expectedDatabaseIdentity === undefined &&
+    supportsOpenClawAgentDatabaseExecution(requestedDatabaseOptions);
+  const opened = useWorker ? getOpenClawAgentDatabaseIfOpen(requestedDatabaseOptions) : undefined;
+  const openedIdentity = opened ? readOpenClawAgentDatabaseIdentity(opened) : undefined;
+  const expectedIdentity: AgentDatabaseExecutionFileIdentity | undefined =
+    openedIdentity && typeof openedIdentity.identity === "string"
+      ? {
+          kind: "file",
+          physicalIdentity: openedIdentity.identity,
+          birthtime: openedIdentity.birthtime,
+          nativeLocation: openedIdentity.filename,
+        }
+      : undefined;
+  const preparedScope = expectedIdentity
+    ? { ...requestedScope, path: expectedIdentity.nativeLocation }
+    : requestedScope;
+  const preparedDatabaseOptions = toDatabaseOptions(preparedScope);
+  const reclamationOptions = useWorker
+    ? resolveSessionReclamationDatabaseOptions(preparedDatabaseOptions)
+    : undefined;
+  const execution = reclamationOptions
+    ? captureOpenClawAgentDatabaseExecution(
+        reclamationOptions,
+        expectedIdentity ? { expectedIdentity } : {},
+      )
+    : undefined;
+  const assertSourceCurrent = (operation?: RetainedWorkerTransactionAdmission) => {
+    execution?.assertCurrent();
+    params.commitGuard?.(operation);
+  };
+  const metadataTarget =
+    execution &&
+    !params.archiveTranscript &&
+    !params.deleteTranscriptWithoutArchive &&
+    !params.reclaimColdWithoutArchive &&
+    !allowLockedEntryRemoval &&
+    !expectedPluginOwnerId &&
+    params.expectedEntry &&
+    params.expectedEntry.modelSelectionLocked !== true &&
+    target.storeKeys.length === 1
+      ? [{ sessionKey: target.canonicalKey, entry: params.expectedEntry }]
+      : undefined;
+  try {
+    const {
+      commitGuard: _commitGuard,
+      env: _env,
+      expectedDatabaseIdentity: _expectedDatabaseIdentity,
+      ...deleteParams
+    } = params;
+    const preparation = metadataTarget
+      ? {
+          operation: "entry" as const,
+          value: {
+            kind: "ready" as const,
+            value: {
+              archiveDirectory: resolveSqliteTranscriptArchiveDirectory(preparedScope),
+              current: metadataTarget[0]!,
+              entryPlans: [],
+              historicalGenerationIds: [],
+              admissionSessionIds: [],
+              targetSnapshot: metadataTarget,
+            },
+          },
+        }
+      : await runSessionDeletionPlanning(
+          preparedScope,
+          params,
+          {
+            operation: "entry",
+            input: {
+              deleteParams,
+              archiveDirectory: resolveSqliteTranscriptArchiveDirectory(preparedScope),
+              admissionIdentities: collectControllerIdentities(params.storePath),
+              allowLockedEntryRemoval,
+              expectedPluginOwnerId,
+            },
+          },
+          assertSourceCurrent,
+        );
+    if (preparation.value.kind === "missing") {
+      await publishSessionStateArchives(preparedScope, []);
+      return { archivedTranscripts: [], deleted: false };
+    }
+    if (preparation.value.kind === "expected-entry-mismatch") {
+      await publishSessionStateArchives(preparedScope, []);
+      return expectedEntryMismatchResult([]);
+    }
+    const prepared = preparation.value.value;
+    let resolved = preparedScope;
+    if (execution && !metadataTarget) {
+      const native = execution.fileIdentity;
+      if (!native) {
+        throw new Error("Session deletion planning lost its admitted database identity");
+      }
+      resolved = { ...preparedScope, path: native.nativeLocation };
+    }
+    const databaseOptions = toDatabaseOptions(resolved);
+    return await withSqliteTranscriptArchiveSession(databaseOptions, async () => {
+      return await withSqliteSessionDeletions(
+        resolved,
+        prepared.targetSnapshot,
+        async (assertCurrent, _capture, settleReceipts) => {
+          const assertDeletionCurrent = (operation?: RetainedWorkerTransactionAdmission) => {
+            assertSourceCurrent(operation);
+            assertCurrent();
+          };
+          const validation = {
+            deleteParams: params,
+            preparedTargetSnapshot: prepared.targetSnapshot,
+          };
+          const historicalArchivedTranscripts: SessionLifecycleArchivedTranscript[] = [];
+          for (const generation of prepareHistoricalGenerationDeletions({
+            ...validation,
+            sessionIds: prepared.historicalGenerationIds,
+          })) {
+            const { sessionId } = generation;
+            const {
+              commitGuard: _generationGuard,
+              env: _generationEnv,
+              expectedDatabaseIdentity: _generationIdentity,
+              ...generationParams
+            } = generation.deleteParams;
+            const generationValidation = {
+              deleteParams: generationParams,
+              preparedTargetSnapshot: prepared.targetSnapshot,
+              scope: generation.scope,
+            };
+            const planning = await runSessionDeletionPlanning(
+              resolved,
+              params,
+              {
+                operation: "history",
+                input: {
+                  validation: generationValidation,
+                  sessionId,
+                  archiveDirectory: prepared.archiveDirectory,
+                  archiveTranscript: params.archiveTranscript,
+                  admissionIdentities: collectControllerIdentities(params.storePath),
+                },
+              },
+              assertDeletionCurrent,
+            );
+            if (planning.value.kind === "expected-entry-mismatch") {
+              return expectedEntryMismatchResult(historicalArchivedTranscripts);
+            }
+            if (planning.value.kind === "skip") {
+              continue;
+            }
+            const plan = planning.value.plan;
+            const archivedGeneration = await runExclusiveSqliteSessionReclamation(async () => {
+              const materializedGeneration = await materializeSessionStateDeletePlans([plan]);
+              const diagnostics: SqliteSessionReclamationDiagnostics = {};
+              const checked = await runSessionDeletionPlanning(
+                resolved,
+                params,
+                {
+                  operation: "check",
+                  input: {
+                    validation: generationValidation,
+                    sessionId,
+                    admissionIdentities: collectControllerIdentities(params.storePath),
+                  },
+                },
+                assertDeletionCurrent,
+                diagnostics,
+              );
+              if (checked.value.kind === "expected-entry-mismatch") {
+                return DELETE_EXPECTED_ENTRY_MISMATCH;
+              }
+              const reclamationPlan: SqliteSessionReclamationPlan = {
+                databaseOptions: resolveSessionReclamationDatabaseOptions(databaseOptions),
+                deleteParams: prepareReclamationDeleteParams(generation.deleteParams),
+                kind: "historical-generation",
+                materializedPlans: materializedGeneration,
+                preparedTargetSnapshot: prepared.targetSnapshot,
+                protectedSessionIds: [...new Set(checked.value.protectedSessionIds)],
+                sessionId,
+              };
+              const reclaimed = await runSqliteSessionReclamation({
+                diagnostics,
+                assertCommitAllowed: assertDeletionCurrent,
+                onInProcessCommit: recordCommit,
+                plan: reclamationPlan,
+              });
+              return reclaimed.value;
+            });
+            if (archivedGeneration === DELETE_EXPECTED_ENTRY_MISMATCH) {
+              return expectedEntryMismatchResult(historicalArchivedTranscripts);
+            }
+            if (archivedGeneration.expectedEntryMismatch) {
+              return expectedEntryMismatchResult(historicalArchivedTranscripts);
+            }
+            if (archivedGeneration.deleted) {
+              markCommitted();
+            }
+            const publishedGeneration = await publishSessionStateArchives(
+              resolved,
+              archivedGeneration.archivedTranscripts,
+            );
+            emitArchivedTranscriptUpdates(publishedGeneration);
+            historicalArchivedTranscripts.push(...publishedGeneration);
+          }
+
+          let committedDatabaseIdentity: string | symbol | undefined;
+          const result = await runExclusiveSqliteSessionReclamation(async () => {
+            const materializedPlans = await materializeSessionStateDeletePlans(prepared.entryPlans);
+            const diagnostics: SqliteSessionReclamationDiagnostics = {};
+            const reclamationPlan: SqliteSessionReclamationPlan = {
+              databaseOptions: resolveSessionReclamationDatabaseOptions(databaseOptions),
+              deleteParams: prepareReclamationDeleteParams(params),
+              kind: "entry",
+              materializedPlans,
+              preparedTargetSnapshot: prepared.targetSnapshot,
+              ...("purgeOwnedGenerationIds" in prepared && {
+                purgeOwnedGenerationIds: prepared.purgeOwnedGenerationIds,
+              }),
+            };
+            const onWorkerResult = (_result: unknown, databaseIdentity: string | symbol) => {
+              committedDatabaseIdentity = databaseIdentity;
+            };
+            const reclaimed =
+              execution &&
+              !params.reclaimColdWithoutArchive &&
+              materializedPlans.every(
+                ({ snapshot }) =>
+                  snapshot.lastSeq === null &&
+                  snapshot.trajectoryLastSeq === null &&
+                  snapshot.trajectoryLogRevision === undefined &&
+                  snapshot.acpParentStreamEventCount === 0,
+              )
+                ? await deleteSessionEntryInWorker(
+                    reclamationPlan,
+                    execution,
+                    assertDeletionCurrent,
+                    onWorkerResult,
+                  )
+                : await runSqliteSessionReclamation({
+                    diagnostics,
+                    assertCommitAllowed: assertDeletionCurrent,
+                    onInProcessCommit: (database) => {
+                      committedDatabaseIdentity =
+                        readOpenClawAgentDatabaseIdentity(database).identity;
+                      recordCommit(database);
+                    },
+                    onWorkerResult,
+                    plan: reclamationPlan,
+                  });
+            return reclaimed.value;
+          });
+          if (result.deleted) {
+            markCommitted();
+            if (committedDatabaseIdentity === undefined) {
+              throw new Error("Committed session deletion omitted its database identity");
+            }
+            publishCommittedSessionEntryRemoval(
+              resolved.agentId,
+              committedDatabaseIdentity,
+              prepared.current.entry.sessionId,
+              prepared.targetSnapshot.map((row) => row.sessionKey),
+            );
+            await settleReceipts(execution ? () => execution.assertCurrent() : undefined);
+          }
+          result.archivedTranscripts = await publishSessionStateArchives(
+            resolved,
+            result.archivedTranscripts,
+          );
+          emitArchivedTranscriptUpdates(result.archivedTranscripts);
+          result.archivedTranscripts.push(...historicalArchivedTranscripts);
+          return result;
+        },
+        {
+          additionalIdentities: prepared.admissionSessionIds,
+          receiptsOnCommit: {
+            // Lookup rejects multiple live rows. Every alias names the same generation.
+            generations: target.storeKeys.map((sessionKey) => ({
+              agentId: resolved.agentId,
+              sessionKey,
+              sessionId: prepared.current.entry.sessionId,
+              lifecycleRevision: prepared.current.entry.lifecycleRevision ?? null,
+            })),
+          },
+        },
+      );
+    });
+  } finally {
+    await execution?.release();
+  }
 }
 
-/** Rolls back one exact locked row created by failed trusted harness initialization. */
-export async function rollbackSqliteAgentHarnessSessionEntryLifecycle(
+export async function recoverSessionDeletionArchives(
+  target: { agentId: string; storePath: string; canonicalKey: string; storeKeys: string[] },
+  assertCurrent: () => void,
+): Promise<SessionLifecycleArchivedTranscript[]> {
+  return withPreparedSqliteScope({ ...target, sessionKey: "" }, (prepared) =>
+    publishSessionStateArchives(captureLifecycleDatabaseScope(prepared), [], assertCurrent, [
+      ...new Set([target.canonicalKey, ...target.storeKeys]),
+    ]),
+  );
+}
+
+export async function deleteSessionEntryLifecycle(
+  params: DeleteSessionEntryLifecycleParams,
+): Promise<DeleteSessionEntryLifecycleResult> {
+  return await removeDeletedSessionSpillFiles(
+    params,
+    await (deleteMemorySessionEntryLifecycle(params) ??
+      deleteSqliteSessionEntryLifecycleInternal(params, false)),
+  );
+}
+
+async function removeDeletedSessionSpillFiles(
+  params: DeleteSessionEntryLifecycleParams,
+  result: DeleteSessionEntryLifecycleResult,
+): Promise<DeleteSessionEntryLifecycleResult> {
+  const agentId = parseAgentSessionKey(params.target.canonicalKey)?.agentId ?? params.agentId;
+  if (!result.deleted || !agentId) {
+    return result;
+  }
+  for (const sessionId of new Set(
+    result.archivedTranscripts.map((archived) => archived.sessionId),
+  )) {
+    await removeSpillFiles({ agentId, sessionId }).catch((error: unknown) =>
+      createSubsystemLogger("session-sqlite").warn(
+        `tool output cleanup failed for a deleted session: ${String(error)}`,
+      ),
+    );
+  }
+  return result;
+}
+
+export async function deleteDiskBudgetSessionEntryLifecycle(
+  params: DeleteSessionEntryLifecycleParams,
+  resolved: ResolvedSqliteScope,
+): Promise<DeleteSessionEntryLifecycleResult> {
+  const targetScope = captureLifecycleDatabaseScope({
+    ...resolved,
+    agentId: resolveSqliteAgentId({
+      scopedAgentId: params.agentId ?? parseAgentSessionKey(params.target.canonicalKey)?.agentId,
+      storeAgentId: resolved.databaseAgentId ?? resolved.agentId,
+      storeShared: resolved.databaseAgentId !== undefined,
+    }),
+  });
+  return await removeDeletedSessionSpillFiles(
+    params,
+    await withCommittedHistoryMaintenance(
+      { ...params, env: targetScope.env },
+      async (recordCommit, markCommitted) =>
+        await deleteSqliteSessionEntryLifecycleLocked(
+          targetScope,
+          params,
+          false,
+          undefined,
+          recordCommit,
+          markCommitted,
+        ),
+      { scheduleNext: false },
+    ),
+  );
+}
+
+export async function rollbackAgentHarnessSessionEntryLifecycle(
   params: DeleteSessionEntryLifecycleParams & { expectedEntry: SessionEntry },
 ): Promise<DeleteSessionEntryLifecycleResult> {
   const hasExactTarget =
@@ -327,11 +680,13 @@ export async function rollbackSqliteAgentHarnessSessionEntryLifecycle(
   ) {
     throw new Error(expectedEntryError ?? MODEL_SELECTION_LOCK_REMOVAL_MESSAGE);
   }
-  return await deleteSqliteSessionEntryLifecycleInternal(params, true);
+  return (
+    deleteMemorySessionEntryLifecycle(params, true) ??
+    deleteSqliteSessionEntryLifecycleInternal(params, true)
+  );
 }
 
-/** Rolls back one exact locked CLI row created by a failed plugin initializer. */
-export async function rollbackSqlitePluginOwnedSessionEntryLifecycle(
+export async function rollbackPluginOwnedSessionEntryLifecycle(
   params: DeleteSessionEntryLifecycleParams & {
     expectedEntry: SessionEntry;
     expectedPluginOwnerId: string;
@@ -349,40 +704,8 @@ export async function rollbackSqlitePluginOwnedSessionEntryLifecycle(
   ) {
     throw new Error(MODEL_SELECTION_LOCK_REMOVAL_MESSAGE);
   }
-  return await deleteSqliteSessionEntryLifecycleInternal(params, true, expectedPluginOwner);
-}
-
-/** Applies prepared full-row replacements in one validated SQLite transaction. */
-
-function shouldDeleteSqliteSessionEntryLifecycle(
-  entry: SessionEntry | undefined,
-  params: DeleteSessionEntryLifecycleParams,
-): entry is SessionEntry {
-  if (!entry) {
-    return false;
-  }
-  if (
-    params.expectedEntry !== undefined &&
-    !sqliteSessionEntriesEqual(entry, params.expectedEntry)
-  ) {
-    return false;
-  }
-  if (
-    params.expectedSessionId !== undefined &&
-    (params.expectedSessionId === null
-      ? entry.sessionId !== undefined
-      : entry.sessionId !== params.expectedSessionId)
-  ) {
-    return false;
-  }
-  if (
-    params.expectedLifecycleRevision !== undefined &&
-    entry.lifecycleRevision !== params.expectedLifecycleRevision
-  ) {
-    return false;
-  }
-  if (params.expectedUpdatedAt !== undefined && entry.updatedAt !== params.expectedUpdatedAt) {
-    return false;
-  }
-  return true;
+  return (
+    deleteMemorySessionEntryLifecycle(params, true) ??
+    deleteSqliteSessionEntryLifecycleInternal(params, true, expectedPluginOwner)
+  );
 }

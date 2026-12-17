@@ -1,170 +1,235 @@
-/** Repairs interrupted and finalized cron runs while the service starts. */
-import { resolveCronDeliveryPlan, resolveFailureDestination } from "../delivery-plan.js";
+import { asDateTimestampMs } from "@openclaw/normalization-core/number-coercion";
+import { resolveCronCompletionStatus } from "../completion-status.js";
+import { STARTUP_INTERRUPTED_ERROR } from "../execution-error-constants.js";
+import { parseAbsoluteTimeMs } from "../parse.js";
 import type { CronRunLogEntry } from "../run-log-types.js";
-import type { CronJob, CronRunStatus } from "../types.js";
-import type { CronServiceState } from "./state.js";
+import type { InterruptedStartupRun } from "../store/run-recovery.types.js";
+import type {
+  CronFailureNotificationDelivery,
+  CronJob,
+  CronRunStatus,
+  CronTriggerEvalOutcome,
+} from "../types.js";
+import { isRecurringTimeSchedule } from "./jobs-scheduling.js";
+import type { CronJobPolicyContext, DeferredCronNotifications } from "./state.js";
 import {
   applyJobResult,
   applyScriptRunResult,
-  applyTriggerRunResult,
-  type CronTriggerEvalOutcome,
-} from "./timer.js";
+  applyTriggerNoFireResult,
+} from "./timer-outcomes.js";
+import { canReceiveDeferredSessionEvents } from "./timer-session-route.js";
+import { applyTriggerRunResult } from "./timer-trigger.js";
 
-export const STARTUP_INTERRUPTED_ERROR = "cron: job interrupted by gateway restart";
-
-export type InterruptedStartupRun = {
-  jobId: string;
-  taskRunId?: string;
-  runAtMs: number;
-  durationMs: number;
-};
-
-function resolveInterruptedStartupFailureNotificationStatus(params: {
-  state: CronServiceState;
-  job: CronJob;
-}) {
-  if (params.job.delivery?.bestEffort === true) {
-    return "not-requested";
+function resolveOneShotReplacementAtMs(job: CronJob, runningAtMs: number): number | undefined {
+  if (job.schedule.kind !== "at" || !job.enabled) {
+    return undefined;
   }
-  if (resolveFailureDestination(params.job, params.state.deps.cronConfig?.failureDestination)) {
-    return "unknown";
+  const nextRunAtMs = job.state.nextRunAtMs;
+  if (typeof nextRunAtMs !== "number" || nextRunAtMs <= runningAtMs) {
+    return undefined;
   }
-  const primaryPlan = resolveCronDeliveryPlan(params.job);
-  return primaryPlan.mode === "announce" && primaryPlan.requested ? "unknown" : "not-requested";
+  return parseAbsoluteTimeMs(job.schedule.at) === nextRunAtMs ? nextRunAtMs : undefined;
 }
 
 export function markInterruptedStartupRun(params: {
-  state: CronServiceState;
+  state: CronJobPolicyContext;
   job: CronJob;
-  taskRunId?: string;
   runningAtMs: number;
+  primaryDelivery?: CronFailureNotificationDelivery;
+  preservedOccurrenceAtMs?: number;
+  restartRetryAtMs?: number;
   nowMs: number;
 }): InterruptedStartupRun {
   const { job, runningAtMs, nowMs } = params;
-  // A persisted running marker means the gateway stopped mid-run; mark it as a
-  // normal failed run so retries, alerts, and run logs all see one outcome.
-  const failureNotificationStatus = resolveInterruptedStartupFailureNotificationStatus({
-    state: params.state,
-    job,
-  });
-  const previousErrors =
-    typeof job.state.consecutiveErrors === "number" && Number.isFinite(job.state.consecutiveErrors)
-      ? Math.max(0, Math.floor(job.state.consecutiveErrors))
-      : 0;
-
+  const editedSlotAtMs =
+    job.enabled && isRecurringTimeSchedule(job.schedule) && job.state.runningScheduleChangeId
+      ? asDateTimestampMs(job.state.nextRunAtMs)
+      : undefined;
+  const preservedAtMs =
+    editedSlotAtMs ??
+    (job.enabled ? params.preservedOccurrenceAtMs : undefined) ??
+    resolveOneShotReplacementAtMs(job, runningAtMs);
+  const replacementAtMs = preservedAtMs ?? params.restartRetryAtMs;
   params.state.deps.log.warn(
     { jobId: job.id, runningAtMs },
     "cron: marking interrupted running job failed on startup",
   );
 
   job.state.runningAtMs = undefined;
+  job.state.runningReceiptId = undefined;
+  if (editedSlotAtMs === undefined) {
+    delete job.state.runningScheduleChangeId;
+  }
   job.state.lastRunAtMs = runningAtMs;
   job.state.lastRunStatus = "error";
   job.state.lastStatus = "error";
   job.state.lastError = STARTUP_INTERRUPTED_ERROR;
+  delete job.state.unreadNoticeThroughMs;
+  if (job.schedule.kind === "at" && canReceiveDeferredSessionEvents(job)) {
+    job.state.exposedNoticeThroughMs = runningAtMs;
+  }
+  job.state.lastErrorReason = undefined;
   job.state.lastDurationMs = Math.max(0, nowMs - runningAtMs);
-  job.state.consecutiveErrors = previousErrors + 1;
-  job.state.lastDelivered = false;
-  job.state.lastDeliveryStatus = "unknown";
-  job.state.lastDeliveryError = STARTUP_INTERRUPTED_ERROR;
+  job.state.lastDelivered = params.primaryDelivery?.delivered ?? false;
+  job.state.lastDeliveryStatus = params.primaryDelivery?.status ?? "unknown";
+  job.state.lastDeliveryError = params.primaryDelivery
+    ? params.primaryDelivery.error
+    : STARTUP_INTERRUPTED_ERROR;
+  job.state.deliverySuppressionReason = undefined;
   job.state.lastFailureNotificationDelivered = undefined;
-  job.state.lastFailureNotificationDeliveryStatus = failureNotificationStatus;
+  job.state.lastFailureNotificationDeliveryStatus = "not-requested";
   job.state.lastFailureNotificationDeliveryError = undefined;
-  job.state.nextRunAtMs = undefined;
+  job.state.nextRunAtMs = replacementAtMs;
+  if (preservedAtMs === undefined) {
+    job.state.startupCatchupAtMs = params.restartRetryAtMs;
+    if (params.restartRetryAtMs !== undefined) {
+      job.state.restartRetryConsumed = true;
+    } else {
+      delete job.state.restartRetryConsumed;
+    }
+  }
   job.updatedAtMs = nowMs;
 
-  if (job.schedule.kind === "at") {
+  if (job.schedule.kind === "at" && replacementAtMs === undefined) {
+    if (job.enabled) {
+      job.state.oneShotEnded = true;
+    }
     job.enabled = false;
   }
 
   return {
     jobId: job.id,
-    ...(params.taskRunId ? { taskRunId: params.taskRunId } : {}),
+    ...(replacementAtMs === undefined ? {} : { replacementAtMs }),
     runAtMs: runningAtMs,
     durationMs: job.state.lastDurationMs,
   };
 }
 
 export function restoreFinalizedStartupRun(params: {
-  state: CronServiceState;
+  state: CronJobPolicyContext;
   job: CronJob;
   runningAtMs: number;
+  primaryDelivery?: CronFailureNotificationDelivery;
+  preservedOccurrenceAtMs?: number;
   entry: CronRunLogEntry & { status: CronRunStatus };
   scriptResult?: { scriptStateChanged: true; scriptState?: unknown };
   triggerEval?: CronTriggerEvalOutcome;
-}): boolean {
+  triggerStateRetired?: boolean;
+  deferredNotifications: DeferredCronNotifications;
+}): { shouldDelete: boolean; replacementAtMs?: number } | undefined {
   const { state, job, runningAtMs, entry } = params;
-  const startedAt = entry.runAtMs ?? runningAtMs;
+  const triggerOwnership = params.triggerStateRetired ? "stale" : "current";
+  const startedAt = asDateTimestampMs(entry.runAtMs ?? runningAtMs);
+  const endedAt = asDateTimestampMs(entry.ts);
+  if (startedAt === undefined || startedAt < 0 || endedAt === undefined || endedAt < 0) {
+    state.deps.log.warn(
+      { jobId: job.id },
+      "cron: ignoring finalized startup run with an invalid timestamp envelope",
+    );
+    return undefined;
+  }
+  const replacementAtMs =
+    (entry.nextRunAtMs === params.preservedOccurrenceAtMs
+      ? params.preservedOccurrenceAtMs
+      : undefined) ?? resolveOneShotReplacementAtMs(job, startedAt);
+  const persistedNextRunAtMs = asDateTimestampMs(job.state.nextRunAtMs);
+  const scheduleOwnership =
+    typeof job.state.runningScheduleChangeId === "string" ||
+    (job.schedule.kind === "at" &&
+      (!job.enabled ||
+        replacementAtMs !== undefined ||
+        (persistedNextRunAtMs !== undefined && persistedNextRunAtMs > startedAt)))
+      ? "stale"
+      : "current";
+  const retiredTriggerStoppedSchedule =
+    params.triggerStateRetired &&
+    params.triggerEval?.fired === true &&
+    entry.status === "ok" &&
+    entry.nextRunAtMs === undefined;
+  job.state.startupCatchupAtMs = undefined;
+  if (params.triggerEval?.fired === false) {
+    applyTriggerNoFireResult(
+      state,
+      job,
+      { startedAt, endedAt, triggerEval: params.triggerEval },
+      {
+        scheduleMode: scheduleOwnership === "stale" ? "stale-preserve" : "advance",
+        triggerOwnership,
+        replay: true,
+        deferredNotifications: params.deferredNotifications,
+      },
+    );
+    return {
+      shouldDelete: false,
+      ...(replacementAtMs === undefined ? {} : { replacementAtMs }),
+    };
+  }
+  const completionStatus =
+    entry.completionStatus ??
+    resolveCronCompletionStatus({
+      status: entry.status,
+      delivered: entry.delivered,
+      deliveryStatus: entry.deliveryStatus,
+    });
   const shouldDelete = applyJobResult(
     state,
     job,
     {
       ...entry,
+      errorReason: entry.errorReason,
+      completionStatus,
+      deliveryState: {
+        delivered: entry.delivered,
+        status: entry.deliveryStatus ?? "unknown",
+        error: entry.deliveryError,
+        deliverySuppressionReason: entry.deliverySuppressionReason,
+        failureNotification: entry.failureNotificationDelivery ?? { status: "not-requested" },
+      },
       startedAt,
-      endedAt: entry.ts,
+      endedAt,
     },
-    { replayFailureAlertAtMs: entry.ts },
+    {
+      replay: true,
+      primaryDelivery: params.primaryDelivery,
+      scheduleOwnership,
+      ...(scheduleOwnership === "current" && !retiredTriggerStoppedSchedule
+        ? { replaySchedule: { nextRunAtMs: entry.nextRunAtMs } }
+        : {}),
+      deferredNotifications: params.deferredNotifications,
+    },
   );
 
-  // The finalized row captured post-run state before the stale cron store write.
-  job.state.lastDurationMs = entry.durationMs ?? Math.max(0, entry.ts - startedAt);
+  job.state.lastDurationMs = entry.durationMs ?? Math.max(0, endedAt - startedAt);
   job.state.lastErrorReason = entry.errorReason;
-  job.state.lastDelivered = entry.delivered;
-  job.state.lastDeliveryStatus = entry.deliveryStatus;
-  job.state.lastDeliveryError = entry.deliveryError;
-  job.state.lastFailureNotificationDelivered = entry.failureNotificationDelivery?.delivered;
-  job.state.lastFailureNotificationDeliveryStatus = entry.failureNotificationDelivery?.status;
-  job.state.lastFailureNotificationDeliveryError = entry.failureNotificationDelivery?.error;
-  job.state.nextRunAtMs = entry.nextRunAtMs;
-  // The finalized ledger row owns the schedule decision made before the stale
-  // store write. No next run means that one-shot was permanently disabled.
-  if (job.schedule.kind === "at" && entry.nextRunAtMs === undefined) {
-    job.enabled = false;
+  if (entry.failureNotificationDelivery) {
+    job.state.lastFailureNotificationDelivered = entry.failureNotificationDelivery.delivered;
+    job.state.lastFailureNotificationDeliveryStatus = entry.failureNotificationDelivery.status;
+    job.state.lastFailureNotificationDeliveryError = entry.failureNotificationDelivery.error;
+    const lastAlert = job.state.lastFailureAlertAtMs;
+    if (
+      entry.failureNotificationDelivery.status !== "not-requested" &&
+      completionStatus !== "succeeded" &&
+      (lastAlert === undefined || lastAlert < endedAt || lastAlert > state.deps.nowMs())
+    ) {
+      job.state.lastFailureAlertAtMs = endedAt;
+    }
   }
   if (params.triggerEval) {
-    applyTriggerRunResult(job, {
-      status: entry.status,
-      endedAt: entry.ts,
-      triggerEval: params.triggerEval,
-    });
+    applyTriggerRunResult(
+      job,
+      { completionStatus, endedAt, triggerEval: params.triggerEval },
+      { ownsOnceDisarm: scheduleOwnership === "current", triggerOwnership },
+    );
   }
   if (params.scriptResult) {
-    // The payload script is the final writer when a trigger and payload both
-    // update their shared state during the same successful run.
-    applyScriptRunResult(job, { status: entry.status, ...params.scriptResult });
+    applyScriptRunResult(job, { completionStatus, ...params.scriptResult }, { triggerOwnership });
   }
   state.deps.log.info(
     { jobId: job.id, runningAtMs, status: entry.status },
-    "cron: restored finalized task-ledger run on startup",
+    "cron: restored finalized run history on startup",
   );
-  return shouldDelete;
-}
-
-export function mergeManualRunSnapshotAfterReload(params: {
-  state: CronServiceState;
-  jobId: string;
-  snapshot: {
-    enabled: boolean;
-    updatedAtMs: number;
-    state: CronJob["state"];
-  } | null;
-  removed: boolean;
-}) {
-  if (!params.state.store) {
-    return;
-  }
-  if (params.removed) {
-    params.state.store.jobs = params.state.store.jobs.filter((job) => job.id !== params.jobId);
-    return;
-  }
-  if (!params.snapshot) {
-    return;
-  }
-  const reloaded = params.state.store.jobs.find((job) => job.id === params.jobId);
-  if (!reloaded) {
-    return;
-  }
-  reloaded.enabled = params.snapshot.enabled;
-  reloaded.updatedAtMs = params.snapshot.updatedAtMs;
-  reloaded.state = params.snapshot.state;
+  return {
+    shouldDelete,
+    ...(replacementAtMs === undefined ? {} : { replacementAtMs }),
+  };
 }

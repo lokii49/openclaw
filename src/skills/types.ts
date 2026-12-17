@@ -1,5 +1,7 @@
-// Skill types expose the shared skill contracts used by discovery, loading, and runtime flows.
+import type { SkillLibraryFile } from "../../packages/gateway-protocol/src/schema/skill-library.js";
 import type { Skill } from "./loading/skill-contract.js";
+
+export const SKILLS_DISCOVERY_KEY = Symbol.for("openclaw.skillsDiscovery");
 
 export type SkillInstallSpec = {
   id?: string;
@@ -11,6 +13,7 @@ export type SkillInstallSpec = {
   package?: string;
   module?: string;
   url?: string;
+  sha256?: string;
   archive?: string;
   extract?: boolean;
   stripComponents?: number;
@@ -40,41 +43,38 @@ export type SkillInvocationPolicy = {
 
 type SkillCommandDispatchSpec = {
   kind: "tool";
-  /** Name of the tool to invoke (AnyAgentTool.name). */
   toolName: string;
-  /**
-   * How to forward user-provided args to the tool.
-   * - raw: forward the raw args string (no core parsing).
-   */
   argMode?: "raw";
 };
 
 export type SkillTelemetrySource = "bundled" | "unknown" | "workspace";
 
 export type SkillUsagePath = {
-  /** Path visible to the tool runtime when it reads SKILL.md. */
   readPath: string;
-  /** Canonical source SKILL.md path used as the lifecycle identity. */
+  sourceReadPath?: string;
+  sourceFilePath?: string;
   skillFile: string;
   skillName: string;
   skillSource: SkillTelemetrySource;
 };
 
+export type ExplicitSkillSelection = {
+  name: string;
+  path: string;
+};
+
 export type SkillCommandSpec = {
   name: string;
-  /** Canonical SKILL.md path for file-scoped usage accounting. */
+  displayName?: string;
   skillFile?: string;
   skillName: string;
   description: string;
-  /** Bounded source label used for diagnostics. */
+  modelVisible?: boolean;
   skillSource?: SkillTelemetrySource;
-  /** Localized descriptions for native command surfaces that support them. */
+  librarySlug?: string;
   descriptionLocalizations?: Record<string, string>;
-  /** Optional deterministic dispatch behavior for this command. */
   dispatch?: SkillCommandDispatchSpec;
-  /** Native prompt template used by Claude-bundle command markdown files. */
   promptTemplate?: string;
-  /** Source markdown path for bundle-backed commands. */
   sourceFilePath?: string;
 };
 
@@ -100,6 +100,7 @@ export type SkillEntry = {
   syncSourceDir?: string;
   syncDirName?: string;
   disableCommandDispatch?: boolean;
+  librarySlug?: string;
 };
 
 export type SkillEligibilityContext = {
@@ -115,22 +116,37 @@ export type SkillEligibilityContext = {
   };
 };
 
-export const WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION = 3;
+export const WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION = 8;
 
 export type SkillSnapshot = {
+  librarySelections?: import("../../packages/gateway-protocol/src/schema/skill-library.js").SkillLibrarySelection[];
   prompt: string;
   skills: Array<{
     name: string;
-    /** Config key can differ from the prompt-facing skill name. */
+    source?: Pick<Skill, "filePath" | "fileHost">;
+    gatewayFilePath?: string;
     skillKey?: string;
     primaryEnv?: string;
     requiredEnv?: string[];
   }>;
-  /** Normalized agent-level filter used to build this snapshot; undefined means unrestricted. */
   skillFilter?: string[];
-  /** Effective node-exec eligibility used to select connected node-hosted skills. */
+  skillOverrides?: Record<string, boolean>;
   nodeSkillsEligibility?: SkillEligibilityContext["nodeSkills"];
   resolvedSkills?: Skill[];
+  discoverySkills?: Skill[];
+  skillRoots?: {
+    agentWorkspaceDir: string;
+    executionWorkspaceDir: string;
+  };
   version?: number;
   promptFormatVersion?: number;
+};
+
+export type SkillResourceSourceReader = {
+  readInstructions: (filePath: string, options: { signal?: AbortSignal }) => Promise<string>;
+  resolveExplicitSkill: (selection: ExplicitSkillSelection) => Promise<Skill | null>;
+  readSkillFiles: (
+    skill: Skill,
+    options: { allowMissingRoot: boolean },
+  ) => Promise<SkillLibraryFile[] | null>;
 };

@@ -1,6 +1,4 @@
-/** Runtime barrel for model catalog loading helpers. */
 export {
-  loadManifestModelCatalog,
-  loadModelCatalog,
-  loadModelCatalogSnapshot,
-} from "./model-catalog.js";
+  loadPreparedModelCatalogSnapshot,
+  loadProviderScopedThinkingCatalog,
+} from "./prepared-model-catalog.js";

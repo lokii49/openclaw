@@ -1,11 +1,9 @@
-// Test routing roots for miscellaneous messaging extension suites.
 import { bundledPluginRoot } from "../../scripts/lib/bundled-plugin-paths.mjs";
 
 const messagingExtensionIds = [
   "googlechat",
   "nextcloud-talk",
   "nostr",
-  "qqbot",
   "synology-chat",
   "tlon",
   "twitch",

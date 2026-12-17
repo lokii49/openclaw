@@ -1,314 +1,638 @@
-import type { ContextEngineSessionTarget } from "../../../context-engine/types.js";
-import { createAgentHarnessTaskRuntimeScope } from "../../../tasks/agent-harness-task-runtime-scope.js";
-import type { ToolOutcomeObserver } from "../../agent-tools.before-tool-call.js";
-import type { AuthProfileStore } from "../../auth-profiles.js";
-import { resolveDelegationCapability } from "../../delegation-capability.js";
-import type { AgentHarnessRuntimeArtifactBinding } from "../../harness/runtime-artifact.types.js";
+import * as sourceTurn from "../../../auto-reply/reply/source-turn-id.js";
+import { captureSessionTranscriptTargetBinding } from "../../../config/sessions/transcript-target-binding.js";
+import { attachModelProviderRuntimePluginHandle } from "../../../plugins/provider-hook-runtime.js";
+import { getGatewayContextResolver } from "../../../plugins/runtime/gateway-request-scope.js";
+import { projectToolGrant } from "../../../shared/tool-grant.js";
+import { copyExplicitSkillSelectionFileHost } from "../../../skills/discovery/skill-command-provenance.js";
+import { readAccessProgramFallback } from "../../access-program-fallback.js";
+import * as runAdmission from "../../admitted-run-context.js";
+import { createAgentHarnessCompletionScope } from "../../agent-harness-completion-scope.js";
+import { resizeExecApprovalContinuationPrompt } from "../../bash-tools.exec-approval-output.js";
+import { DEFAULT_CONTEXT_TOKENS } from "../../defaults.js";
+import { prepareDelegationCapability } from "../../delegation-capability.js";
+import { agentHarnessBuildsOpenClawTools } from "../../harness/tool-surface.js";
 import { applyAuthHeaderOverride, applyLocalNoAuthHeaderOverride } from "../../model-auth.js";
-import type { AgentRuntimePlan } from "../../runtime-plan/types.js";
-import { createToolTerminalObserver } from "../../tool-terminal-outcome.js";
-import type { SystemAgentToolOptions } from "../../tools/system-agent-tool.js";
-import { runEmbeddedAttemptWithBackend } from "./backend.js";
 import {
-  EMBEDDED_RUN_LANE_HEARTBEAT_MS,
-  EMBEDDED_RUN_LANE_TIMEOUT_GRACE_MS,
-} from "./lane-runtime.js";
-import type { RunEmbeddedAgentParams } from "./params.js";
-import { resolveSkillWorkshopAttemptParams } from "./skill-workshop-attempt-params.js";
-import type { EmbeddedRunAttemptParams, EmbeddedRunAttemptTrajectoryRecorder } from "./types.js";
+  resolveTurnCyberAccessProgram,
+  resolveCyberAccessProgramForProvider,
+  resolveOperatorCompatibleCyberAccessProgram,
+} from "../../model-catalog-access-programs.js";
+import { recordAdmittedModelRoutingDecision } from "../../model-routing-decision.js";
+import { resolvePermittedOperatorCyberAccessPrograms } from "../../operator-access-program.js";
+import { assertParticipationRuntime } from "../../participation-ceiling.js";
+import { captureAgentPluginRuntimeRefresh } from "../../plugin-runtime-refresh.js";
+import { resolveReplyExpectation } from "../../reply-completion.js";
+import { buildAgentRuntimePlan } from "../../runtime-plan/build.js";
+import { resolveSessionPermissionExecMode } from "../../session-permission-exec-mode.js";
+import { createStableSkillAuthoring } from "../../stable-skill-authoring.js";
+import { copyToolGrant } from "../../tool-policy-shared.js";
+import { resolveLiveToolResultMaxChars } from "../../tool-result-limits.js";
+import { createToolTerminalObserver } from "../../tool-terminal-outcome.js";
+import { preparePluginHarnessWorkspace, resolveHarnessWorkspace } from "../../workspace-sandbox.js";
+import { log } from "../logger.js";
+import { remapExplicitSkillSelectionPath, remapSkillReferencePaths } from "../sandbox-skills.js";
+import { preparePluginHarnessSkills } from "../skill-runtime.js";
+import { mapThinkingLevelForProvider } from "../utils.js";
+import { readDispatchAccessPrograms } from "./access-program.js";
+import { createAttemptContinuationRetryCount } from "./attempt-continuation-retry.js";
+import { withPreparedEmbeddedGatewayTools } from "./attempt-gateway-tools.js";
+import { resolveEmbeddedAttemptMemoryAudience } from "./attempt-memory-audience.js";
+import { applyResolvedToolPromptFinalizer } from "./attempt-prompt-support.js";
+import { createPreparedSessionTargetAssertion } from "./attempt-session-target.js";
+import { EMBEDDED_RUN_ATTEMPT_DISPATCH_STAGE } from "./attempt-stage-timing.js";
+import { prepareAttemptSystemPromptAdditions } from "./attempt-system-prompt-additions.js";
+import { flushEmbeddedAttemptTrajectoryRecorder } from "./attempt-trajectory-flush.js";
+import { prepareEmbeddedHarnessTrajectory } from "./attempt-trajectory.js";
+import { resolveAttemptDispatchSessionTarget } from "./attempt-transcript-helpers.js";
+import { resolveAttemptDispatchApiKey } from "./auth-store.js";
+import { runEmbeddedAttemptWithBackend } from "./backend.js";
+import type { PreparedEmbeddedAttemptDispatchInput } from "./execution-context.js";
+import { resolveEmbeddedAttemptBasePrompt } from "./helpers.js";
+import { buildPromptImageFailureNotice, formatPromptImageHydrationError } from "./images.js";
+import type { EmbeddedRunAttemptInternalParams } from "./internal-params.js";
+import { prepareEmbeddedAttemptPromptExecution } from "./prompt-image-preparation.js";
+import { appendWorkspaceDependencyNotice } from "./runtime-context-prompt.js";
+import { projectEmbeddedMessageContext } from "./shared-run-context.js";
+import { MAX_BEFORE_AGENT_FINALIZE_REVISIONS } from "./terminal-retry-state.js";
+import type {
+  EmbeddedRunAttemptParams,
+  EmbeddedRunAttemptResult,
+  NativeAwareEmbeddedRunAttemptParams,
+} from "./types.js";
 
-type InternalRunParams = RunEmbeddedAgentParams & {
-  sessionFile: string;
-  systemAgentTool?: SystemAgentToolOptions;
-};
+const resolveStableEmbeddedSkillAuthoring = createStableSkillAuthoring();
 
-type AttemptRuntime = {
-  sessionId: string;
-  sessionFile: string;
-  sessionTarget?: ContextEngineSessionTarget;
-  sessionKey?: string;
-  trajectorySessionFile: string;
-  trajectoryRecorder?: EmbeddedRunAttemptTrajectoryRecorder;
-  workspaceDir: string;
-  isCanonicalWorkspace: boolean;
-  agentDir: string;
-  contextEngine?: EmbeddedRunAttemptParams["contextEngine"];
-  contextTokenBudget?: number;
-  contextWindowInfo?: EmbeddedRunAttemptParams["contextWindowInfo"];
-  prompt: string;
-  provider: string;
-  modelId: string;
-  requestedModelId: string;
-  fallbackActive: boolean;
-  fallbackReason: string | null;
-  agentHarnessId: string;
-  expectedRuntimeArtifact?: AgentHarnessRuntimeArtifactBinding;
-  runtimePlan: AgentRuntimePlan;
-  model: EmbeddedRunAttemptParams["model"];
-  resolvedApiKey?: string;
-  authProfileId?: string;
-  authProfileIdSource: "auto" | "user";
-  initialReplayState: NonNullable<EmbeddedRunAttemptParams["initialReplayState"]>;
-  authStorage: EmbeddedRunAttemptParams["authStorage"];
-  authProfileStore: AuthProfileStore;
-  toolAuthProfileStore?: AuthProfileStore;
-  modelRegistry: EmbeddedRunAttemptParams["modelRegistry"];
-  agentId: string;
-  beforeAgentStartResult: EmbeddedRunAttemptParams["beforeAgentStartResult"];
-  thinkLevel: EmbeddedRunAttemptParams["thinkLevel"];
-  fastMode: EmbeddedRunAttemptParams["fastMode"];
-  fastModeStartedAtMs?: number;
-  fastModeAutoOnSeconds?: number;
-  fastModeAutoProgressState?: EmbeddedRunAttemptParams["fastModeAutoProgressState"];
-  toolResultFormat: EmbeddedRunAttemptParams["toolResultFormat"];
-  skipPreparedUserTurnMessage: boolean;
-  apiKeyInfo: Parameters<typeof applyLocalNoAuthHeaderOverride>[1];
-  runtimeAuthActive: boolean;
-  captureRuntimeArtifact: boolean;
-};
+export async function prepareAndDispatchEmbeddedRunAttempt(
+  input: PreparedEmbeddedAttemptDispatchInput,
+  onSettledTurn?: EmbeddedRunAttemptParams["onSettledTurn"],
+) {
+  const { runInput, preparedRuntime, contextEngine, sessionPromptState, terminalRetryState } =
+    input;
+  const params = runInput.runParams;
+  const { workspaceResolution, workspaceDir, bootstrapWorkspaceDir, isCanonicalWorkspace } =
+    runInput;
+  const { agentDir, resolvedSessionKey, resolvedToolResultFormat } = runInput;
+  const { startupStages, emitStartupStageSummary, lifecycleGeneration } = runInput;
+  const progress = runInput.progressController;
+  const { fastModeAutoOnSeconds, fastModeAutoProgressState, fastModeStartedAtMs } = progress;
+  const { maybeAnnounceFastModeAutoOff, notifyExecutionPhase, notifyRunProgress } = progress;
+  const { resolveAttemptFastModeParam } = progress;
+  const {
+    provider,
+    modelId,
+    requestedModelId,
+    expectedHarnessArtifact: expectedArtifact,
+    nativeModelOwned,
+    authStorage,
+    modelRegistry,
+    attemptAuthProfileStore,
+    lockedProfileId,
+    resolveRunAttemptAuthProfileStore,
+  } = preparedRuntime;
+  const runtime = preparedRuntime.snapshot();
+  const ceiling = runAdmission.readRunOperatorAuthority(params)?.participationCeiling;
+  assertParticipationRuntime(ceiling, runtime.agentHarness.id);
+  const effectiveModel = attachModelProviderRuntimePluginHandle(
+    runtime.effectiveModel,
+    runtime.providerRuntimeHandle,
+  );
 
-type AttemptControl = {
-  lifecycleGeneration: string;
-  pluginHarnessOwnsTransport: boolean;
-  laneTaskAbortController: AbortController;
-  laneTaskReleaseController: AbortController;
-  noteLaneTaskProgress: () => void;
-  onToolOutcome: ToolOutcomeObserver;
-  allocateToolOutcomeOrdinal: (toolCallId?: string) => number;
-  onToolStreamBoundary: NonNullable<EmbeddedRunAttemptParams["onToolStreamBoundary"]>;
-  onRunProgress: NonNullable<EmbeddedRunAttemptParams["onRunProgress"]>;
-  onToolResult: NonNullable<EmbeddedRunAttemptParams["onToolResult"]>;
-  onAgentEvent: NonNullable<EmbeddedRunAttemptParams["onAgentEvent"]>;
-  onUserMessagePersisted: NonNullable<EmbeddedRunAttemptParams["onUserMessagePersisted"]>;
-  onUserMessagePersistenceInvalidated: NonNullable<
-    EmbeddedRunAttemptParams["onUserMessagePersistenceInvalidated"]
-  >;
-  getPostCompactionAbortError: () => Error | undefined;
-  setPostCompactionAbortController: (controller: AbortController | undefined) => void;
-  clearPostCompactionAbortController: (controller: AbortController) => void;
-};
+  params.assertModelInput?.(effectiveModel);
+  const { resumeAfterEngineCompaction, afterRepetition } = sessionPromptState.activePrompt;
+  delete sessionPromptState.activePrompt.resumeAfterEngineCompaction;
+  delete sessionPromptState.activePrompt.afterRepetition;
 
-export async function dispatchEmbeddedRunAttempt(input: {
-  params: InternalRunParams;
-  runtime: AttemptRuntime;
-  control: AttemptControl;
-  bootstrapPromptWarningSignaturesSeen: string[];
-  suppressNextUserMessagePersistence: boolean;
-  beforeAgentFinalizeRevisionAttempts: number;
-  maxBeforeAgentFinalizeRevisions: number;
-}): Promise<{
-  rawAttempt: Awaited<ReturnType<typeof runEmbeddedAttemptWithBackend>>;
-  cancellationRequested: boolean;
-}> {
-  const { params, runtime, control } = input;
-  const observeToolTerminal = createToolTerminalObserver(params.runId);
-  const attemptAbortController = new AbortController();
-  control.setPostCompactionAbortController(attemptAbortController);
-  const parentAbortSignal = params.abortSignal;
-  const relayParentAbort = (): void => {
-    control.laneTaskAbortController.abort(parentAbortSignal?.reason);
-    attemptAbortController.abort(parentAbortSignal?.reason);
-  };
-  if (parentAbortSignal?.aborted) {
-    relayParentAbort();
-  } else {
-    parentAbortSignal?.addEventListener("abort", relayParentAbort, { once: true });
+  if (!input.startupStagesEmitted) {
+    startupStages.mark(EMBEDDED_RUN_ATTEMPT_DISPATCH_STAGE.workspace);
   }
-
-  // Native attempts start the heartbeat only after their own timeout watchdog
-  // is armed, keeping preflight inside the requested deadline.
-  let progressInterval: ReturnType<typeof setInterval> | undefined;
-  const stopLaneProgressHeartbeat = () => {
-    if (progressInterval) {
-      clearInterval(progressInterval);
-      progressInterval = undefined;
+  const prompt =
+    sessionPromptState.activePrompt.override ??
+    resolveEmbeddedAttemptBasePrompt({ provider, prompt: params.prompt });
+  const resolvedAttemptApiKey = resolveAttemptDispatchApiKey({
+    apiKeyInfo: runtime.apiKeyInfo,
+    runtimeAuthState: runtime.runtimeAuthState,
+    pluginHarnessOwnsTransport: runtime.pluginHarnessOwnsTransport,
+  });
+  const attemptFastMode = resolveAttemptFastModeParam();
+  const requestedAccessProgram =
+    nativeModelOwned && runtime.agentHarness.id === "codex"
+      ? params.cyberAccessProgram
+      : resolveTurnCyberAccessProgram({
+          program: params.cyberAccessProgram,
+          provider,
+          model: modelId,
+          noticeScope: `log:${resolvedSessionKey ?? params.sessionId}`,
+          notify: (notice) => log.info(notice),
+        });
+  const cyberAccessPrograms = nativeModelOwned
+    ? undefined
+    : await readDispatchAccessPrograms(input, runtime, requestedAccessProgram);
+  const attemptAccessProgram =
+    requestedAccessProgram === undefined
+      ? undefined
+      : resolveOperatorCompatibleCyberAccessProgram(
+          runAdmission.readRunOperatorAuthority(params),
+          cyberAccessPrograms,
+          requestedAccessProgram,
+        );
+  const selectedPromptTarget = { ...sessionPromptState.sessionTarget };
+  const resolvedSessionTarget = await resolveAttemptDispatchSessionTarget({
+    agentId: workspaceResolution.agentId,
+    config: params.config,
+    sessionKey: resolvedSessionKey,
+    promptState: sessionPromptState,
+  });
+  await sessionPromptState.settleOwnedTranscriptProjection(
+    resolvedSessionTarget,
+    params.abortSignal,
+  );
+  const trajectorySessionFile = resolvedSessionTarget?.sessionKey ?? sessionPromptState.sessionFile;
+  if (!input.startupStagesEmitted) {
+    startupStages.mark(EMBEDDED_RUN_ATTEMPT_DISPATCH_STAGE.prompt);
+  }
+  const runtimePlan = buildAgentRuntimePlan({
+    provider,
+    modelId,
+    preparedModelProfile: runtime.preparedModelProfile,
+    ...(preparedRuntime.nativeSessionRuntime?.auth === "native" ? { modelProfile: undefined } : {}),
+    model: effectiveModel,
+    harnessId: runtime.agentHarness.id,
+    harnessRuntime: runtime.agentHarness.id,
+    preparedAuthPlan: runtime.activePreparedAuthPlan,
+    transportConfig: runtime.transportConfig,
+    metadataSnapshot: runtime.pluginMetadataSnapshot,
+    providerRuntimeHandle: runtime.providerRuntimeHandle,
+    config: params.config,
+    workspaceDir,
+    agentDir,
+    agentId: workspaceResolution.agentId,
+    thinkingLevel:
+      runtime.thinking.kind === "native"
+        ? undefined
+        : mapThinkingLevelForProvider(runtime.thinking.level, effectiveModel),
+    extraParamsOverride: { ...params.streamParams, fastMode: attemptFastMode },
+    cyberAccessPrograms,
+    permittedCyberAccessPrograms: resolvePermittedOperatorCyberAccessPrograms(
+      runAdmission.readRunOperatorAuthority(params),
+    ),
+  });
+  if (!params.admittedRunContext) {
+    throw new Error("embedded attempt reached dispatch without an admitted run context");
+  }
+  const admittedRunContext = params.admittedRunContext;
+  const requireActiveAssertion = (signal?: AbortSignal) => {
+    const assertion = runAdmission.resolveAdmittedRunActiveAssertion(admittedRunContext, signal);
+    if (!assertion) {
+      throw new Error("embedded attempt reached dispatch without an active admitted run");
     }
-    attemptAbortController.signal.removeEventListener("abort", stopLaneProgressHeartbeat);
+    return assertion;
   };
-  const startLaneProgressHeartbeat = () => {
-    if (progressInterval || attemptAbortController.signal.aborted) {
-      return;
-    }
-    progressInterval = setInterval(
-      () => control.noteLaneTaskProgress(),
-      EMBEDDED_RUN_LANE_HEARTBEAT_MS,
+  const assertTrajectoryCurrent = requireActiveAssertion(params.abortSignal);
+  const trajectoryRecorder = await prepareEmbeddedHarnessTrajectory({
+    attempt: params,
+    harnessId: runtime.agentHarness.id,
+    model: effectiveModel,
+    modelId,
+    provider,
+    runtimePlan,
+    sessionId: sessionPromptState.sessionId,
+    sessionKey: resolvedSessionKey,
+    sessionFile: trajectorySessionFile,
+    sessionTarget: resolvedSessionTarget,
+    workspaceDir,
+  });
+  assertTrajectoryCurrent();
+  if (!input.startupStagesEmitted) {
+    startupStages.mark(EMBEDDED_RUN_ATTEMPT_DISPATCH_STAGE.runtimePlan);
+    startupStages.mark(EMBEDDED_RUN_ATTEMPT_DISPATCH_STAGE.dispatch);
+    notifyExecutionPhase("attempt_dispatch", { provider, model: modelId });
+    emitStartupStageSummary(EMBEDDED_RUN_ATTEMPT_DISPATCH_STAGE.dispatch);
+  }
+  const fallbackReason = input.resolveRuntimeFallbackReason();
+  const explicitAuthProfile = Boolean(
+    runtime.lastProfileId && runtime.lastProfileId === lockedProfileId,
+  );
+  recordAdmittedModelRoutingDecision({
+    admittedRunContext: params.admittedRunContext,
+    abortSignal: params.abortSignal,
+    requestedProvider: params.modelRoutingProvenance?.requestedProvider ?? runInput.provider,
+    requestedModel:
+      params.modelRoutingProvenance?.requestedModel ?? requestedModelId ?? runInput.modelId,
+    selectedProvider: provider,
+    selectedModel: modelId,
+    selectionMode: explicitAuthProfile ? "explicit" : "automatic",
+    credentialProfileId: runtime.lastProfileId,
+    fallbackSelected:
+      params.modelRoutingProvenance?.stage === "fallback" || Boolean(fallbackReason),
+    fallbackReason: params.modelRoutingProvenance?.fallbackReason,
+  });
+  const { sessionId, sessionFile, suppressNextUserMessagePersistence } = sessionPromptState;
+  const skipPreparedUserTurnMessage = sessionPromptState.activePrompt.internal;
+  const { sessionManager } = params;
+  const { nativeSessionRuntime } = preparedRuntime;
+  const authProfileStore = resolveRunAttemptAuthProfileStore();
+  const toolAuthProfileStore = agentHarnessBuildsOpenClawTools(runtime.agentHarness.id)
+    ? attemptAuthProfileStore
+    : undefined;
+  const captureRuntimeArtifact = Boolean(params.onSuccessfulAuthBinding || expectedArtifact);
+  const beforeAgentFinalizeRevisionAttempts = terminalRetryState.beforeFinalizeRevisionAttempts;
+  const fallbackActive =
+    modelId !== requestedModelId ||
+    params.modelRoutingProvenance?.stage === "fallback" ||
+    Boolean(fallbackReason);
+  const attemptContextEngine =
+    nativeModelOwned && contextEngine?.info.id === "legacy" ? undefined : contextEngine;
+  const preparedExecApprovalContinuation = { prompt, transcriptPrompt: params.transcriptPrompt };
+  const promptRange = params.execApprovalContinuationPromptRange;
+  if (promptRange) {
+    const contextWindowTokens = Math.max(
+      1,
+      Math.floor(
+        runtime.contextTokenBudget ??
+          effectiveModel.contextWindow ??
+          effectiveModel.maxTokens ??
+          DEFAULT_CONTEXT_TOKENS,
+      ),
     );
-    progressInterval.unref?.();
-    attemptAbortController.signal.addEventListener("abort", stopLaneProgressHeartbeat, {
-      once: true,
+    const maxOutputUtf16Units = resolveLiveToolResultMaxChars({ contextWindowTokens });
+    const resize = (outputPrompt: string, range = promptRange) =>
+      resizeExecApprovalContinuationPrompt({ prompt: outputPrompt, range, maxOutputUtf16Units });
+    preparedExecApprovalContinuation.prompt = resize(prompt);
+    preparedExecApprovalContinuation.transcriptPrompt =
+      params.transcriptPrompt === undefined
+        ? undefined
+        : resize(
+            params.transcriptPrompt,
+            params.execApprovalContinuationTranscriptPromptRange ?? promptRange,
+          );
+    params.userTurnTranscriptRecorder?.replaceTextBeforePersistence?.(
+      preparedExecApprovalContinuation.transcriptPrompt ?? preparedExecApprovalContinuation.prompt,
+    );
+  }
+  const assertActiveRun = requireActiveAssertion(params.abortSignal);
+  assertActiveRun();
+  if (runtime.pluginHarnessOwnsTransport) {
+    await params.awaitSessionDiffBaseline?.();
+    assertActiveRun();
+  }
+  using placement = runtime.pluginHarnessOwnsTransport
+    ? await preparePluginHarnessWorkspace({
+        ...params,
+        agentId: workspaceResolution.agentId,
+        cwd: undefined,
+        sessionId,
+        sessionKey: resolvedSessionKey,
+        workspaceDir,
+      })
+    : null;
+  assertActiveRun();
+  const pluginWorkspace = placement?.workspace;
+  const continuationRetryCount = createAttemptContinuationRetryCount(
+    params,
+    runtime,
+    { sessionId, agentDir },
+    assertActiveRun,
+  );
+  const promptMedia = pluginWorkspace
+    ? await prepareEmbeddedAttemptPromptExecution({
+        attempt: { ...params, model: effectiveModel },
+        mediaOwnerAgentId: pluginWorkspace.sessionAgentId,
+        effectiveFsWorkspaceOnly: pluginWorkspace.effectiveFsWorkspaceOnly,
+        effectiveWorkspace: pluginWorkspace.effectiveWorkspace,
+        prompt: "",
+        sandbox: pluginWorkspace.sandbox,
+        skipPromptSubmission: false,
+        pluginHarness: true,
+      })
+    : {
+        images: params.images,
+        imageOrder: params.imageOrder,
+        media: params.media,
+        failedMediaCount: 0,
+        failedMediaReasons: undefined,
+      };
+  if (promptMedia.failedMediaCount) {
+    log.warn(
+      `${formatPromptImageHydrationError(promptMedia, "plugin harness")}; continuing the turn without them`,
+    );
+  }
+  const pluginHarnessPrompt =
+    runtime.pluginHarnessOwnsTransport && params.finalizePromptForResolvedTools
+      ? applyResolvedToolPromptFinalizer({
+          prompt: preparedExecApprovalContinuation.prompt,
+          activeToolNames: [],
+          finalize: params.finalizePromptForResolvedTools,
+        })
+      : undefined;
+  const pluginSandbox = placement?.sandbox ?? pluginWorkspace?.sandbox;
+  const currentInboundContext = await appendWorkspaceDependencyNotice(
+    params.currentInboundContext,
+    pluginSandbox,
+  );
+  if (params.permissionMode) {
+    params.execOverrides ??= {};
+    params.execOverrides.mode = resolveSessionPermissionExecMode({ mode: params.permissionMode });
+  }
+  const admittedEntry = runInput.sessionAdmission?.entry;
+  const entry = admittedEntry?.sessionId === sessionId ? admittedEntry : undefined;
+  const promptAdditions =
+    !runtime.pluginHarnessOwnsTransport &&
+    params.sessionPersistence === "detached" &&
+    params.disableTools === true &&
+    (params.modelRun === true || params.promptMode === "none")
+      ? { extraSystemPrompt: params.extraSystemPrompt }
+      : await prepareAttemptSystemPromptAdditions({
+          workspaceDir,
+          cwd: params.cwd,
+          entry,
+          senderIsOwner: params.senderIsOwner,
+          admittedRunContext: params.admittedRunContext,
+          agentId: workspaceResolution.agentId,
+          authProfileId: runtime.lastProfileId,
+          config: params.config,
+          extraSystemPrompt: params.extraSystemPrompt,
+          modelId,
+          provider,
+          sessionId,
+          sessionKey: params.sessionKey,
+          storePath: params.sessionTarget?.storePath,
+          toolsAllow: params.toolsAllow,
+        });
+  assertActiveRun();
+  const { skillsSnapshot, skillReferencePaths } = await preparePluginHarnessSkills({
+    assertCurrent: assertActiveRun,
+    attempt: {
+      bootstrapWorkspaceDir,
+      config: params.config,
+      contextTokenBudget: runtime.contextTokenBudget,
+      skillsSnapshot: params.skillsSnapshot,
+      toolExecutionAllow: params.toolExecutionAllow,
+    },
+    effectiveWorkspace: workspaceDir,
+    sandbox: pluginSandbox,
+    sessionAgentId: workspaceResolution.agentId,
+  });
+  const delegationCapability = await prepareDelegationCapability({
+    fallbackActive,
+    run: params,
+    sessionKey: resolvedSessionKey,
+    sessionId,
+    modelProvider: provider,
+    modelId,
+  });
+  assertActiveRun();
+  const { memoryAudience, release: releaseMemoryAudience } =
+    await resolveEmbeddedAttemptMemoryAudience({
+      run: params,
+      agentId: workspaceResolution.agentId,
+      sessionKey: resolvedSessionKey,
+      sessionId,
+      admission: runInput.sessionAdmission,
+      assertCallerCurrent: assertActiveRun,
     });
-  };
-
-  // Timeout recovery can continue after an attempt returns, but a native
-  // transport that ignores its timeout releases the lane after one grace.
-  let timeoutReleaseTimer: ReturnType<typeof setTimeout> | undefined;
-  const clearAttemptTimeoutRelease = () => {
-    if (timeoutReleaseTimer) {
-      clearTimeout(timeoutReleaseTimer);
-      timeoutReleaseTimer = undefined;
-    }
-  };
-  const armAttemptTimeoutRelease = (reason: Error) => {
-    if (timeoutReleaseTimer) {
-      return;
-    }
-    timeoutReleaseTimer = setTimeout(
-      () => control.laneTaskReleaseController.abort(reason),
-      EMBEDDED_RUN_LANE_TIMEOUT_GRACE_MS,
-    );
-    timeoutReleaseTimer.unref?.();
-  };
-
-  let cancellationRequested = false;
-  const rawAttempt = await runEmbeddedAttemptWithBackend({
-    sessionId: runtime.sessionId,
-    sessionKey: runtime.sessionKey,
+  const attemptControls = runInput.laneController.createAttemptControls({
+    admittedRunContext,
+    onAbort: () => params.replyOperation?.abortByUser(),
+  });
+  const pluginRefresh = captureAgentPluginRuntimeRefresh();
+  const preparedSessionTargetBinding =
+    (!sessionManager || params.sessionPersistence === "detached") &&
+    resolvedSessionTarget?.agentId &&
+    resolvedSessionTarget.sessionId &&
+    resolvedSessionTarget.sessionKey &&
+    resolvedSessionTarget.storePath
+      ? captureSessionTranscriptTargetBinding({
+          ...resolvedSessionTarget,
+          agentId: resolvedSessionTarget.agentId,
+          sessionId: resolvedSessionTarget.sessionId,
+          sessionKey: resolvedSessionTarget.sessionKey,
+          storePath: resolvedSessionTarget.storePath,
+        })
+      : undefined;
+  using preparedSessionTargetScope = preparedSessionTargetBinding
+    ? createPreparedSessionTargetAssertion({
+        runId: params.runId,
+        sessionId,
+        sessionPromptState,
+        selectedPromptTarget,
+        isAttemptCurrent: attemptControls.isAttemptCurrent,
+        assertActiveRun,
+      })
+    : undefined;
+  const preparedSessionTarget =
+    preparedSessionTargetBinding && preparedSessionTargetScope
+      ? {
+          target: preparedSessionTargetBinding,
+          assertCurrent: preparedSessionTargetScope.assertCurrent,
+        }
+      : undefined;
+  const memoryScribe = terminalRetryState.completionCheck?.memoryScribe;
+  const attemptBase = {
+    ...(resumeAfterEngineCompaction && { resumeAfterEngineCompaction }),
+    modelCallSequence: (runInput.modelCallSequence ??= { value: 0 }),
+    projectMemoryBudget: runInput.projectMemoryBudget,
+    bindWatchdogAttempt: attemptControls.bindWatchdogAttempt,
+    providerReviewAcknowledgment: params.providerReviewAcknowledgment,
+    awaitSessionDiffBaseline: params.awaitSessionDiffBaseline,
+    pluginRuntimeRefreshPending: pluginRefresh.stopAtStep,
+    registerPluginRuntimeRefreshConsumer: (isCurrent) => {
+      if (attemptControls.isCurrent()) {
+        pluginRefresh.bindConsumer(() => attemptControls.isCurrent() && isCurrent());
+      }
+    },
+    pluginRuntimeRefreshMessages: params.pluginRuntimeRefreshMessages,
+    pluginRuntimeRefreshUserPrompt: params.pluginRuntimeRefreshUserPrompt,
+    continuation: sessionPromptState.continuation,
+    runCleanupSettlement: params.runCleanupSettlement,
+    joinObservation: params.joinObservation,
+    onMemoryFlushModelProgress: params.onMemoryFlushModelProgress,
+    permissionChange: input.permissionChange,
+    admittedRunContext: params.admittedRunContext,
+    startedAtMs: runInput.startedAtMs,
+    contextEngineAgentId: runInput.contextEngineAgentId,
+    ...(runtime.pluginHarnessOwnsTransport ? { sandbox: pluginSandbox } : {}),
+    operation: "attempt",
+    sessionId,
+    sessionKey: resolvedSessionKey,
+    toolUsageRankingSeed: entry?.toolUsageRankingSeed,
+    promptCacheKeepWarm: params.promptCacheKeepWarm ?? entry?.promptCacheKeepWarm,
+    memoryAudience,
     conversationRecall: params.conversationRecall,
     promptCacheKey: params.promptCacheKey,
     sandboxSessionKey: params.sandboxSessionKey,
+    sandboxAgentId: params.sandboxAgentId,
     trigger: params.trigger,
+    terminalReplyExpectation: resolveReplyExpectation(params),
     memoryFlushWritePath: params.memoryFlushWritePath,
+    memoryFlushTools: params.memoryFlushTools,
     messageChannel: params.messageChannel,
     messageProvider: params.messageProvider,
     clientCaps: params.clientCaps,
+    bootstrapUserProfileId: params.bootstrapUserProfileId,
+    sessionUserProfileId: params.sessionUserProfileId,
+    gatewayUiCommandTarget: params.gatewayUiCommandTarget,
+    mcpRequesterProfileId: params.mcpRequesterProfileId,
+    pinnedWidgetAuthoring: params.pinnedWidgetAuthoring,
+    toolBindings: memoryScribe
+      ? {
+          ...params.toolBindings,
+          knowledge_memory_import_progress: memoryScribe.observe,
+          knowledge_memory_import_report: memoryScribe.formatReport,
+        }
+      : params.toolBindings,
     chatType: params.chatType,
     agentAccountId: params.agentAccountId,
+    conversationRoutePeerId: params.conversationRoutePeerId,
     messageTo: params.messageTo,
     messageThreadId: params.messageThreadId,
+    conversationToolPolicy: params.conversationToolPolicy,
     messageActionTurnCapability: params.messageActionTurnCapability,
     groupId: params.groupId,
     groupChannel: params.groupChannel,
     groupSpace: params.groupSpace,
     memberRoleIds: params.memberRoleIds,
     spawnedBy: params.spawnedBy,
-    isCanonicalWorkspace: runtime.isCanonicalWorkspace,
-    senderId: params.senderId,
-    senderName: params.senderName,
-    senderUsername: params.senderUsername,
-    senderE164: params.senderE164,
-    senderIsOwner: params.senderIsOwner,
-    approvalReviewerDeviceId: params.approvalReviewerDeviceId,
-    currentChannelId: params.currentChannelId,
-    chatId: params.chatId,
-    channelContext: params.channelContext,
-    currentMessagingTarget: params.currentMessagingTarget,
-    currentThreadTs: params.currentThreadTs,
-    currentMessageId: params.currentMessageId,
-    currentInboundAudio: params.currentInboundAudio,
-    replyToMode: params.replyToMode,
+    isCanonicalWorkspace,
+    ...projectEmbeddedMessageContext(params),
     hasRepliedRef: params.hasRepliedRef,
-    sessionFile: runtime.sessionFile,
-    sessionTarget: runtime.sessionTarget,
-    trajectorySessionFile: runtime.trajectorySessionFile,
-    trajectoryRecorder: runtime.trajectoryRecorder,
-    workspaceDir: runtime.workspaceDir,
-    cwd: params.cwd,
-    agentDir: runtime.agentDir,
+    sessionFile,
+    ...(sessionManager ? { sessionManager } : { sessionTarget: resolvedSessionTarget }),
+    preparedSessionTarget,
+    trajectoryRecorder: trajectoryRecorder ?? undefined,
+    ...resolveHarnessWorkspace(workspaceDir, params, pluginWorkspace, pluginSandbox),
+    bootstrapWorkspaceDir,
+    permissionMode: params.permissionMode,
+    requireWorkspaceOnly: params.requireWorkspaceOnly,
+    agentDir,
+    preparedModelRuntime: runInput.preparedModelRuntime,
     config: params.config,
+    transportConfig: runtime.transportConfig,
+    toolOverrides: params.toolOverrides,
     allowGatewaySubagentBinding: params.allowGatewaySubagentBinding,
-    ...(runtime.contextEngine
+    ...(attemptContextEngine
       ? {
-          contextEngine: runtime.contextEngine,
-          contextTokenBudget: runtime.contextTokenBudget,
+          contextEngine: attemptContextEngine,
           contextWindowInfo: runtime.contextWindowInfo,
         }
       : {}),
-    skillsSnapshot: params.skillsSnapshot,
-    prompt: runtime.prompt,
-    transcriptPrompt: params.transcriptPrompt,
+    ...(runtime.contextTokenBudget === undefined
+      ? {}
+      : { contextTokenBudget: runtime.contextTokenBudget }),
+    ...(runtime.modelContextWindow === undefined
+      ? {}
+      : { modelContextWindow: runtime.modelContextWindow }),
+    ...(runtime.authoredContextTokenCap === undefined
+      ? {}
+      : { authoredContextTokenCap: runtime.authoredContextTokenCap }),
+    skillsSnapshot,
+    prompt: remapSkillReferencePaths(
+      promptMedia.failedMediaCount
+        ? `${(pluginHarnessPrompt ?? preparedExecApprovalContinuation.prompt).trimEnd()}\n\n${buildPromptImageFailureNotice(promptMedia.failedMediaCount)}`
+        : (pluginHarnessPrompt ?? preparedExecApprovalContinuation.prompt),
+      skillReferencePaths,
+    ),
+    transcriptPrompt:
+      pluginHarnessPrompt !== undefined && params.transcriptPrompt === undefined
+        ? preparedExecApprovalContinuation.prompt
+        : preparedExecApprovalContinuation.transcriptPrompt,
+    finalizePromptForResolvedTools:
+      pluginHarnessPrompt === undefined ? params.finalizePromptForResolvedTools : undefined,
     userTurnTranscriptRecorder: params.userTurnTranscriptRecorder,
-    skipPreparedUserTurnMessage: runtime.skipPreparedUserTurnMessage,
+    onContextEngineTurnCandidate: params.onContextEngineTurnCandidate,
+    skipPreparedUserTurnMessage,
+    afterRepetition,
+    replayCurrentTranscript: sessionPromptState.activePrompt.replayCurrentTranscript,
     currentInboundEventKind: params.currentInboundEventKind,
-    currentInboundContext: params.currentInboundContext,
-    images: params.images,
-    imageOrder: params.imageOrder,
+    currentInboundContext,
+    explicitSkillSelections: params.explicitSkillSelections?.map((selection) =>
+      copyExplicitSkillSelectionFileHost(selection, {
+        ...selection,
+        path: remapExplicitSkillSelectionPath(selection, skillReferencePaths),
+      }),
+    ),
+    images: promptMedia.images,
+    imageOrder: promptMedia.imageOrder,
+    media: promptMedia.media,
     clientTools: params.clientTools,
     disableTools: params.disableTools,
-    provider: runtime.provider,
-    modelId: runtime.modelId,
-    requestedModelId: runtime.requestedModelId,
-    fallbackActive: runtime.fallbackActive,
-    fallbackReason: runtime.fallbackReason,
-    delegationCapability: resolveDelegationCapability({
-      fallbackActive: runtime.fallbackActive,
-      inputProvenance: params.inputProvenance,
-    }),
+    provider,
+    modelId,
+    requestedModelId,
+    fallbackActive,
+    fallbackReason,
+    delegationCapability,
     isFinalFallbackAttempt: params.isFinalFallbackAttempt,
-    agentHarnessId: runtime.agentHarnessId,
-    agentHarnessRuntimeOverride: runtime.agentHarnessId,
+    agentHarnessId: runtime.agentHarness.id,
+    agentHarnessRuntimeOverride: runtime.agentHarness.id,
     modelSelectionLocked: params.modelSelectionLocked,
-    ...(runtime.captureRuntimeArtifact ? { captureRuntimeArtifact: true } : {}),
-    ...(runtime.expectedRuntimeArtifact
-      ? { expectedRuntimeArtifact: runtime.expectedRuntimeArtifact }
-      : {}),
+    ...(captureRuntimeArtifact ? { captureRuntimeArtifact: true } : {}),
+    ...(expectedArtifact?.artifact && { expectedRuntimeArtifact: expectedArtifact.artifact }),
     ...(params.sessionKey
       ? {
-          agentHarnessTaskRuntimeScope: createAgentHarnessTaskRuntimeScope({
+          agentHarnessCompletionScope: createAgentHarnessCompletionScope({
             requesterSessionKey: params.sessionKey,
+            requesterAgentId: workspaceResolution.agentId,
+            gatewayContextResolver: getGatewayContextResolver(params.admittedRunContext),
           }),
         }
       : {}),
-    runtimePlan: runtime.runtimePlan,
-    observeToolTerminal,
+    runtimePlan,
+    observeToolTerminal: createToolTerminalObserver(params.runId),
     model: applyAuthHeaderOverride(
-      applyLocalNoAuthHeaderOverride(runtime.model, runtime.apiKeyInfo),
-      runtime.runtimeAuthActive ? null : runtime.apiKeyInfo,
-      params.config,
+      applyLocalNoAuthHeaderOverride(
+        effectiveModel,
+        runtime.runtimeAuthState ?? runtime.apiKeyInfo,
+      ),
+      runtime.runtimeAuthState !== null ? null : runtime.apiKeyInfo,
+      runtime.transportConfig,
     ),
-    resolvedApiKey: runtime.resolvedApiKey,
-    authProfileId: runtime.authProfileId,
-    authProfileIdSource: runtime.authProfileIdSource,
-    initialReplayState: runtime.initialReplayState,
-    authStorage: runtime.authStorage,
-    authProfileStore: runtime.authProfileStore,
-    toolAuthProfileStore: runtime.toolAuthProfileStore,
-    modelRegistry: runtime.modelRegistry,
-    agentId: runtime.agentId,
-    beforeAgentStartResult: runtime.beforeAgentStartResult,
-    thinkLevel: runtime.thinkLevel,
-    onToolOutcome: control.onToolOutcome,
-    allocateToolOutcomeOrdinal: control.allocateToolOutcomeOrdinal,
-    onToolStreamBoundary: control.onToolStreamBoundary,
-    onRunProgress: control.onRunProgress,
-    fastMode: runtime.fastMode,
+    resolvedApiKey: resolvedAttemptApiKey,
+    authProfileId: runtime.lastProfileId,
+    authProfileIdSource: explicitAuthProfile ? "user" : "auto",
+    initialReplayState: input.replayState,
+    authStorage,
+    authProfileStore,
+    toolAuthProfileStore,
+    modelRegistry,
+    agentId: workspaceResolution.agentId,
+    thinkingExplicit: params.thinkingExplicit,
+    cyberAccessProgram: attemptAccessProgram,
+    onToolOutcome: input.observeToolOutcome,
+    isTurnTainted: input.isTurnTainted,
+    allocateToolOutcomeOrdinal: input.allocateToolOutcomeOrdinal,
+    onToolStreamBoundary: maybeAnnounceFastModeAutoOff,
+    onRunProgress: notifyRunProgress,
+    fastMode: attemptFastMode,
     fastModeAuto: params.fastMode === "auto",
     ...(params.fastMode === "auto"
       ? {
-          fastModeStartedAtMs: runtime.fastModeStartedAtMs,
-          fastModeAutoOnSeconds: runtime.fastModeAutoOnSeconds,
-          fastModeAutoProgressState: runtime.fastModeAutoProgressState,
+          fastModeStartedAtMs,
+          fastModeAutoOnSeconds,
+          fastModeAutoProgressState,
         }
       : {}),
     verboseLevel: params.verboseLevel,
     reasoningLevel: params.reasoningLevel,
-    toolResultFormat: runtime.toolResultFormat,
+    toolResultFormat: resolvedToolResultFormat,
     toolProgressDetail: params.toolProgressDetail,
+    execSession: params.execSession,
     execOverrides: params.execOverrides,
     bashElevated: params.bashElevated,
     timeoutMs: params.timeoutMs,
     runTimeoutOverrideMs: params.runTimeoutOverrideMs,
     runId: params.runId,
-    lifecycleGeneration: control.lifecycleGeneration,
-    abortSignal: attemptAbortController.signal,
-    onAttemptTimeoutArmed: control.pluginHarnessOwnsTransport
-      ? undefined
-      : startLaneProgressHeartbeat,
-    onAttemptTimeout: control.pluginHarnessOwnsTransport ? undefined : armAttemptTimeoutRelease,
-    onAttemptAbort: () => {
-      cancellationRequested = true;
-      if (!params.abortSignal?.aborted) {
-        params.replyOperation?.abortByUser();
-      }
-      if (!control.pluginHarnessOwnsTransport) {
-        stopLaneProgressHeartbeat();
-        control.laneTaskAbortController.abort();
-      }
-    },
+    lifecycleGeneration,
+    abortSignal: attemptControls.abortSignal,
+    onAttemptDeadlineChanged: attemptControls.onAttemptDeadlineChanged,
+    onAttemptTimeout: attemptControls.onAttemptTimeout,
+    onAttemptAbort: attemptControls.onAttemptAbort,
+    onSettledTurn,
     replyOperation: params.replyOperation,
     shouldEmitToolResult: params.shouldEmitToolResult,
     shouldEmitToolOutput: params.shouldEmitToolOutput,
     onPartialReply: params.onPartialReply,
     onAssistantMessageStart: params.onAssistantMessageStart,
+    onCommentaryText: params.onCommentaryText,
     onBlockReply: params.onBlockReply,
     onBlockReplyFlush: params.onBlockReplyFlush,
     blockReplyBreak: params.blockReplyBreak,
@@ -316,20 +640,34 @@ export async function dispatchEmbeddedRunAttempt(input: {
     onReasoningStream: params.onReasoningStream,
     streamReasoningInNonStreamModes: params.streamReasoningInNonStreamModes,
     onReasoningEnd: params.onReasoningEnd,
-    onToolResult: control.onToolResult,
+    onToolResult: params.onToolResult,
     onAgentToolResult: params.onAgentToolResult,
-    onAgentEvent: control.onAgentEvent,
-    // Normalize the shipped harness alias once; attempt internals consume only the canonical flag.
+    onAgentEvent: async (event) => params.onAgentEvent?.(event),
     deferTerminalLifecycle: params.deferTerminalLifecycle ?? params.deferTerminalLifecycleEnd,
+    onDeferredLifecycleOwner: params.onDeferredLifecycleOwner,
+    onDeferredLifecycleAbort: params.onDeferredLifecycleAbort,
     onExecutionPhase: params.onExecutionPhase,
-    extraSystemPrompt: params.extraSystemPrompt,
+    ...promptAdditions,
+    extraSystemPromptTurnContext: params.extraSystemPromptTurnContext,
+    preparedTtsPreferences: params.preparedTtsPreferences,
     sourceReplyDeliveryMode: params.sourceReplyDeliveryMode,
+    messageToolFinalByDefault: params.messageToolFinalByDefault,
+    silentReplyPromptMode: params.silentReplyPromptMode,
     taskSuggestionDeliveryMode: params.taskSuggestionDeliveryMode,
     inputProvenance: params.inputProvenance,
+    trustedInternalHandoff: params.trustedInternalHandoff,
+    scheduledToolPolicy: params.scheduledToolPolicy,
+    runtimePluginToolGrant: params.runtimePluginToolGrant,
+    cronCreatorAuthorityCapability: params.cronCreatorAuthorityCapability,
+    cronCreatorAuthorityUnavailableReason: params.cronCreatorAuthorityUnavailableReason,
     streamParams: params.streamParams,
     modelRun: params.modelRun,
     disableTrajectory: params.disableTrajectory,
-    ...resolveSkillWorkshopAttemptParams(params),
+    skillLibraryAuthoring: resolveStableEmbeddedSkillAuthoring(
+      params.sessionKey,
+      params.skillLibraryAuthoring,
+      runInput.sessionAdmission?.sessionKey === resolvedSessionKey ? entry : undefined,
+    ),
     promptMode: params.promptMode,
     ownerNumbers: params.ownerNumbers,
     enforceFinalTag: params.enforceFinalTag,
@@ -338,45 +676,152 @@ export async function dispatchEmbeddedRunAttempt(input: {
     bootstrapContextMode: params.bootstrapContextMode,
     bootstrapContextRunKind: params.bootstrapContextRunKind,
     jobId: params.jobId,
-    toolsAllow: params.toolsAllow,
+    scheduledRuntimeAuthority: params.scheduledRuntimeAuthority,
+    scheduledRuntimeAuthorityRecoveryRequired: params.scheduledRuntimeAuthorityRecoveryRequired,
+    ...projectToolGrant(copyToolGrant(params.toolsAllow)),
+    toolExecutionAllow: params.toolExecutionAllow,
+    sessionForkRequest: params.sessionForkRequest,
+    toolAuthorityFingerprint: params.toolAuthorityFingerprint,
+    sessionPersistence: params.sessionPersistence,
+    providerStateScope: params.providerStateScope,
+    compactionCountOwner: "caller",
+    onContextAccountingEvent: params.onContextAccountingEvent,
+    onCompactionRequestBudget: params.onCompactionRequestBudget,
+    ...(params.beforeRecoveryCompaction
+      ? { beforeRecoveryCompaction: params.beforeRecoveryCompaction }
+      : {}),
     ...(params.systemAgentTool ? { systemAgentTool: params.systemAgentTool } : {}),
     cleanupBundleMcpOnRunEnd: params.cleanupBundleMcpOnRunEnd,
+    oneShotCliRun: params.oneShotCliRun,
     disableMessageTool: params.disableMessageTool,
     swarmCollector: params.swarmCollector,
     swarmOutputSchema: params.swarmOutputSchema,
-    forceRestartSafeTools: params.forceRestartSafeTools,
+    codeModeOverride: params.codeModeOverride,
+    disableToolSearch: params.disableToolSearch,
+    compactionForbidden: params.disableCompactionRecovery,
+    sessionReadScopeKey: params.sessionReadScopeKey,
+    blindPrompt: params.blindPrompt,
     forceMessageTool: params.forceMessageTool,
-    enableHeartbeatTool: params.enableHeartbeatTool,
-    forceHeartbeatTool: params.forceHeartbeatTool,
     requireExplicitMessageTarget: params.requireExplicitMessageTarget,
     internalEvents: params.internalEvents,
+    runtimeContextFragments: params.runtimeContextFragments,
     bootstrapPromptWarningSignaturesSeen: input.bootstrapPromptWarningSignaturesSeen,
-    bootstrapPromptWarningSignature:
-      input.bootstrapPromptWarningSignaturesSeen[
-        input.bootstrapPromptWarningSignaturesSeen.length - 1
-      ],
-    suppressNextUserMessagePersistence: input.suppressNextUserMessagePersistence,
-    beforeAgentFinalizeRevisionAttempts: input.beforeAgentFinalizeRevisionAttempts,
-    maxBeforeAgentFinalizeRevisions: input.maxBeforeAgentFinalizeRevisions,
+    bootstrapPromptWarningSignature: input.bootstrapPromptWarningSignaturesSeen.at(-1),
+    suppressNextUserMessagePersistence,
+    beforeAgentFinalizeRevisionAttempts,
+    completionCheck: terminalRetryState.completionCheck,
+    maxBeforeAgentFinalizeRevisions: MAX_BEFORE_AGENT_FINALIZE_REVISIONS,
     suppressTranscriptOnlyAssistantPersistence: params.suppressTranscriptOnlyAssistantPersistence,
-    suppressAssistantErrorPersistence: params.suppressAssistantErrorPersistence,
-    onUserMessagePersisted: control.onUserMessagePersisted,
-    onUserMessagePersistenceInvalidated: control.onUserMessagePersistenceInvalidated,
-    onAssistantErrorMessagePersisted: params.onAssistantErrorMessagePersisted,
-  })
-    .catch((err: unknown): never => {
-      throw control.getPostCompactionAbortError() ?? err;
-    })
-    .finally(() => {
-      clearAttemptTimeoutRelease();
-      stopLaneProgressHeartbeat();
-      parentAbortSignal?.removeEventListener?.("abort", relayParentAbort);
-      control.clearPostCompactionAbortController(attemptAbortController);
+    assistantErrorTranscript: params.assistantErrorTranscript,
+    onUserMessagePersisted: sessionPromptState.onUserMessagePersisted,
+    onUserMessagePersistenceInvalidated: () => {
+      sessionPromptState.activePrompt.persisted = false;
+    },
+    prepareAssistantTranscriptMessage: params.prepareAssistantTranscriptMessage,
+    privateCompletion: params.privateCompletion,
+    ...continuationRetryCount.capability,
+  } satisfies Omit<
+    EmbeddedRunAttemptInternalParams,
+    "thinkLevel" | "expectedSessionRuntimeOwnership"
+  > & {
+    agentId: string;
+    sessionKey: string;
+    agentHarnessId: string;
+  };
+  const attemptParams: EmbeddedRunAttemptInternalParams<NativeAwareEmbeddedRunAttemptParams> & {
+    agentId: string;
+    sessionKey: string;
+    agentHarnessId: string;
+  } =
+    runtime.thinking.kind === "native"
+      ? {
+          ...attemptBase,
+          expectedSessionRuntimeOwnership: { model: "native", auth: "native" },
+          ...(runtime.thinking.requestedLevel === undefined
+            ? {}
+            : { thinkLevel: runtime.thinking.requestedLevel }),
+        }
+      : {
+          ...attemptBase,
+          thinkLevel: runtime.thinking.level,
+          ...(runtime.pluginHarnessOwnsTransport &&
+          params.thinkLevel !== undefined &&
+          params.thinkingExplicit !== false
+            ? { requestedThinkLevel: params.thinkLevel }
+            : {}),
+          ...(nativeSessionRuntime
+            ? {
+                expectedSessionRuntimeOwnership: {
+                  model: "native",
+                  auth: nativeSessionRuntime.auth,
+                  ...(nativeSessionRuntime.auth === "host"
+                    ? { modelRef: nativeSessionRuntime.modelRef }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+  sourceTurn.copyChannelSourceTurnContext(attemptParams, params);
+  let rawAttempt: EmbeddedRunAttemptResult;
+  try {
+    rawAttempt = await withPreparedEmbeddedGatewayTools(attemptParams, () => {
+      assertActiveRun();
+      placement?.assertCurrent();
+      return runEmbeddedAttemptWithBackend(attemptParams, nativeSessionRuntime, params.media);
     });
-
-  const postCompactionAbortError = control.getPostCompactionAbortError();
-  if (postCompactionAbortError) {
-    throw postCompactionAbortError;
+  } finally {
+    attemptControls.close();
+    try {
+      if (trajectoryRecorder) {
+        await flushEmbeddedAttemptTrajectoryRecorder({
+          runId: params.runId,
+          sessionId,
+          trajectoryRecorder,
+          log,
+        });
+      }
+    } finally {
+      releaseMemoryAudience();
+    }
   }
-  return { rawAttempt, cancellationRequested };
+
+  const originalAccessProgram =
+    params.cyberAccessProgram ??
+    readAccessProgramFallback(runtimePlan.transport.extraParams)?.previous;
+  const effectiveAccessProgram =
+    rawAttempt.cyberAccessProgram ??
+    resolveCyberAccessProgramForProvider(
+      originalAccessProgram,
+      rawAttempt.runtimeModelSelection?.provider ?? provider,
+    ).program;
+  if (originalAccessProgram !== undefined && effectiveAccessProgram !== undefined) {
+    rawAttempt.cyberAccessProgramFallback =
+      effectiveAccessProgram === originalAccessProgram
+        ? undefined
+        : { previous: originalAccessProgram, program: effectiveAccessProgram };
+  }
+  if (
+    params.cyberAccessProgram !== undefined &&
+    params.cyberAccessProgram ===
+      resolveCyberAccessProgramForProvider(
+        params.cyberAccessProgram,
+        rawAttempt.runtimeModelSelection?.provider ?? provider,
+      ).program &&
+    rawAttempt.cyberAccessProgram !== undefined &&
+    rawAttempt.cyberAccessProgram !== params.cyberAccessProgram
+  ) {
+    rawAttempt.cyberAccessProgramRepair = {
+      previous: params.cyberAccessProgram,
+      program: rawAttempt.cyberAccessProgram,
+    };
+  }
+  if (pluginWorkspace?.sandboxRuntime) {
+    rawAttempt.sandboxRuntime = pluginWorkspace.sandboxRuntime;
+  }
+  continuationRetryCount.applyTo(rawAttempt);
+  return {
+    dispatchedAttempt: { rawAttempt, preparedAttempt: attemptParams },
+    runtimePlan,
+    startupStagesEmitted: true,
+  };
 }

@@ -1,22 +1,18 @@
-// Mattermost plugin module implements channel.setup behavior.
-import type { ChannelPlugin } from "./channel-api.js";
+import type { ChannelPlugin } from "openclaw/plugin-sdk/core";
 import {
   describeMattermostAccount,
-  isMattermostConfigured,
   mattermostConfigAdapter,
   mattermostMeta,
   resolveMattermostGatewayAuthBypassPaths,
 } from "./channel-config-shared.js";
 import { MattermostChannelConfigSchema } from "./config-surface.js";
-import type { ResolvedMattermostAccount } from "./mattermost/accounts.js";
-import { mattermostSetupAdapter } from "./setup-core.js";
+import { isMattermostConfigured, type ResolvedMattermostAccount } from "./mattermost/accounts.js";
+import { mattermostSetupContract } from "./setup-core.js";
 import { mattermostSetupWizard } from "./setup-surface.js";
 
 export const mattermostSetupPlugin: ChannelPlugin<ResolvedMattermostAccount> = {
   id: "mattermost",
-  meta: {
-    ...mattermostMeta,
-  },
+  meta: mattermostMeta,
   capabilities: {
     chatTypes: ["direct", "channel", "group", "thread"],
     reactions: true,
@@ -26,10 +22,7 @@ export const mattermostSetupPlugin: ChannelPlugin<ResolvedMattermostAccount> = {
   },
   reload: {
     configPrefixes: ["channels.mattermost"],
-    /**
-     * accounts.default is promoted; named resolution merges only channel-wide fields
-     * plus the selected account. Runtime monitor, debounce, and ingress use accountId.
-     */
+    noopPrefixes: ["messages.inbound"],
     accountScopedRestart: true,
   },
   configSchema: MattermostChannelConfigSchema,
@@ -41,6 +34,6 @@ export const mattermostSetupPlugin: ChannelPlugin<ResolvedMattermostAccount> = {
   gateway: {
     resolveGatewayAuthBypassPaths: resolveMattermostGatewayAuthBypassPaths,
   },
-  setup: mattermostSetupAdapter,
+  setupContract: mattermostSetupContract,
   setupWizard: mattermostSetupWizard,
 };

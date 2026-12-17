@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createQaChannelDriverLifecycle,
   runQaChannelDriverLifecycleScenarios,
+  type QaChannelDriverRuntime,
 } from "./channel-driver-lifecycle.js";
 import type { QaTransportAdapter } from "./qa-transport.js";
 
@@ -65,6 +66,28 @@ describe("QA channel driver lifecycle", () => {
 
     await lifecycle.start();
     await expect(lifecycle.stop()).rejects.toThrow("cleanup failed");
+    expect(lifecycle.state).toEqual({ runtime, status: "running" });
+  });
+
+  it("retries startup after a failed lifecycle transition", async () => {
+    const runtime: QaChannelDriverRuntime = {
+      adapter: { id: "recovered" } as QaTransportAdapter,
+      cleanupBeforeGatewayStop: vi.fn(async () => {}),
+      cleanupAfterGatewayStop: vi.fn(async () => {}),
+      cleanupWithoutGateway: vi.fn(async () => {}),
+    };
+    const createAdapter = vi
+      .fn<() => Promise<QaChannelDriverRuntime>>()
+      .mockRejectedValueOnce(new Error("adapter startup failed"))
+      .mockResolvedValueOnce(runtime);
+    const lifecycle = createQaChannelDriverLifecycle(
+      { channelId: "matrix", driver: "live", outputDir: "/tmp/matrix-lifecycle" },
+      { createAdapter, listAdapterFactories: () => [] },
+    );
+
+    await expect(lifecycle.start()).rejects.toThrow("adapter startup failed");
+    await expect(lifecycle.start()).resolves.toBe(runtime);
+    expect(createAdapter).toHaveBeenCalledTimes(2);
     expect(lifecycle.state).toEqual({ runtime, status: "running" });
   });
 });

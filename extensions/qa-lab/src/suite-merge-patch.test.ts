@@ -1,4 +1,3 @@
-// Qa Lab tests cover suite merge patch plugin behavior.
 import { describe, expect, it } from "vitest";
 import { applyQaMergePatch } from "./suite-merge-patch.js";
 
@@ -54,6 +53,15 @@ describe("applyQaMergePatch", () => {
         deny: ["shell"],
       },
     });
+  });
+
+  it("deletes keys the patch nulls out", () => {
+    expect(
+      applyQaMergePatch(
+        { messages: { groupChat: { mentionPatterns: ["openclaw"], visibleReplies: "automatic" } } },
+        { messages: { groupChat: { mentionPatterns: null } } },
+      ),
+    ).toEqual({ messages: { groupChat: { visibleReplies: "automatic" } } });
   });
 
   it("ignores prototype-mutating object keys", () => {

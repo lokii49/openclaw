@@ -1,9 +1,7 @@
-// Zalo plugin module implements monitor.webhook behavior.
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { resolveClientIp } from "openclaw/plugin-sdk/core";
 import { safeEqualSecret } from "openclaw/plugin-sdk/security-runtime";
-import { readWebhookBodyOrReject } from "openclaw/plugin-sdk/webhook-request-guards";
-import type { ResolvedZaloAccount } from "./accounts.js";
-import type { ZaloRuntimeEnv } from "./monitor.types.js";
 import {
   createFixedWindowRateLimiter,
   createWebhookAnomalyTracker,
@@ -16,9 +14,10 @@ import {
   withResolvedWebhookRequestPipeline,
   WEBHOOK_ANOMALY_COUNTER_DEFAULTS,
   WEBHOOK_RATE_LIMIT_DEFAULTS,
-  resolveClientIp,
-  type OpenClawConfig,
-} from "./runtime-api.js";
+} from "openclaw/plugin-sdk/webhook-ingress";
+import { readWebhookBodyOrReject } from "openclaw/plugin-sdk/webhook-request-guards";
+import type { ResolvedZaloAccount } from "./accounts.js";
+import type { ZaloRuntimeEnv } from "./monitor.types.js";
 import { ZaloWebhookPayloadError } from "./webhook-spool.js";
 
 type ZaloWebhookTarget = {
@@ -29,6 +28,9 @@ type ZaloWebhookTarget = {
   path: string;
   acceptWebhook: (rawEvent: string) => Promise<void>;
 };
+
+const ZALO_WEBHOOK_ACCEPTED_HEADER = "x-openclaw-delivery-accepted";
+const ZALO_WEBHOOK_ACCEPTED_VALUE = "durable";
 
 const webhookTargets = new Map<string, ZaloWebhookTarget[]>();
 const webhookRateLimiter = createFixedWindowRateLimiter({
@@ -45,10 +47,6 @@ const webhookAnomalyTracker = createWebhookAnomalyTracker({
 function clearZaloWebhookSecurityStateForTest(): void {
   webhookRateLimiter.clear();
   webhookAnomalyTracker.clear();
-}
-
-function getZaloWebhookRateLimitStateSizeForTest(): number {
-  return webhookRateLimiter.size();
 }
 
 function getZaloWebhookStatusCounterSizeForTest(): number {
@@ -140,8 +138,6 @@ async function handleZaloWebhookRequest(
         recordWebhookStatus(targets[0]?.runtime, path, res.statusCode);
         return true;
       }
-      // Preserve the historical 401-before-415 ordering for invalid secrets while still
-      // consuming rate-limit budget on unauthenticated guesses.
       if (
         !applyBasicWebhookRequestGuards({
           req,
@@ -164,8 +160,6 @@ async function handleZaloWebhookRequest(
         return true;
       }
       try {
-        // Ack only after the raw envelope is durably appended. The spool reserves
-        // detached drain work before this request's admission root is released.
         await target.acceptWebhook(body.value);
       } catch (error) {
         res.statusCode = error instanceof ZaloWebhookPayloadError ? 400 : 500;
@@ -177,6 +171,7 @@ async function handleZaloWebhookRequest(
         return true;
       }
 
+      res.setHeader(ZALO_WEBHOOK_ACCEPTED_HEADER, ZALO_WEBHOOK_ACCEPTED_VALUE);
       res.statusCode = 200;
       res.end("ok");
       return true;
@@ -186,7 +181,6 @@ async function handleZaloWebhookRequest(
 
 export const zaloWebhookRuntime = {
   clearZaloWebhookSecurityStateForTest,
-  getZaloWebhookRateLimitStateSizeForTest,
   getZaloWebhookStatusCounterSizeForTest,
   handleZaloWebhookRequest,
   registerZaloWebhookTarget,

@@ -1,45 +1,103 @@
-// Qwen plugin module implements stream behavior.
 import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
-import { streamSimple } from "openclaw/plugin-sdk/llm";
+import {
+  clampThinkingLevel,
+  resolveOpenAIModelReasoningEfforts,
+  resolveOpenAIRequestReasoning,
+  streamSimple,
+} from "openclaw/plugin-sdk/llm";
 import type { ProviderWrapStreamFnContext } from "openclaw/plugin-sdk/plugin-entry";
-import { normalizeProviderId } from "openclaw/plugin-sdk/provider-model-shared";
+import {
+  normalizeProviderId,
+  resolveProviderEndpoint,
+} from "openclaw/plugin-sdk/provider-model-shared";
 import {
   createPayloadPatchStreamWrapper,
   isOpenAICompatibleThinkingEnabled,
+  normalizeOpenAICompatibleReasoningReplay,
   setQwenChatTemplateThinking,
+  wrapProviderPayloadHook,
 } from "openclaw/plugin-sdk/provider-stream-shared";
 import {
+  asOptionalObjectRecord,
+  asOptionalRecord as asPayloadRecord,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  isQwen38ModelId,
+  isQwen4MaxModelId,
   isQwenTokenPlanDeepSeekV4ModelId,
   isQwenTokenPlanGlmModelId,
   isQwenTokenPlanKimiModelId,
-  isQwenTokenPlanModelId,
   isQwenTokenPlanThinkingOnlyModelId,
   QWEN_TOKEN_PLAN_LEGACY_PROVIDER_ID,
   QWEN_TOKEN_PLAN_PROVIDER_ID,
+  QWEN_TOKEN_PLAN_CN_BASE_URL,
+  QWEN_TOKEN_PLAN_GLOBAL_BASE_URL,
   supportsQwenTokenPlanGlmMaxThinking,
 } from "./models.js";
 
 type QwenThinkingLevel = ProviderWrapStreamFnContext["thinkingLevel"];
 type QwenThinkingFormat = string | undefined;
-type QwenTokenPlanThinkingContract =
-  | { family: "deepseek-v4" }
+type TokenPlanEffortContract =
+  | { family: "deepseek-v4"; modelId: string }
+  | { family: "glm"; modelId: string; supportsMax: boolean };
+type QwenThinkingContract =
+  | { family: "qwen"; modelGeneration: "3.8" | "4" }
   | { family: "kimi" }
-  | { family: "glm"; supportsMax: boolean };
+  | TokenPlanEffortContract;
 
-function asPayloadRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
+function isTokenPlanEffortContract(
+  contract: QwenThinkingContract | undefined,
+): contract is TokenPlanEffortContract {
+  return contract?.family === "deepseek-v4" || contract?.family === "glm";
 }
 
-function resolveQwenThinkingLevel(
+function resolveQwenThinking(
+  model: Parameters<StreamFn>[0],
   thinkingLevel: QwenThinkingLevel,
   options: Parameters<StreamFn>[2],
-): QwenThinkingLevel {
+  forceThinking: boolean,
+  contract: QwenThinkingContract | undefined,
+  format: QwenThinkingFormat,
+) {
   const runtimeOptions = (options ?? {}) as { reasoningEffort?: unknown; reasoning?: unknown };
   const raw = runtimeOptions.reasoningEffort ?? runtimeOptions.reasoning ?? thinkingLevel;
+  const level = normalizeQwenThinkingLevel(raw, thinkingLevel);
+  const enabled = forceThinking || isOpenAICompatibleThinkingEnabled({ thinkingLevel, options });
+  if (!isTokenPlanEffortContract(contract)) {
+    return { level, enabled, format };
+  }
+  const efforts = resolveOpenAIModelReasoningEfforts({ compat: model.compat });
+  const { thinkingLevelMap } = model;
+  if (
+    !level ||
+    (!efforts && !thinkingLevelMap && !asOptionalObjectRecord(model.compat)?.reasoningEffortMap)
+  ) {
+    return { level, enabled, format, efforts, thinkingLevelMap };
+  }
+  const logicalModel = model.id === contract.modelId ? model : { ...model, id: contract.modelId };
+  const requested =
+    typeof runtimeOptions.reasoningEffort === "string"
+      ? runtimeOptions.reasoningEffort
+      : level !== "adaptive" && thinkingLevelMap?.[level] === null
+        ? clampThinkingLevel(logicalModel, level)
+        : level;
+  const resolved = resolveOpenAIRequestReasoning(logicalModel, requested);
+  return {
+    level: normalizeQwenThinkingLevel(resolved.effort),
+    wireEffort:
+      resolved.effort === undefined || format === "qwen-chat-template"
+        ? null
+        : tokenPlanWireEffort(contract, resolved.effort),
+    enabled: resolved.thinkingEnabled ?? enabled,
+    format,
+    efforts,
+    thinkingLevelMap,
+  };
+}
+
+function normalizeQwenThinkingLevel(raw: unknown, fallback?: QwenThinkingLevel): QwenThinkingLevel {
   if (typeof raw !== "string") {
-    return thinkingLevel;
+    return fallback;
   }
   const normalized = raw.trim().toLowerCase();
   if (normalized === "none") {
@@ -55,7 +113,7 @@ function resolveQwenThinkingLevel(
     case "max":
       return normalized;
     default:
-      return thinkingLevel;
+      return fallback;
   }
 }
 
@@ -78,54 +136,117 @@ function isQwenTokenPlanProviderId(providerId: string): boolean {
   );
 }
 
-function resolveQwenTokenPlanThinkingContract(
+function resolveQwenStreamProviderId(ctx: ProviderWrapStreamFnContext): string | undefined {
+  if (isQwenProviderId(ctx.provider)) {
+    return ctx.provider;
+  }
+  const endpoint = resolveProviderEndpoint(ctx.model?.baseUrl);
+  if (endpoint.endpointClass !== "modelstudio-native") {
+    return undefined;
+  }
+  return endpoint.hostname === new URL(QWEN_TOKEN_PLAN_CN_BASE_URL).hostname ||
+    endpoint.hostname === new URL(QWEN_TOKEN_PLAN_GLOBAL_BASE_URL).hostname
+    ? QWEN_TOKEN_PLAN_PROVIDER_ID
+    : "qwen";
+}
+
+function resolveQwenThinkingContract(
   providerId: string,
   modelId: string,
-): QwenTokenPlanThinkingContract | undefined {
+): QwenThinkingContract | undefined {
+  if (isQwen38ModelId(modelId)) {
+    return { family: "qwen", modelGeneration: "3.8" };
+  }
+  if (isQwen4MaxModelId(modelId)) {
+    return { family: "qwen", modelGeneration: "4" };
+  }
   if (!isQwenTokenPlanProviderId(providerId)) {
     return undefined;
   }
   if (isQwenTokenPlanDeepSeekV4ModelId(modelId)) {
-    return { family: "deepseek-v4" };
+    return { family: "deepseek-v4", modelId };
   }
   if (isQwenTokenPlanKimiModelId(modelId)) {
     return { family: "kimi" };
   }
   if (isQwenTokenPlanGlmModelId(modelId)) {
-    return { family: "glm", supportsMax: supportsQwenTokenPlanGlmMaxThinking(modelId) };
+    return { family: "glm", modelId, supportsMax: supportsQwenTokenPlanGlmMaxThinking(modelId) };
   }
   return undefined;
 }
 
-function patchTokenPlanDeepSeekV4Payload(
+function patchQwenEffortPayload(
   payload: Record<string, unknown>,
   thinkingLevel: QwenThinkingLevel,
   enableThinking: boolean,
+  modelGeneration: "3.8" | "4",
 ): void {
   delete payload.thinking;
-  if (!enableThinking) {
+  if (!enableThinking || payload.thinking_budget !== undefined) {
     delete payload.reasoning_effort;
-    if (Array.isArray(payload.messages)) {
-      for (const message of payload.messages) {
-        if (message && typeof message === "object") {
-          delete (message as Record<string, unknown>).reasoning_content;
-        }
-      }
-    }
     return;
   }
-  payload.reasoning_effort = thinkingLevel === "xhigh" || thinkingLevel === "max" ? "max" : "high";
-  if (!Array.isArray(payload.messages)) {
-    return;
+  if (thinkingLevel === "minimal" || thinkingLevel === "low") {
+    payload.reasoning_effort = "low";
+  } else if (modelGeneration === "3.8") {
+    payload.reasoning_effort = thinkingLevel === "medium" ? "medium" : "xhigh";
+  } else {
+    payload.reasoning_effort =
+      thinkingLevel === "xhigh" || thinkingLevel === "max" ? "xhigh" : "high";
   }
-  for (const message of payload.messages) {
-    if (!message || typeof message !== "object") {
-      continue;
-    }
-    const record = message as Record<string, unknown>;
-    if (record.role === "assistant" && !("reasoning_content" in record)) {
-      record.reasoning_content = "";
-    }
+}
+
+function tokenPlanWireEffort(contract: TokenPlanEffortContract, rawLevel: string | undefined) {
+  if (contract.family === "deepseek-v4") {
+    return rawLevel === "xhigh" || rawLevel === "max" ? "max" : "high";
+  }
+  const effort = rawLevel === "none" ? "none" : normalizeQwenThinkingLevel(rawLevel);
+  return effort === "max" && !contract.supportsMax ? "xhigh" : effort;
+}
+
+function isExcludedEffort(selection: ReturnType<typeof resolveQwenThinking>, value: unknown) {
+  if (!selection.thinkingLevelMap || value === "none") {
+    return false;
+  }
+  const level = normalizeQwenThinkingLevel(value);
+  return (
+    level !== undefined &&
+    level !== "adaptive" &&
+    level !== selection.level &&
+    level !== selection.wireEffort &&
+    selection.thinkingLevelMap[level] === null
+  );
+}
+
+function patchTokenPlanEffortPayload(
+  payload: Record<string, unknown>,
+  contract: TokenPlanEffortContract,
+  rawLevel: string | undefined,
+  enableThinking: boolean,
+  selection: ReturnType<typeof resolveQwenThinking>,
+): void {
+  delete payload.thinking;
+  const { efforts, format, wireEffort } = selection;
+  const effort =
+    wireEffort !== undefined && (rawLevel === selection.level || rawLevel === wireEffort)
+      ? wireEffort
+      : tokenPlanWireEffort(contract, rawLevel);
+  if (contract.family === "deepseek-v4") {
+    normalizeOpenAICompatibleReasoningReplay(payload, { thinkingEnabled: enableThinking });
+  }
+  if (
+    format === "qwen" ||
+    format === "qwen-chat-template" ||
+    !enableThinking ||
+    isExcludedEffort(selection, rawLevel) ||
+    isExcludedEffort(selection, effort) ||
+    !effort ||
+    effort === "off" ||
+    efforts?.includes(effort) === false
+  ) {
+    delete payload.reasoning_effort;
+  } else {
+    payload.reasoning_effort = effort;
   }
 }
 
@@ -135,208 +256,76 @@ function patchTokenPlanKimiPayload(
 ): void {
   delete payload.thinking;
   delete payload.reasoning_effort;
-  if (!enableThinking || !Array.isArray(payload.messages)) {
-    return;
-  }
-  for (const message of payload.messages) {
-    if (!message || typeof message !== "object") {
-      continue;
-    }
-    const record = message as Record<string, unknown>;
-    if (
-      record.role === "assistant" &&
-      Array.isArray(record.tool_calls) &&
-      record.tool_calls.length > 0 &&
-      !("reasoning_content" in record)
-    ) {
-      record.reasoning_content = "";
-    }
-  }
-}
-
-function normalizeTokenPlanThinkingToolChoice(
-  payload: Record<string, unknown>,
-  enableThinking: boolean,
-  forceThinking: boolean,
-): boolean {
-  if (!enableThinking) {
-    return false;
-  }
-  const toolChoice = payload.tool_choice;
-  const toolChoiceType = asPayloadRecord(toolChoice)?.type;
-  if (toolChoiceType === "auto" || toolChoiceType === "none") {
-    payload.tool_choice = toolChoiceType;
-    return true;
-  }
-  const toolChoiceCompatible = toolChoice == null || toolChoice === "auto" || toolChoice === "none";
-  if (toolChoiceCompatible) {
-    return true;
-  }
-  const pinnedToolChoice = toolChoiceType === "tool" || toolChoiceType === "function";
-  if (!forceThinking && pinnedToolChoice) {
-    payload.enable_thinking = false;
-    return false;
-  }
-  payload.tool_choice = "auto";
-  return true;
-}
-
-function enforceQwenTokenPlanPayloadAfterCaller(
-  payload: Record<string, unknown>,
-  tokenPlanContract: QwenTokenPlanThinkingContract | undefined,
-  forceThinking: boolean,
-  requestedEnableThinking: boolean,
-  requestedThinkingLevel: QwenThinkingLevel,
-): void {
-  const hasPayloadThinking = typeof payload.enable_thinking === "boolean";
-  let enableThinking =
-    forceThinking ||
-    (hasPayloadThinking ? payload.enable_thinking !== false : requestedEnableThinking);
-  const rawThinkingLevel =
-    typeof payload.reasoning_effort === "string"
-      ? payload.reasoning_effort
-      : hasPayloadThinking
-        ? undefined
-        : requestedThinkingLevel;
-  if (!forceThinking && rawThinkingLevel === "off") {
-    enableThinking = false;
-  }
-  payload.enable_thinking = enableThinking;
-  enableThinking = normalizeTokenPlanThinkingToolChoice(payload, enableThinking, forceThinking);
-  if (tokenPlanContract?.family === "deepseek-v4") {
-    const thinkingLevel =
-      rawThinkingLevel === "xhigh" || rawThinkingLevel === "max" ? "max" : "high";
-    patchTokenPlanDeepSeekV4Payload(payload, thinkingLevel, enableThinking);
-  } else if (tokenPlanContract?.family === "kimi") {
-    patchTokenPlanKimiPayload(payload, enableThinking);
-  } else if (tokenPlanContract?.family === "glm") {
-    if (Array.isArray(payload.tools) && payload.tools.length > 0) {
-      payload.tool_stream = true;
-    }
-    if (rawThinkingLevel === "none" && enableThinking) {
-      delete payload.thinking;
-    } else {
-      const thinkingLevel =
-        typeof rawThinkingLevel === "string"
-          ? resolveQwenThinkingLevel(rawThinkingLevel as QwenThinkingLevel, undefined)
-          : undefined;
-      patchTokenPlanGlmPayload(
-        payload,
-        thinkingLevel,
-        enableThinking,
-        tokenPlanContract.supportsMax,
-      );
-    }
-  } else {
-    delete payload.thinking;
-    delete payload.reasoning_effort;
-  }
-  delete payload.reasoningEffort;
-  delete payload.reasoning;
-}
-
-function finalizeQwenTokenPlanPayloadAfterCaller(
-  value: unknown,
-  fallbackPayload: Record<string, unknown> | undefined,
-  tokenPlanContract: QwenTokenPlanThinkingContract | undefined,
-  forceThinking: boolean,
-  requestedEnableThinking: boolean,
-  requestedThinkingLevel: QwenThinkingLevel,
-): unknown {
-  const finalPayload = asPayloadRecord(value) ?? fallbackPayload;
-  if (finalPayload) {
-    enforceQwenTokenPlanPayloadAfterCaller(
-      finalPayload,
-      tokenPlanContract,
-      forceThinking,
-      requestedEnableThinking,
-      requestedThinkingLevel,
-    );
-  }
-  return value;
-}
-
-function createQwenTokenPlanConstraintWrapper(
-  baseStreamFn: StreamFn | undefined,
-  tokenPlanContract: QwenTokenPlanThinkingContract | undefined,
-  forceThinking: boolean,
-  thinkingLevel: QwenThinkingLevel,
-): StreamFn {
-  const underlying = baseStreamFn ?? streamSimple;
-  return (model, context, options) => {
-    if (model.api !== "openai-completions" || (!model.reasoning && !forceThinking)) {
-      return underlying(model, context, options);
-    }
-    const requestedThinkingLevel = resolveQwenThinkingLevel(thinkingLevel, options);
-    const requestedEnableThinking =
-      forceThinking || isOpenAICompatibleThinkingEnabled({ thinkingLevel, options });
-    const originalOnPayload = options?.onPayload;
-    return underlying(model, context, {
-      ...options,
-      onPayload(payload, payloadModel) {
-        const payloadObj = asPayloadRecord(payload);
-        const result = originalOnPayload?.(payload, payloadModel);
-        if (result && typeof (result as Promise<unknown>).then === "function") {
-          return Promise.resolve(result).then((resolved) =>
-            finalizeQwenTokenPlanPayloadAfterCaller(
-              resolved,
-              payloadObj,
-              tokenPlanContract,
-              forceThinking,
-              requestedEnableThinking,
-              requestedThinkingLevel,
-            ),
-          );
-        }
-        return finalizeQwenTokenPlanPayloadAfterCaller(
-          result,
-          payloadObj,
-          tokenPlanContract,
-          forceThinking,
-          requestedEnableThinking,
-          requestedThinkingLevel,
-        );
-      },
+  if (enableThinking) {
+    normalizeOpenAICompatibleReasoningReplay(payload, {
+      thinkingEnabled: true,
+      shouldBackfillAssistantMessage: (message) =>
+        Array.isArray(message.tool_calls) && message.tool_calls.length > 0,
     });
-  };
-}
-
-function patchTokenPlanGlmPayload(
-  payload: Record<string, unknown>,
-  thinkingLevel: QwenThinkingLevel,
-  enableThinking: boolean,
-  supportsMax: boolean,
-): void {
-  delete payload.thinking;
-  if (!enableThinking) {
-    delete payload.reasoning_effort;
-    return;
-  }
-  switch (thinkingLevel) {
-    case "minimal":
-    case "low":
-    case "medium":
-    case "high":
-    case "xhigh":
-      payload.reasoning_effort = thinkingLevel;
-      return;
-    case "max":
-      payload.reasoning_effort = supportsMax ? "max" : "xhigh";
-      return;
-    default:
-      delete payload.reasoning_effort;
   }
 }
 
-function readQwenThinkingFormatFromModel(model: Parameters<StreamFn>[0]): QwenThinkingFormat {
-  if (model.api !== "openai-completions") {
+function readQwenThinkingFormatFromModel(
+  model: Parameters<StreamFn>[0],
+  sourceApi?: ProviderWrapStreamFnContext["sourceApi"],
+): QwenThinkingFormat {
+  if ((sourceApi ?? model.api) !== "openai-completions") {
     return undefined;
   }
-  const compat =
-    model.compat && typeof model.compat === "object"
-      ? (model.compat as { thinkingFormat?: unknown })
-      : undefined;
+  const compat = asOptionalObjectRecord(model.compat);
   return typeof compat?.thinkingFormat === "string" ? compat.thinkingFormat : undefined;
+}
+
+function setThinkingEnabled(
+  payload: Record<string, unknown>,
+  selection: ReturnType<typeof resolveQwenThinking>,
+  enabled: boolean,
+) {
+  if (selection.format === "qwen-chat-template") {
+    const template = setQwenChatTemplateThinking(payload, enabled);
+    if (
+      !enabled ||
+      isExcludedEffort(selection, template.reasoning_effort) ||
+      (selection.efforts &&
+        (typeof template.reasoning_effort !== "string" ||
+          !selection.efforts.includes(template.reasoning_effort)))
+    ) {
+      delete template.reasoning_effort;
+    }
+    delete payload.enable_thinking;
+  } else {
+    payload.enable_thinking = enabled;
+  }
+}
+
+function patchQwenThinkingPayload(
+  payloadObj: Record<string, unknown>,
+  modelId: string,
+  selection: ReturnType<typeof resolveQwenThinking>,
+  tokenPlanContract: QwenThinkingContract | undefined,
+): void {
+  const { level, enabled, format } = selection;
+  setThinkingEnabled(payloadObj, selection, enabled);
+  const qwenGeneration = tokenPlanContract
+    ? tokenPlanContract.family === "qwen"
+      ? tokenPlanContract.modelGeneration
+      : undefined
+    : isQwen4MaxModelId(modelId)
+      ? "4"
+      : isQwen38ModelId(modelId)
+        ? "3.8"
+        : undefined;
+  if (qwenGeneration && format === undefined) {
+    patchQwenEffortPayload(payloadObj, level, enabled, qwenGeneration);
+  } else if (isTokenPlanEffortContract(tokenPlanContract)) {
+    patchTokenPlanEffortPayload(payloadObj, tokenPlanContract, level, enabled, selection);
+  } else if (tokenPlanContract?.family === "kimi") {
+    patchTokenPlanKimiPayload(payloadObj, false);
+  } else {
+    delete payloadObj.reasoning_effort;
+  }
+  delete payloadObj.reasoningEffort;
+  delete payloadObj.reasoning;
 }
 
 export function createQwenThinkingWrapper(
@@ -344,56 +333,41 @@ export function createQwenThinkingWrapper(
   thinkingLevel: QwenThinkingLevel,
   thinkingFormat?: QwenThinkingFormat,
   forceThinking = false,
-  tokenPlanContract?: QwenTokenPlanThinkingContract,
+  tokenPlanContract?: QwenThinkingContract,
+  sourceApi?: ProviderWrapStreamFnContext["sourceApi"],
 ): StreamFn {
   return createPayloadPatchStreamWrapper(
     baseStreamFn,
-    ({ payload: payloadObj, model, options }) => {
-      // Thinking-only Token Plan models reject disabled thinking, including /think off.
-      const effectiveThinkingLevel = resolveQwenThinkingLevel(thinkingLevel, options);
-      const enableThinking =
-        forceThinking || isOpenAICompatibleThinkingEnabled({ thinkingLevel, options });
-      const effectiveThinkingFormat = thinkingFormat ?? readQwenThinkingFormatFromModel(model);
-      if (effectiveThinkingFormat === "qwen-chat-template") {
-        setQwenChatTemplateThinking(payloadObj, enableThinking);
-        delete payloadObj.enable_thinking;
-      } else {
-        payloadObj.enable_thinking = enableThinking;
-      }
-      if (tokenPlanContract?.family === "deepseek-v4") {
-        // DashScope's OpenAI endpoint uses enable_thinking, while DeepSeek V4
-        // also requires replay reasoning_content and high/max effort mapping.
-        patchTokenPlanDeepSeekV4Payload(payloadObj, effectiveThinkingLevel, enableThinking);
-      } else if (tokenPlanContract?.family === "kimi") {
-        // Final Token Plan constraints own Kimi replay after caller hooks and
-        // tool-choice normalization; this pass only strips generic fields.
-        patchTokenPlanKimiPayload(payloadObj, false);
-      } else if (tokenPlanContract?.family === "glm") {
-        // GLM accepts OpenClaw's reasoning levels directly; only GLM 5.2 accepts max.
-        patchTokenPlanGlmPayload(
-          payloadObj,
-          effectiveThinkingLevel,
-          enableThinking,
-          tokenPlanContract.supportsMax,
-        );
-      } else {
-        delete payloadObj.reasoning_effort;
-      }
-      delete payloadObj.reasoningEffort;
-      delete payloadObj.reasoning;
+    ({ payload, model, options }) => {
+      const selection = resolveQwenThinking(
+        model,
+        thinkingLevel,
+        options,
+        forceThinking,
+        tokenPlanContract,
+        thinkingFormat ?? readQwenThinkingFormatFromModel(model, sourceApi),
+      );
+      patchQwenThinkingPayload(payload, model.id, selection, tokenPlanContract);
     },
     {
       shouldPatch: ({ model }) =>
-        model.api === "openai-completions" && (model.reasoning || forceThinking),
+        (sourceApi ?? model.api) === "openai-completions" && (model.reasoning || forceThinking),
     },
   );
 }
 
 export function wrapQwenProviderStream(ctx: ProviderWrapStreamFnContext): StreamFn | undefined {
-  if (!isQwenProviderId(ctx.provider) || (ctx.model && ctx.model.api !== "openai-completions")) {
+  const sourceApi = ctx.sourceApi ?? ctx.model?.api;
+  if (sourceApi && sourceApi !== "openai-completions") {
     return undefined;
   }
-  const thinkingFormat = ctx.model ? readQwenThinkingFormatFromModel(ctx.model) : undefined;
+  const streamProviderId = resolveQwenStreamProviderId(ctx);
+  if (!streamProviderId) {
+    return undefined;
+  }
+  const thinkingFormat = ctx.model
+    ? readQwenThinkingFormatFromModel(ctx.model, sourceApi)
+    : undefined;
   const explicitLegacyThinkingFormat =
     normalizeProviderId(ctx.provider) === QWEN_TOKEN_PLAN_LEGACY_PROVIDER_ID &&
     thinkingFormat !== undefined;
@@ -402,27 +376,129 @@ export function wrapQwenProviderStream(ctx: ProviderWrapStreamFnContext): Stream
   }
   const tokenPlanContract = explicitLegacyThinkingFormat
     ? undefined
-    : resolveQwenTokenPlanThinkingContract(ctx.provider, ctx.modelId);
-  const tokenPlanProvider = isQwenTokenPlanProviderId(ctx.provider);
-  const tokenPlanModel =
-    tokenPlanProvider && isQwenTokenPlanModelId(ctx.modelId) && !explicitLegacyThinkingFormat;
-  const forceThinking = tokenPlanModel && isQwenTokenPlanThinkingOnlyModelId(ctx.modelId);
-  let streamFn = createQwenThinkingWrapper(
+    : resolveQwenThinkingContract(streamProviderId, ctx.modelId);
+  const tokenPlanProvider = isQwenTokenPlanProviderId(streamProviderId);
+  const useWireConstraints =
+    (tokenPlanProvider || tokenPlanContract?.family === "qwen") &&
+    !explicitLegacyThinkingFormat &&
+    thinkingFormat === undefined;
+  const forceThinking = useWireConstraints && isQwenTokenPlanThinkingOnlyModelId(ctx.modelId);
+  if (useWireConstraints || isTokenPlanEffortContract(tokenPlanContract)) {
+    const underlying = ctx.streamFn ?? streamSimple;
+    const thinkingLevel = ctx.thinkingLevel;
+    const wireSourceApi = ctx.sourceApi;
+    return (model, context, options) => {
+      if (
+        (wireSourceApi ?? model.api) !== "openai-completions" ||
+        (!model.reasoning && !forceThinking)
+      ) {
+        return underlying(model, context, options);
+      }
+      const selection = resolveQwenThinking(
+        model,
+        thinkingLevel,
+        options,
+        forceThinking,
+        tokenPlanContract,
+        thinkingFormat ?? readQwenThinkingFormatFromModel(model, wireSourceApi),
+      );
+      return underlying(model, context, {
+        ...options,
+        onPayload: wrapProviderPayloadHook(
+          options?.onPayload,
+          (originalPayload, value) => {
+            const payload = asPayloadRecord(value) ?? asPayloadRecord(originalPayload);
+            if (payload) {
+              const payloadThinking =
+                selection.format === "qwen-chat-template"
+                  ? asPayloadRecord(payload.chat_template_kwargs)?.enable_thinking
+                  : payload.enable_thinking;
+              const hasPayloadThinking = typeof payloadThinking === "boolean";
+              let enableThinking =
+                forceThinking || (hasPayloadThinking ? payloadThinking : selection.enabled);
+              const rawThinkingLevel =
+                typeof payload.reasoning_effort === "string"
+                  ? payload.reasoning_effort
+                  : hasPayloadThinking
+                    ? undefined
+                    : selection.level;
+              if (
+                !forceThinking &&
+                (rawThinkingLevel === "off" ||
+                  (tokenPlanContract?.family === "qwen" && rawThinkingLevel === "none"))
+              ) {
+                enableThinking = false;
+              }
+              if (enableThinking && useWireConstraints) {
+                const toolChoice = payload.tool_choice;
+                const toolChoiceType = asPayloadRecord(toolChoice)?.type;
+                if (toolChoiceType === "auto" || toolChoiceType === "none") {
+                  payload.tool_choice = toolChoiceType;
+                } else {
+                  const toolChoiceCompatible =
+                    toolChoice == null || toolChoice === "auto" || toolChoice === "none";
+                  if (!toolChoiceCompatible) {
+                    const pinnedToolChoice =
+                      toolChoiceType === "tool" || toolChoiceType === "function";
+                    if (!forceThinking && pinnedToolChoice) {
+                      enableThinking = false;
+                    } else {
+                      payload.tool_choice = "auto";
+                    }
+                  }
+                }
+              }
+              setThinkingEnabled(payload, selection, enableThinking);
+              if (tokenPlanContract?.family === "qwen") {
+                patchQwenEffortPayload(
+                  payload,
+                  normalizeQwenThinkingLevel(rawThinkingLevel),
+                  enableThinking,
+                  tokenPlanContract.modelGeneration,
+                );
+              } else if (isTokenPlanEffortContract(tokenPlanContract)) {
+                if (
+                  useWireConstraints &&
+                  tokenPlanContract.family === "glm" &&
+                  Array.isArray(payload.tools) &&
+                  payload.tools.length > 0
+                ) {
+                  payload.tool_stream = true;
+                }
+                patchTokenPlanEffortPayload(
+                  payload,
+                  tokenPlanContract,
+                  rawThinkingLevel,
+                  enableThinking,
+                  selection,
+                );
+              } else if (tokenPlanContract?.family === "kimi") {
+                patchTokenPlanKimiPayload(payload, enableThinking);
+              } else {
+                delete payload.thinking;
+                delete payload.reasoning_effort;
+              }
+              delete payload.reasoningEffort;
+              delete payload.reasoning;
+            }
+            return value;
+          },
+          (payload) => {
+            const payloadObj = asPayloadRecord(payload);
+            if (payloadObj) {
+              patchQwenThinkingPayload(payloadObj, model.id, selection, tokenPlanContract);
+            }
+          },
+        ),
+      });
+    };
+  }
+  return createQwenThinkingWrapper(
     ctx.streamFn,
     ctx.thinkingLevel,
     thinkingFormat,
     forceThinking,
     tokenPlanContract,
+    ctx.sourceApi,
   );
-  if (tokenPlanModel) {
-    // Config and request extra_body hooks run outside plugin wrappers. Reapply
-    // model wire constraints after those hooks so invalid fields cannot escape.
-    streamFn = createQwenTokenPlanConstraintWrapper(
-      streamFn,
-      tokenPlanContract,
-      forceThinking,
-      ctx.thinkingLevel,
-    );
-  }
-  return streamFn;
 }

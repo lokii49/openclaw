@@ -1,6 +1,3 @@
-/**
- * Shared Chrome module mocks for Browser server-context tests.
- */
 import { vi } from "vitest";
 import { installChromeUserDataDirHooks } from "./chrome-user-data-dir.test-harness.js";
 
@@ -15,10 +12,11 @@ vi.mock("./chrome.diagnostics.js", () => ({
     message: "mock CDP diagnostic",
     elapsedMs: 1,
   })),
-  formatChromeCdpDiagnostic: vi.fn((diagnostic: { ok: boolean; code?: string; message?: string }) =>
-    diagnostic.ok
-      ? "CDP diagnostic: ready."
-      : `CDP diagnostic: ${diagnostic.code}; ${diagnostic.message}.`,
+  formatChromeCdpDiagnostic: vi.fn(
+    (diagnostic: { ok: boolean; code?: string; message?: string }) =>
+      diagnostic.ok
+        ? "CDP diagnostic: ready."
+        : `CDP diagnostic: ${diagnostic.code}; ${diagnostic.message}.`,
   ),
 }));
 
@@ -36,9 +34,13 @@ vi.mock("./chrome.js", () => ({
   isChromeCdpOwnedByPid: vi.fn(async () => true),
   isChromeCdpReady: vi.fn(async () => true),
   isChromeReachable: vi.fn(async () => true),
+  inspectLocalChromeHeadlessMode: vi.fn(async () => undefined),
   launchOpenClawChrome: vi.fn(async () => {
     throw new Error("unexpected launch");
   }),
   resolveOpenClawUserDataDir: vi.fn(() => chromeUserDataDir.dir),
+  stopOwnedOpenClawChrome: vi.fn<typeof import("./chrome.js").stopOwnedOpenClawChrome>(
+    async () => ({ status: "not-running" }),
+  ),
   stopOpenClawChrome: vi.fn(async () => {}),
 }));

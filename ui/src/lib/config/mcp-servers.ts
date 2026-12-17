@@ -1,31 +1,142 @@
 import { redactSensitiveUrlLikeString } from "@openclaw/net-policy/redact-sensitive-url";
+import { isHttpUrl } from "@openclaw/net-policy/url-protocol";
 import { asNullableRecord as asRecord } from "@openclaw/normalization-core/record-coerce";
+import { collectBaseArrayPaths } from "../../../../src/config/patch-replace-paths.js";
 import { t } from "../../i18n/index.ts";
-import { resolveEditableSnapshotConfig, type RuntimeConfigCapability } from "./index.ts";
+import { registerMcpEnglish } from "../../i18n/locales/en-mcp.ts";
+import { configSettingId, isConfigSettingWithin } from "../config-setting-id.ts";
+import type { RuntimeConfigCapability } from "./runtime-config-capability.ts";
+
+registerMcpEnglish();
+
+export function linkedMcpServerName(
+  setting: string | null | undefined,
+  servers: readonly McpServerSummary[] | null,
+): string | undefined {
+  if (
+    !setting ||
+    !servers ||
+    servers.some(({ name }) => setting === `mcp.servers.${name}.enabled`)
+  ) {
+    return undefined;
+  }
+  const current = servers.find(({ name }) =>
+    isConfigSettingWithin(setting, configSettingId(["mcp", "servers", name])),
+  );
+  if (current) {
+    return setting === configSettingId(["mcp", "servers", current.name, "enabled"])
+      ? undefined
+      : current.name;
+  }
+  const former = servers.filter(({ name }) => {
+    const prefix = `mcp.servers.${name}`;
+    return name.includes(".") && (setting === prefix || setting.startsWith(`${prefix}.`));
+  });
+  return former.length === 1 ? former[0]?.name : undefined;
+}
 
 export const MCP_SERVER_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+
+export type McpServerTransport = "streamable-http" | "sse" | "stdio";
 
 export type McpServerSummary = {
   name: string;
   enabled: boolean;
-  transport: "http" | "stdio" | "invalid";
+  transport: McpServerTransport | "invalid";
   target: string;
   auth: string | null;
+  signIn: "operator" | "requester" | "profile" | null;
   toolFilter: boolean;
   parallel: boolean;
   tls: "verify-off" | "mtls" | null;
 };
 
-export type McpServersPatchBuildResult = { patch: Record<string, unknown> } | { error: string };
+type McpServersPatchBuildResult =
+  | { patch: Record<string, unknown>; replacePaths?: string[] }
+  | { error: string };
 
-export function parseMcpTarget(target: string): Record<string, unknown> | null {
-  if (/^https?:\/\//i.test(target)) {
-    // The runtime defaults URL-only servers to SSE; modern MCP endpoints are
-    // streamable HTTP unless the /sse path convention says otherwise.
-    const transport = /\/sse\/?$/i.test(target.split("?")[0] ?? target) ? "sse" : "streamable-http";
-    return { url: target, transport };
+function splitMcpCommandLine(value: string): string[] | null {
+  const parts: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let tokenStarted = false;
+
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index] ?? "";
+    if (!quote && /\s/u.test(char)) {
+      if (tokenStarted) {
+        parts.push(current);
+        current = "";
+        tokenStarted = false;
+      }
+      continue;
+    }
+    tokenStarted = true;
+    if (char === "\\" && quote === '"') {
+      let slashCount = 1;
+      while (value[index + slashCount] === "\\") {
+        slashCount += 1;
+      }
+      const next = value[index + slashCount];
+      if (next === '"') {
+        current += "\\".repeat(Math.floor(slashCount / 2));
+        if (slashCount % 2 === 0) {
+          quote = null;
+        } else {
+          current += '"';
+        }
+        index += slashCount;
+      } else {
+        current += "\\".repeat(slashCount);
+        index += slashCount - 1;
+      }
+      continue;
+    }
+    if (char === "\\" && quote === null) {
+      const next = value[index + 1];
+      if (next && (next === '"' || next === "'" || /\s/u.test(next))) {
+        current += next;
+        index += 1;
+      } else {
+        current += char;
+      }
+      continue;
+    }
+    if (quote) {
+      if (char === quote) {
+        quote = null;
+      } else {
+        current += char;
+      }
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+    current += char;
   }
-  const [command, ...args] = target.trim().split(/\s+/u);
+
+  if (quote) {
+    return null;
+  }
+  if (tokenStarted) {
+    parts.push(current);
+  }
+  return parts;
+}
+
+export function parseMcpTarget(
+  target: string,
+  transport: McpServerTransport,
+): Record<string, unknown> | null {
+  if (transport !== "stdio") {
+    return isHttpUrl(target) ? { url: target, transport } : null;
+  }
+  if (/^https?:\/\//i.test(target)) {
+    return null;
+  }
+  const [command, ...args] = splitMcpCommandLine(target.trim()) ?? [];
   if (!command) {
     return null;
   }
@@ -40,25 +151,43 @@ export function summarizeMcpServers(
   }
   const servers = asRecord(asRecord(config.mcp)?.servers) ?? {};
   return Object.entries(servers)
-    .map(([name, value]) => {
+    .map<McpServerSummary>(([name, value]) => {
       const server = asRecord(value) ?? {};
       const url = typeof server.url === "string" ? server.url : "";
-      // Command only: stdio args routinely carry tokens, and this projection
-      // is visible to read-only operators.
       const command = typeof server.command === "string" ? server.command : "";
+      const oauth = asRecord(server.oauth);
+      const transport: McpServerSummary["transport"] = command
+        ? "stdio"
+        : url
+          ? server.transport === "streamable-http"
+            ? "streamable-http"
+            : server.transport === undefined || server.transport === "sse"
+              ? "sse"
+              : "invalid"
+          : "invalid";
       return {
         name,
         enabled: server.enabled !== false,
-        transport: url ? ("http" as const) : command ? ("stdio" as const) : ("invalid" as const),
-        target: url ? redactSensitiveUrlLikeString(url) : command,
+        transport,
+        target: command || redactSensitiveUrlLikeString(url),
         auth: typeof server.auth === "string" ? server.auth : null,
+        signIn:
+          server.auth !== "oauth"
+            ? null
+            : oauth?.authProfileId
+              ? "profile"
+              : oauth?.identity === "per-requester"
+                ? "requester"
+                : transport !== "stdio" && transport !== "invalid" && parseMcpTarget(url, transport)
+                  ? "operator"
+                  : null,
         toolFilter: Boolean(server.toolFilter),
         parallel: server.supportsParallelToolCalls === true,
         tls:
           server.sslVerify === false
-            ? ("verify-off" as const)
+            ? "verify-off"
             : server.clientCert || server.clientKey
-              ? ("mtls" as const)
+              ? "mtls"
               : null,
       };
     })
@@ -83,7 +212,6 @@ export function buildToggleMcpServerPatch(
   if (!Object.hasOwn(servers, name)) {
     return { error: t("mcpServers.missing", { name }) };
   }
-  // Enabling deletes the key so the config keeps its enabled-by-default shape.
   return { patch: { [name]: { enabled: enabled ? null : false } } };
 }
 
@@ -92,46 +220,35 @@ export function buildRemoveMcpServerPatch(
   name: string,
 ): McpServersPatchBuildResult {
   return Object.hasOwn(servers, name)
-    ? { patch: { [name]: null } }
+    ? {
+        patch: { [name]: null },
+        replacePaths: collectBaseArrayPaths(servers[name], `mcp.servers.${name}`),
+      }
     : { error: t("mcpServers.missing", { name }) };
 }
 
-/**
- * Apply one mutation to config.mcp.servers through the shared config seam.
- * config.patch uses RFC 7396 merge semantics, so `buildPatch` must return a
- * minimal fragment (with explicit nulls for deletions), never a full config.
- */
 export async function patchMcpServers(
   runtimeConfig: RuntimeConfigCapability,
   options: {
     buildPatch: (servers: Readonly<Record<string, unknown>>) => McpServersPatchBuildResult;
     note: string;
   },
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  try {
-    await runtimeConfig.ensureLoaded();
-    const base = resolveEditableSnapshotConfig(runtimeConfig.state.configSnapshot);
-    if (!base) {
-      return { ok: false, error: t("mcpServers.configUnavailable") };
-    }
+): Promise<void> {
+  await runtimeConfig.ensureLoaded();
+  const patched = await runtimeConfig.patchFromSnapshot((base) => {
     const servers = asRecord(asRecord(base.mcp)?.servers) ?? {};
     const built = options.buildPatch(servers);
-    if ("error" in built) {
-      return { ok: false, error: built.error };
-    }
-    const patched = await runtimeConfig.patch({
-      raw: { mcp: { servers: built.patch } },
-      note: options.note,
-    });
-    if (!patched) {
-      return {
-        ok: false,
-        error: runtimeConfig.state.lastError ?? t("mcpServers.configUnavailable"),
-      };
-    }
-    await runtimeConfig.refresh();
-    return { ok: true };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    return "error" in built
+      ? built
+      : {
+          options: {
+            raw: { mcp: { servers: built.patch } },
+            note: options.note,
+            ...(built.replacePaths?.length ? { replacePaths: built.replacePaths } : {}),
+          },
+        };
+  });
+  if (!patched) {
+    throw new Error(runtimeConfig.state.lastError ?? t("mcpServers.configUnavailable"));
   }
 }

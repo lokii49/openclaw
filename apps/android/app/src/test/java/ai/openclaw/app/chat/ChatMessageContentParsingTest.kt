@@ -1,5 +1,8 @@
 package ai.openclaw.app.chat
 
+import ai.openclaw.app.gateway.GatewayCanvasHostRoute
+import ai.openclaw.app.gateway.GatewayTlsParams
+import ai.openclaw.app.ui.chat.completedToolDisplayName
 import ai.openclaw.app.ui.chat.readBoundedWidgetDocument
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -11,6 +14,61 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ChatMessageContentParsingTest {
+  @Test
+  fun dispatcherCallsDisplayTheCalledToolWithoutChangingCallIdentity() {
+    val cases =
+      listOf(
+        Triple("web_search", "web_search", "Web Search"),
+        Triple("mcp:github:search_issues", "search_issues", "Search Issues"),
+        Triple(" openclaw:core:web_search ", "web_search", "Web Search"),
+        Triple("client:client:exec", "exec", "Exec"),
+        Triple("custom:tool", "custom:tool", "Custom:tool"),
+      )
+    for ((id, name, title) in cases) {
+      val content =
+        Json.parseToJsonElement(
+          """{"type":"toolCall","id":"call-1","name":" TOOL_CALL ","arguments":{"id":"$id","query":"outer query","args":{"query":"OpenClaw release notes October 2026","token":"hidden"}}}""",
+        )
+      val tool = checkNotNull(parseChatMessageContent(content)?.toolActivity)
+      assertEquals("call-1", tool.toolCallId)
+      assertEquals(name, tool.name)
+      assertEquals(title, completedToolDisplayName(tool.name))
+      assertEquals("query: OpenClaw release notes October 2026", tool.detail)
+      assertEquals(Json.parseToJsonElement("""{"query":"OpenClaw release notes October 2026"}"""), tool.arguments)
+    }
+  }
+
+  @Test
+  fun invalidDispatcherIdsKeepTheOriginalDisplayArguments() {
+    for (idField in listOf("", "\"id\":\"\",", "\"id\":\" \",", "\"id\":3,", "\"id\":null,", "\"id\":{},", "\"id\":[],")) {
+      val tool =
+        checkNotNull(
+          parseChatMessageContent(
+            Json.parseToJsonElement("""{"type":"toolCall","id":"call-1","name":"tool_call","arguments":{$idField"query":"outer query","args":{"query":"no id"}}}"""),
+          )?.toolActivity,
+        )
+      assertEquals("tool_call", tool.name)
+      assertEquals("Tool Call", completedToolDisplayName(tool.name))
+      assertEquals("query: outer query", tool.detail)
+      assertEquals(Json.parseToJsonElement("""{"query":"outer query"}"""), tool.arguments)
+    }
+  }
+
+  @Test
+  fun ordinaryToolsDoNotInterpretDispatcherShapedArguments() {
+    for (name in listOf("web_search", "tool_search", "tool_describe")) {
+      val tool =
+        checkNotNull(
+          parseChatMessageContent(
+            Json.parseToJsonElement("""{"type":"toolCall","id":"call-1","name":"$name","arguments":{"id":"read","query":"outer query","args":{"path":"README.md"}}}"""),
+          )?.toolActivity,
+        )
+      assertEquals(name, tool.name)
+      assertEquals("query: outer query", tool.detail)
+      assertEquals(Json.parseToJsonElement("""{"query":"outer query"}"""), tool.arguments)
+    }
+  }
+
   @Test
   fun boundedWidgetDocumentReadAcceptsAtMostLimitAndRejectsOverflow() {
     assertArrayEquals(
@@ -25,13 +83,137 @@ class ChatMessageContentParsingTest {
   }
 
   @Test
-  fun dropsInternalToolBlocksFromDisplayHistory() {
+  fun projectsToolResultsIntoBoundedDisplayActivity() {
     val content =
       Json.parseToJsonElement(
-        """{"type":"toolResult","content":"large internal output"}""",
+        """{"type":"toolResult","toolCallId":"call-1","name":"read","content":"useful output"}""",
       )
 
-    assertNull(parseChatMessageContent(content))
+    assertEquals(
+      ChatMessageContent(
+        type = "toolResult",
+        toolActivity = ChatToolActivity("call-1", "read", null, "useful output", false),
+      ),
+      parseChatMessageContent(content),
+    )
+  }
+
+  @Test
+  fun preservesWebToolNameAndCallIdentityAliases() {
+    for (nameKey in listOf("toolName", "tool_name")) {
+      for (idKey in listOf("toolUseId", "tool_use_id", "callId")) {
+        val parsed =
+          parseChatMessageContent(
+            Json.parseToJsonElement(
+              """{"type":"toolResult","name":" ","toolCallId":" ","$nameKey":"bash","$idKey":"call-1","content":"output"}""",
+            ),
+          )
+        assertEquals(ChatToolActivity("call-1", "bash", null, "output", false), parsed?.toolActivity)
+      }
+    }
+  }
+
+  @Test
+  fun browserPresentationRequiresSuccessfulBrowserResultAndCompleteRoute() {
+    val host = """{"target":"host","profile":"openclaw","targetId":"t1","title":"Travel checklist","url":"https://example.test/travel"}"""
+    val node = """{"target":"node","node":"workstation","profile":"work","targetId":"t2"}"""
+
+    fun parse(
+      tab: String,
+      name: String = "browser",
+      type: String = "toolResult",
+      error: Boolean = false,
+    ) = parseChatMessageContent(
+      Json.parseToJsonElement("""{"type":"$type","toolName":"$name","toolCallId":"browser-1","isError":$error,"details":{"browserTab":$tab},"content":"https://example.test/travel"}"""),
+    )?.toolActivity?.browserTab
+
+    assertEquals(ChatBrowserTab("host", null, "openclaw", "t1", "https://example.test/travel", "Travel checklist"), parse(host))
+    assertEquals(ChatBrowserTab("node", "workstation", "work", "t2", null, null), parse(node))
+    for (invalid in listOf(
+      """{"target":"host","targetId":"t1"}""",
+      """{"target":"node","profile":"work","targetId":"t1"}""",
+      """{"target":"host","node":"workstation","profile":"work","targetId":"t1"}""",
+      """{"target":"host","profile":"work","targetId":" "}""",
+      """{"target":"sandbox","profile":"work","targetId":"t1"}""",
+    )) {
+      assertNull(parse(invalid))
+    }
+    assertNull(parse(host, name = "web_fetch"))
+    assertNull(parse(host, type = "toolCall"))
+    assertNull(parse(host, error = true))
+    val dispatched =
+      checkNotNull(
+        parseChatMessageContent(
+          Json.parseToJsonElement("""{"type":"toolResult","name":"tool_call","toolCallId":"browser-1","arguments":{"id":"browser","args":{}},"details":{"browserTab":$host},"content":"raw result","isError":false}"""),
+        )?.toolActivity,
+      )
+    assertEquals("browser", dispatched.name)
+    assertEquals("raw result", dispatched.result)
+    assertEquals(false, dispatched.isError)
+    assertNull(dispatched.browserTab)
+  }
+
+  @Test
+  fun preservesUnnamedResultsForMatchingWithoutInventingCallIdentity() {
+    val parsed =
+      parseChatMessageContent(
+        Json.parseToJsonElement("""{"type":"tool_result","tool_use_id":"call-1","content":"failure details","isError":true}"""),
+      )
+    assertEquals(ChatToolActivity("call-1", "tool", null, "failure details", true), parsed?.toolActivity)
+    assertNull(parseChatMessageContent(Json.parseToJsonElement("""{"type":"toolResult","content":""}""")))
+  }
+
+  @Test
+  fun boundsToolResultTextAndOnlyProjectsMeaningfulArguments() {
+    val longResult = "x".repeat(2_100)
+    val result =
+      parseChatMessageContent(
+        Json.parseToJsonElement(
+          """{"type":"toolResult","toolCallId":"call-1","name":"exec","content":"$longResult","details":{"secret":"hidden"}}""",
+        ),
+      )
+    val call =
+      parseChatMessageContent(
+        Json.parseToJsonElement(
+          """{"type":"toolCall","id":"call-1","name":"exec","arguments":{"command":"./gradlew test","token":"hidden"}}""",
+        ),
+      )
+
+    assertEquals(2_001, result?.toolActivity?.result?.length)
+    assertEquals("command: ./gradlew test", call?.toolActivity?.detail)
+    assertEquals(null, call?.toolActivity?.result)
+  }
+
+  @Test
+  fun toolResultsKeepAllMeaningfulTextBlocksInOrderWithinTheDisplayLimit() {
+    val parsed =
+      parseChatMessageContent(
+        Json.parseToJsonElement(
+          """{"type":"toolResult","toolCallId":"call-1","content":[{"text":" "},{"text":"first"},{"type":"image","data":"hidden"},{"text":"second"}]}""",
+        ),
+      )
+    assertEquals("first\nsecond", parsed?.toolActivity?.result)
+    val bounded =
+      parseChatMessageContent(
+        Json.parseToJsonElement(
+          """{"type":"toolResult","toolCallId":"call-1","content":[{"text":"${"x".repeat(1_999)}"},{"text":"second"}]}""",
+        ),
+      )
+    assertEquals("x".repeat(1_999) + "…", bounded?.toolActivity?.result)
+  }
+
+  @Test
+  fun progressPresentationRejectsUnknownAndUnboundedPlanStatuses() {
+    val parsed =
+      parseChatMessageContent(
+        Json.parseToJsonElement(
+          """{"type":"toolCall","id":"progress-1","name":"progress_card","arguments":{"plan":[{"step":"Ready","status":"pending"},{"step":"Working","status":"in_progress"},{"step":"Done","status":"completed"},{"step":"Invalid","status":"${"x".repeat(10_000)}"}]}}""",
+        ),
+      )
+    assertEquals(
+      Json.parseToJsonElement("""[{"step":"Ready","status":"pending"},{"step":"Working","status":"in_progress"},{"step":"Done","status":"completed"}]"""),
+      parsed?.toolActivity?.arguments?.get("plan"),
+    )
   }
 
   @Test
@@ -114,7 +296,7 @@ class ChatMessageContentParsingTest {
     val surfaces =
       ChatWidgetSurfaceUrls(
         node = null,
-        operator = ChatWidgetSurface(url = fallbackSurface, tlsFingerprintSha256 = null),
+        operator = GatewayCanvasHostRoute(url = fallbackSurface, tls = null),
       )
 
     val resolved = ChatWidgetUrlResolver.resolvePreferred(surfaces, target, excluding = null)
@@ -131,10 +313,10 @@ class ChatMessageContentParsingTest {
       val oldPin = "aa".repeat(32)
       val newPin = "bb".repeat(32)
       val failedUrl = ChatWidgetUrlResolver.resolve(oldSurface, target)
-      val failedResource = ChatWidgetResource(url = requireNotNull(failedUrl), tlsFingerprintSha256 = oldPin)
+      val failedResource = ChatWidgetResource(url = requireNotNull(failedUrl), tls = GatewayTlsParams(oldPin), surfaceRole = ChatWidgetSurfaceRole.NODE)
       var current =
         ChatWidgetSurfaceUrls(
-          node = ChatWidgetSurface(url = oldSurface, tlsFingerprintSha256 = oldPin),
+          node = GatewayCanvasHostRoute(url = oldSurface, tls = GatewayTlsParams(oldPin)),
           operator = null,
         )
 
@@ -146,7 +328,7 @@ class ChatMessageContentParsingTest {
           refreshNodeSurface = {
             current =
               ChatWidgetSurfaceUrls(
-                node = ChatWidgetSurface(url = newSurface, tlsFingerprintSha256 = newPin),
+                node = GatewayCanvasHostRoute(url = newSurface, tls = GatewayTlsParams(newPin)),
                 operator = null,
               )
             null
@@ -155,7 +337,7 @@ class ChatMessageContentParsingTest {
         )
 
       assertEquals(ChatWidgetUrlResolver.resolve(newSurface, target), resolved?.url)
-      assertEquals(newPin, resolved?.tlsFingerprintSha256)
+      assertEquals(GatewayTlsParams(newPin), resolved?.tls)
     }
 
   @Test
@@ -166,10 +348,10 @@ class ChatMessageContentParsingTest {
       val oldPin = "aa".repeat(32)
       val newPin = "bb".repeat(32)
       val url = requireNotNull(ChatWidgetUrlResolver.resolve(surface, target))
-      val failedResource = ChatWidgetResource(url = url, tlsFingerprintSha256 = oldPin)
+      val failedResource = ChatWidgetResource(url = url, tls = GatewayTlsParams(oldPin), surfaceRole = ChatWidgetSurfaceRole.NODE)
       var current =
         ChatWidgetSurfaceUrls(
-          node = ChatWidgetSurface(url = surface, tlsFingerprintSha256 = oldPin),
+          node = GatewayCanvasHostRoute(url = surface, tls = GatewayTlsParams(oldPin)),
           operator = null,
         )
 
@@ -181,7 +363,7 @@ class ChatMessageContentParsingTest {
           refreshNodeSurface = {
             current =
               ChatWidgetSurfaceUrls(
-                node = ChatWidgetSurface(url = surface, tlsFingerprintSha256 = newPin),
+                node = GatewayCanvasHostRoute(url = surface, tls = GatewayTlsParams(newPin)),
                 operator = null,
               )
             null
@@ -190,7 +372,7 @@ class ChatMessageContentParsingTest {
         )
 
       assertEquals(url, resolved?.url)
-      assertEquals(newPin, resolved?.tlsFingerprintSha256)
+      assertEquals(GatewayTlsParams(newPin), resolved?.tls)
     }
 
   @Test
@@ -203,8 +385,8 @@ class ChatMessageContentParsingTest {
       var refreshCount = 0
       var current =
         ChatWidgetSurfaceUrls(
-          node = ChatWidgetSurface(url = oldSurface, tlsFingerprintSha256 = null),
-          operator = ChatWidgetSurface(url = fallbackSurface, tlsFingerprintSha256 = null),
+          node = GatewayCanvasHostRoute(url = oldSurface, tls = null),
+          operator = GatewayCanvasHostRoute(url = fallbackSurface, tls = null),
         )
       val initialNode = ChatWidgetUrlResolver.resolvePreferred(current, target, excluding = null)
 
@@ -215,7 +397,7 @@ class ChatMessageContentParsingTest {
           currentSurfaceUrls = { current },
           refreshNodeSurface = {
             refreshCount += 1
-            current = current.copy(node = ChatWidgetSurface(url = newSurface, tlsFingerprintSha256 = null))
+            current = current.copy(node = GatewayCanvasHostRoute(url = newSurface, tls = null))
             null
           },
           refreshOperatorSurface = { null },
@@ -248,13 +430,14 @@ class ChatMessageContentParsingTest {
       val failedResource =
         ChatWidgetResource(
           url = requireNotNull(ChatWidgetUrlResolver.resolve(oldSurface, target)),
-          tlsFingerprintSha256 = null,
+          tls = null,
+          surfaceRole = ChatWidgetSurfaceRole.OPERATOR,
         )
       var operatorRefreshCount = 0
       var current =
         ChatWidgetSurfaceUrls(
           node = null,
-          operator = ChatWidgetSurface(url = oldSurface, tlsFingerprintSha256 = null),
+          operator = GatewayCanvasHostRoute(url = oldSurface, tls = null),
         )
 
       val resolved =
@@ -265,7 +448,7 @@ class ChatMessageContentParsingTest {
           refreshNodeSurface = { null },
           refreshOperatorSurface = {
             operatorRefreshCount += 1
-            ChatWidgetSurface(url = newSurface, tlsFingerprintSha256 = null).also {
+            GatewayCanvasHostRoute(url = newSurface, tls = null).also {
               current = current.copy(operator = it)
             }
           },
@@ -276,14 +459,14 @@ class ChatMessageContentParsingTest {
     }
 
   @Test
-  fun parsesImageBlocksOnlyWhenInlineContentExists() {
+  fun parsesInlineAndManagedImageBlocks() {
     val image =
       Json.parseToJsonElement(
         """{"type":"image","mimeType":"image/png","fileName":"chart.png","content":"abc123"}""",
       )
     val managedImage =
       Json.parseToJsonElement(
-        """{"type":"image","mimeType":"image/png","fileName":"chart.png","url":"/api/chat/media/outgoing/main/id"}""",
+        """{"type":"image","artifactId":"artifact_managed_image_11111111-1111-4111-8111-111111111111","mimeType":"image/png","fileName":"chart.png","url":"/api/chat/media/outgoing/main/id","openUrl":"/api/chat/media/outgoing/main/id","alt":"Chart","width":1200,"height":800,"sizeBytes":2048}""",
       )
 
     assertEquals(
@@ -291,9 +474,65 @@ class ChatMessageContentParsingTest {
       parseChatMessageContent(image),
     )
     assertEquals(
-      ChatMessageContent(type = "image", mimeType = "image/png", fileName = "chart.png", base64 = null),
+      ChatMessageContent(
+        type = "image",
+        mimeType = "image/png",
+        fileName = "chart.png",
+        artifactId = "artifact_managed_image_11111111-1111-4111-8111-111111111111",
+        url = "/api/chat/media/outgoing/main/id",
+        openUrl = "/api/chat/media/outgoing/main/id",
+        alt = "Chart",
+        width = 1200,
+        height = 800,
+        sizeBytes = 2048,
+      ),
       parseChatMessageContent(managedImage),
     )
+  }
+
+  @Test
+  fun derivesArtifactIdentityForShippedManagedImageBlocks() {
+    val image =
+      Json.parseToJsonElement(
+        """{"type":"image","mimeType":"image/png","url":"/api/chat/media/outgoing/main/11111111-1111-4111-8111-111111111111/full"}""",
+      )
+
+    assertEquals(
+      "artifact_managed_image_11111111-1111-4111-8111-111111111111",
+      parseChatMessageContent(image)?.artifactId,
+    )
+  }
+
+  @Test
+  fun derivesArtifactIdentityForManagedAudioAndVideoBlocks() {
+    val attachmentId = "22222222-2222-4222-8222-222222222222"
+    val url = "/api/chat/media/outgoing/main/$attachmentId/full"
+
+    assertEquals("artifact_managed_media_$attachmentId", managedMediaArtifactId(url))
+    assertEquals(
+      "artifact_managed_media_$attachmentId",
+      parseChatMessageContent(Json.parseToJsonElement("""{"type":"video","mimeType":"video/mp4","url":"$url"}"""))?.artifactId,
+    )
+  }
+
+  @Test
+  fun parsesSupportedPlaybackRenditions() {
+    val direct =
+      Json.parseToJsonElement(
+        """{"type":"video","mimeType":"video/mp4","playback":"transcode"}""",
+      )
+    val attachment =
+      Json.parseToJsonElement(
+        """{"type":"attachment","attachment":{"kind":"audio","mimeType":"audio/mp4","playback":"native"}}""",
+      )
+    val unsupported =
+      Json.parseToJsonElement(
+        """{"type":"video","mimeType":"video/mp4","playback":"future"}""",
+      )
+
+    assertEquals("transcode", parseChatMessageContent(direct)?.playback)
+    assertEquals("native", parseChatMessageContent(attachment)?.playback)
+    assertEquals(null, parseChatMessageContent(unsupported)?.playback)
   }
 
   @Test
@@ -311,14 +550,87 @@ class ChatMessageContentParsingTest {
   }
 
   @Test
-  fun parsesDirectAndAttachmentAudioBlocks() {
+  fun dropsInlineAudioAndVideoContentThatRequiresManagedArtifacts() {
+    val audio = Json.parseToJsonElement("""{"type":"audio","mimeType":"audio/mpeg","content":"audio-bytes"}""")
+    val video = Json.parseToJsonElement("""{"type":"video","mimeType":"video/mp4","content":"video-bytes"}""")
+
+    assertEquals(ChatMessageContent(type = "audio", mimeType = "audio/mpeg"), parseChatMessageContent(audio))
+    assertEquals(ChatMessageContent(type = "video", mimeType = "video/mp4"), parseChatMessageContent(video))
+  }
+
+  @Test
+  fun preservesFlatGatewayDocumentAttachment() {
+    val attachment =
+      Json.parseToJsonElement(
+        """{"type":"attachment","name":"report.txt","url":"https://example.test/report.txt"}""",
+      )
+
+    assertEquals(
+      ChatMessageContent(type = "file", fileName = "report.txt", url = "https://example.test/report.txt"),
+      parseChatMessageContent(attachment),
+    )
+  }
+
+  @Test
+  fun preservesNestedGatewayDocumentAttachment() {
+    val attachment =
+      Json.parseToJsonElement(
+        """{"type":"attachment","attachment":{"kind":"document","label":"pasted-note.txt","mimeType":"text/plain","sizeBytes":48,"url":"/__openclaw__/pasted-note.txt"}}""",
+      )
+
+    assertEquals(
+      ChatMessageContent(
+        type = "file",
+        mimeType = "text/plain",
+        fileName = "pasted-note.txt",
+        url = "/__openclaw__/pasted-note.txt",
+        sizeBytes = 48,
+      ),
+      parseChatMessageContent(attachment),
+    )
+  }
+
+  @Test
+  fun preservesHistoricalFileAttachment() {
+    val attachment =
+      Json.parseToJsonElement(
+        """{"type":"file","fileName":"summary.pdf","mimeType":"application/pdf","url":"/files/summary.pdf"}""",
+      )
+
+    assertEquals(
+      ChatMessageContent(
+        type = "file",
+        mimeType = "application/pdf",
+        fileName = "summary.pdf",
+        url = "/files/summary.pdf",
+      ),
+      parseChatMessageContent(attachment),
+    )
+  }
+
+  @Test
+  fun dropsUnknownAttachmentKinds() {
+    val attachment =
+      Json.parseToJsonElement(
+        """{"type":"attachment","attachment":{"kind":"future","label":"unknown.bin"}}""",
+      )
+
+    assertNull(parseChatMessageContent(attachment))
+  }
+
+  @Test
+  fun parsesDirectAndAttachmentAudioVideoBlocks() {
     val direct =
       Json.parseToJsonElement(
         """{"type":"audio","mimeType":"audio/mp4","fileName":"voice.m4a"}""",
       )
     val attachment =
       Json.parseToJsonElement(
-        """{"type":"attachment","attachment":{"kind":"audio","mimeType":"audio/mpeg","label":"reply.mp3"}}""",
+        """{"type":"attachment","attachment":{"kind":"audio","mimeType":"audio/mpeg","label":"reply.mp3","artifactId":"artifact_managed_media_33333333-3333-4333-8333-333333333333","url":"/api/chat/media/outgoing/main/33333333-3333-4333-8333-333333333333/full","sizeBytes":4096,"durationMs":2100}}""",
+      )
+    val video =
+      Json.parseToJsonElement(
+        """{"type":"attachment","attachment":{"kind":"video","mimeType":"video/mp4","fileName":"demo.mp4","artifactId":"artifact_managed_media_44444444-4444-4444-8444-444444444444","url":"/api/chat/media/outgoing/main/44444444-4444-4444-8444-444444444444/full","sizeBytes":8192,"durationMs":5300,"width":1920,"height":1080}}""",
       )
 
     assertEquals(
@@ -326,8 +638,30 @@ class ChatMessageContentParsingTest {
       parseChatMessageContent(direct),
     )
     assertEquals(
-      ChatMessageContent(type = "audio", mimeType = "audio/mpeg", fileName = "reply.mp3"),
+      ChatMessageContent(
+        type = "audio",
+        mimeType = "audio/mpeg",
+        fileName = "reply.mp3",
+        artifactId = "artifact_managed_media_33333333-3333-4333-8333-333333333333",
+        url = "/api/chat/media/outgoing/main/33333333-3333-4333-8333-333333333333/full",
+        sizeBytes = 4096,
+        durationMs = 2100,
+      ),
       parseChatMessageContent(attachment),
+    )
+    assertEquals(
+      ChatMessageContent(
+        type = "video",
+        mimeType = "video/mp4",
+        fileName = "demo.mp4",
+        artifactId = "artifact_managed_media_44444444-4444-4444-8444-444444444444",
+        url = "/api/chat/media/outgoing/main/44444444-4444-4444-8444-444444444444/full",
+        width = 1920,
+        height = 1080,
+        sizeBytes = 8192,
+        durationMs = 5300,
+      ),
+      parseChatMessageContent(video),
     )
   }
 
@@ -346,5 +680,158 @@ class ChatMessageContentParsingTest {
       ),
       parseChatMessageContents(message),
     )
+  }
+
+  @Test
+  fun inboundPhotoRequiresCanonicalReferenceAndBecomesLoadable() {
+    val source = "media://inbound/photo---af3c4068.jpg"
+    val pathSource = "media://inbound/path-photo.jpg"
+    val message =
+      Json
+        .parseToJsonElement(
+          """{"content":"See attached.","__openclaw":{"media":[
+        {"url":"$source","kind":"image","contentType":"image/jpeg","fileName":"photo.jpg"},
+        {"path":"$pathSource","kind":"image","contentType":"image/png","fileName":"path-photo.jpg"},
+        {"url":"media://inbound/..","kind":"image","contentType":"image/png"},
+        {"url":"media://inbound/%2e%2e","kind":"image","contentType":"image/png"},
+        {"url":"https://example.com/photo.png","kind":"image","contentType":"image/png"},
+        {"url":"media://inbound/diagram.svg","kind":"image","contentType":"image/svg+xml"}
+      ]}}""",
+        ).jsonObject
+    val parsed = parseChatMessageContents(message)
+    assertEquals(
+      listOf(
+        ChatMessageContent(type = "text", text = "See attached."),
+        ChatMessageContent(type = "image", mimeType = "image/jpeg", fileName = "photo.jpg", url = source),
+        ChatMessageContent(type = "image", mimeType = "image/png", fileName = "path-photo.jpg", url = pathSource),
+      ),
+      parsed,
+    )
+    assertEquals(listOf(source, pathSource), parsed.drop(1).map { it.imageLoadKey() })
+  }
+
+  @Test
+  fun legacyAndCanonicalVoiceFactsDoNotDuplicateTheVoiceRow() {
+    // The legacy row won the overlap and dropped the canonical duration and size.
+    val message =
+      Json
+        .parseToJsonElement(
+          """{"role":"user","content":"hi","MediaPaths":["/tmp/voice.m4a"],"MediaTypes":["audio/mp4"],"__openclaw":{"media":[
+            {"url":"media://inbound/voice.m4a","contentType":"audio/mp4","kind":"audio","fileName":"voice.m4a","durationMs":76000,"sizeBytes":4096,"transcribed":true}
+          ]}}""",
+        ).jsonObject
+
+    assertEquals(
+      listOf(
+        ChatMessageContent(type = "text", text = "hi"),
+        ChatMessageContent(type = "audio", mimeType = "audio/mp4", fileName = "voice.m4a", sizeBytes = 4096, durationMs = 76_000, transcribed = true),
+      ),
+      parseChatMessageContents(message),
+    )
+  }
+
+  @Test
+  fun structuredVoiceContentRetainsCanonicalTranscriptionAndMetadata() {
+    val message =
+      Json
+        .parseToJsonElement(
+          """{"role":"user","content":[
+            {"type":"text","text":"📝 \"actual spoken words\""},
+            {"type":"audio","mimeType":"audio/mp4","fileName":"voice.m4a","url":"media://inbound/voice.m4a"}
+          ],"__openclaw":{"media":[
+            {"kind":"audio","contentType":"audio/mp4","fileName":"voice.m4a","durationMs":76000,"sizeBytes":4096,"transcribed":true}
+          ]}}""",
+        ).jsonObject
+
+    assertEquals(
+      listOf(
+        ChatMessageContent(type = "text", text = "📝 \"actual spoken words\""),
+        ChatMessageContent(
+          type = "audio",
+          mimeType = "audio/mp4",
+          fileName = "voice.m4a",
+          url = "media://inbound/voice.m4a",
+          sizeBytes = 4096,
+          durationMs = 76_000,
+          transcribed = true,
+        ),
+      ),
+      parseChatMessageContents(message),
+    )
+  }
+
+  @Test
+  fun legacyOnlyVoiceRowKeepsTranscribedIndexes() {
+    val message =
+      Json
+        .parseToJsonElement(
+          """{"role":"user","content":"hi","MediaPaths":["/tmp/photo.jpg","/tmp/voice.m4a"],"MediaTypes":["image/jpeg","audio/mp4"],"MediaTranscribedIndexes":[1]}""",
+        ).jsonObject
+
+    assertEquals(
+      listOf(
+        ChatMessageContent(type = "text", text = "hi"),
+        ChatMessageContent(type = "audio", mimeType = "audio/mp4", fileName = "voice.m4a", transcribed = true),
+      ),
+      parseChatMessageContents(message),
+    )
+  }
+
+  @Test
+  fun canonicalAudioKindWithoutAMimeTypeKeepsTheVoiceRow() {
+    // A bare `kind: "audio"` fact was discarded because contentType was absent.
+    val message =
+      Json
+        .parseToJsonElement(
+          """{"role":"user","content":"hi","__openclaw":{"media":[
+            {"kind":"audio","fileName":"voice.m4a","durationMs":76000},
+            {"kind":"audio","contentType":"image/jpeg","fileName":"not-audio.jpg"}
+          ]}}""",
+        ).jsonObject
+
+    assertEquals(
+      listOf(
+        ChatMessageContent(type = "text", text = "hi"),
+        ChatMessageContent(type = "audio", fileName = "voice.m4a", durationMs = 76_000),
+      ),
+      parseChatMessageContents(message),
+    )
+  }
+
+  @Test
+  fun bareCanonicalAudioFactIsNotDedupedAgainstTheTextPart() {
+    // The text part's null MIME/filename matched the bare audio fact and dropped it.
+    val message =
+      Json
+        .parseToJsonElement(
+          """{"role":"user","content":"hi","__openclaw":{"media":[{"kind":"audio","durationMs":76000}]}}""",
+        ).jsonObject
+
+    assertEquals(
+      listOf(
+        ChatMessageContent(type = "text", text = "hi"),
+        ChatMessageContent(type = "audio", durationMs = 76_000),
+      ),
+      parseChatMessageContents(message),
+    )
+  }
+
+  @Test
+  fun historyRefreshKeepsThePhotoAndVoiceNoteAfterTranscription() {
+    val message =
+      Json
+        .parseToJsonElement(
+          """{"role":"user","content":"See attached.\n📝 \"A synthetic voice note.\"","__openclaw":{"media":[
+          {"url":"media://inbound/photo.jpg","contentType":"image/jpeg","kind":"image","fileName":"photo.jpg"},
+          {"url":"media://inbound/voice.m4a","contentType":"audio/mp4","kind":"audio","fileName":"voice.m4a","durationMs":5000,"transcribed":true}
+        ]}}""",
+        ).jsonObject
+
+    val content = parseChatMessageContents(message)
+
+    assertEquals(listOf("text", "image", "audio"), content.map { it.type })
+    assertEquals("media://inbound/photo.jpg", content[1].url)
+    assertEquals("voice.m4a", content[2].fileName)
+    assertEquals(5_000L, content[2].durationMs)
   }
 }

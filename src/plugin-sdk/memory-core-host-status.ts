@@ -1,6 +1,3 @@
-/**
- * Public SDK subpath for memory host status and dreaming state helpers.
- */
 export {
   resolveMemoryCacheSummary,
   resolveMemoryFtsState,
@@ -12,10 +9,10 @@ export {
   isSameMemoryDreamingDay,
   resolveMemoryDeepDreamingConfig,
   resolveMemoryDreamingConfig,
+  resolveMemoryDreamingWorkspace,
   resolveMemoryDreamingWorkspaces,
   resolveMemoryLightDreamingConfig,
   resolveMemoryRemDreamingConfig,
-  DEFAULT_MEMORY_DEEP_DREAMING_LIMIT,
   DEFAULT_MEMORY_DEEP_DREAMING_MAX_PROMOTED_SNIPPET_TOKENS,
   DEFAULT_MEMORY_DEEP_DREAMING_MIN_RECALL_COUNT,
   DEFAULT_MEMORY_DEEP_DREAMING_MIN_SCORE,
@@ -31,9 +28,16 @@ export {
   MANAGED_MEMORY_DREAMING_CRON_NAME,
   MANAGED_MEMORY_DREAMING_CRON_TAG,
   MEMORY_DREAMING_SYSTEM_EVENT_TEXT,
-  resolveMemoryCorePluginConfig,
 } from "../memory-host-sdk/dreaming.js";
+export type { MemoryDreamingStorageConfig } from "../memory-host-sdk/dreaming.js";
 export type {
+  DreamingArtifactsAuditIssue,
+  DreamingArtifactsAuditSummary,
   MemoryDreamingPhaseName,
-  MemoryDreamingStorageConfig,
-} from "../memory-host-sdk/dreaming.js";
+  RepairDreamingArtifactsResult,
+  RepairShortTermPromotionArtifactsResult,
+  ShortTermAuditIssue,
+  ShortTermAuditSummary,
+  ShortTermDreamingStats,
+  ShortTermDreamingStatsEntry,
+} from "../memory-host-sdk/dreaming-report-types.js";

@@ -1,28 +1,23 @@
+import { parseJsonPreservingUnsafeIntegers } from "@openclaw/ai/transports";
 import { Type } from "typebox";
+import { KeyedAsyncQueue } from "../../plugin-sdk/keyed-async-queue.js";
 import { validateJsonSchemaValue } from "../../plugins/schema-validator.js";
 import type { JsonSchemaObject } from "../../shared/json-schema.types.js";
-import type { SwarmStructuredOutputState } from "../subagent-registry.types.js";
+import type { SwarmStructuredOutputState } from "../subagents/registry/subagent-registry.types.js";
 import type { AnyAgentTool } from "./common.js";
 import { jsonResult, ToolInputError } from "./common.js";
 
 const states = new Map<string, SwarmStructuredOutputState>();
+const pendingExecutions = new KeyedAsyncQueue();
 
-function formatSchemaError(errors: Array<{ text: string }>): string {
-  return errors
-    .slice(0, 3)
-    .map((error) => error.text)
-    .join("; ");
-}
-
-function readSwarmStructuredOutput(runId: string): SwarmStructuredOutputState | undefined {
-  const state = states.get(runId);
-  return state ? structuredClone(state) : undefined;
+export function peekSwarmStructuredOutput(runId: string): SwarmStructuredOutputState | undefined {
+  return states.get(runId);
 }
 
 export function consumeSwarmStructuredOutput(
   runId: string,
 ): SwarmStructuredOutputState | undefined {
-  const state = readSwarmStructuredOutput(runId);
+  const state = peekSwarmStructuredOutput(runId);
   states.delete(runId);
   return state;
 }
@@ -31,81 +26,91 @@ export function createStructuredOutputTool(params: {
   runId: string;
   schema: Record<string, unknown>;
   initialState?: SwarmStructuredOutputState;
-  onStateChange?: (state: SwarmStructuredOutputState) => void;
+  onStateChange?: (state: SwarmStructuredOutputState) => void | Promise<void>;
 }): AnyAgentTool {
   const requestedSchema = JSON.stringify(params.schema);
   if (params.initialState && !states.has(params.runId)) {
-    states.set(params.runId, structuredClone(params.initialState));
+    states.set(params.runId, params.initialState);
   }
-  const commitState = (next: SwarmStructuredOutputState) => {
-    const previous = states.get(params.runId);
-    states.set(params.runId, next);
+  const commitState = async (next: SwarmStructuredOutputState) => {
     try {
-      params.onStateChange?.(structuredClone(next));
+      await params.onStateChange?.(next);
     } catch (error) {
-      if (previous) {
-        states.set(params.runId, previous);
-      } else {
-        states.delete(params.runId);
-      }
       throw new ToolInputError(
         `Failed to persist structured_output: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    states.set(params.runId, next);
   };
   return {
     label: "Structured Output",
     name: "structured_output",
+    catalogMode: "direct-only",
     displaySummary: "Record the collector result.",
     description: `Call exactly once as {"result": ...}, where result matches this JSON Schema: ${requestedSchema}`,
-    // Runtime argument validation must reach execute so invalid attempts consume
-    // the durable one-retry budget. The requested schema remains model-visible above.
-    parameters: Type.Object({ result: Type.Unknown() }, { additionalProperties: false }),
+    parameters: Type.Object(
+      {
+        result: Type.Unsafe({
+          type: ["object", "array", "string", "number", "boolean", "null"],
+        }),
+      },
+      { additionalProperties: false },
+    ),
     execute: async (_toolCallId, args) => {
-      const prior = states.get(params.runId);
-      if (prior?.structured !== undefined) {
-        throw new ToolInputError("structured_output already recorded for this run");
-      }
-      if (prior && prior.invalidAttempts >= 2) {
-        return jsonResult({ status: "rejected", schemaError: prior.schemaError });
-      }
-      let validation: ReturnType<typeof validateJsonSchemaValue>;
-      try {
-        validation = validateJsonSchemaValue({
-          schema: params.schema as JsonSchemaObject,
-          cacheKey: `swarm-structured-output:${params.runId}`,
-          value: (args as { result: unknown }).result,
-        });
-      } catch (error) {
-        throw new ToolInputError(
-          `Invalid sessions_spawn outputSchema: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      if (validation.ok) {
-        commitState({ structured: validation.value, invalidAttempts: 0 });
-        return jsonResult({ status: "recorded" });
-      }
-      const invalidAttempts = (prior?.invalidAttempts ?? 0) + 1;
-      const schemaError = formatSchemaError(validation.errors);
-      commitState({ structured: undefined, invalidAttempts, schemaError });
-      if (invalidAttempts === 1) {
-        throw new ToolInputError(
-          `structured_output validation failed: ${schemaError}. Retry once with a corrected final result.`,
-        );
-      }
-      return jsonResult({ status: "rejected", schemaError });
+      return await pendingExecutions.enqueue(params.runId, async () => {
+        const prior = states.get(params.runId);
+        if (prior?.structured !== undefined) {
+          throw new ToolInputError("structured_output already recorded for this run");
+        }
+        if (prior && prior.invalidAttempts >= 2) {
+          return jsonResult({
+            status: "rejected",
+            success: false,
+            reason: "retry_budget_exhausted",
+            error: `structured_output retry budget exhausted: this call was not evaluated and the run completes without a structured result. Last validation error: ${prior.schemaError}`,
+          });
+        }
+        let validation: ReturnType<typeof validateJsonSchemaValue>;
+        try {
+          const input = {
+            schema: params.schema as JsonSchemaObject,
+            cacheKey: `swarm-structured-output:${params.runId}`,
+            value: (args as { result: unknown }).result,
+          };
+          validation = validateJsonSchemaValue(input);
+          if (!validation.ok && typeof input.value === "string") {
+            try {
+              const decoded = validateJsonSchemaValue({
+                ...input,
+                value: parseJsonPreservingUnsafeIntegers(input.value),
+              });
+              if (decoded.ok) {
+                validation = decoded;
+              }
+            } catch {}
+          }
+        } catch (error) {
+          throw new ToolInputError(
+            `Invalid sessions_spawn outputSchema: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        if (validation.ok) {
+          await commitState({ structured: validation.value, invalidAttempts: 0 });
+          return jsonResult({ status: "recorded" });
+        }
+        const invalidAttempts = (prior?.invalidAttempts ?? 0) + 1;
+        const schemaError = validation.errors
+          .slice(0, 3)
+          .map((error) => error.text)
+          .join("; ");
+        await commitState({ structured: undefined, invalidAttempts, schemaError });
+        if (invalidAttempts === 1) {
+          throw new ToolInputError(
+            `structured_output validation failed: ${schemaError}. Retry once with a corrected final result.`,
+          );
+        }
+        return jsonResult({ status: "rejected", success: false, schemaError });
+      });
     },
   };
-}
-
-const testing = {
-  readSwarmStructuredOutput,
-  reset() {
-    states.clear();
-  },
-};
-
-if (process.env.VITEST || process.env.NODE_ENV === "test") {
-  (globalThis as Record<PropertyKey, unknown>)[Symbol.for("openclaw.structuredOutputToolTestApi")] =
-    { testing };
 }

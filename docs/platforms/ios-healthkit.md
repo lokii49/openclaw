@@ -32,30 +32,31 @@ authorization on the Gateway.
 
 ### 1. Authorize the Gateway command
 
-Add `health.summary` to the existing `gateway.nodes.allowCommands` array in
+Add `health.summary` to the existing `gateway.nodes.commands.allow` array in
 `openclaw.json`. Preserve any commands already present:
 
 ```json5
 {
   gateway: {
     nodes: {
-      allowCommands: ["health.summary"],
+      commands: { allow: ["health.summary"] },
     },
   },
 }
 ```
 
 `health.summary` is classified as privacy-heavy and is never allowed by the
-iOS platform default. An entry in `gateway.nodes.denyCommands` overrides the
-allow entry. See [Node command policy](/nodes#command-policy).
+iOS platform default. An entry in `gateway.nodes.commands.deny` overrides the
+allow entry. See [Node command policy](/nodes/command-policy#command-policy).
 
 ### 2. Enable sharing on the iOS device
 
 In the iOS app:
 
-1. Open **Settings -> Permissions** and find **Apple Health Summaries** in the
-   always-visible **Apple Health** section.
-2. Tap **Enable Apple Health Summaries**.
+1. Open **Settings** and tap the toolbar's **Device** button. In the native
+   fallback (offline, Limited access, or no embedded Dashboard), open
+   **Device Settings** instead.
+2. Turn on **Health summaries**.
 3. Read the disclosure, then choose which Health categories OpenClaw may read
    in Apple's permission sheet.
 
@@ -134,10 +135,10 @@ calculated, so the same minute is not counted twice.
 - The summary is for personal health and fitness context, not diagnosis or
   medical advice.
 
-To stop sharing, return to **Apple Health Summaries** and tap **Turn Off Summaries**.
+To stop sharing, turn off **Health summaries** in the same place.
 The iOS device then removes the Health capability and `health.summary` command from its node
 surface. You can also remove `health.summary` from
-`gateway.nodes.allowCommands` to close the Gateway side of the gate.
+`gateway.nodes.commands.allow` to close the Gateway side of the gate.
 
 ## Troubleshooting
 
@@ -149,13 +150,13 @@ Run `openclaw nodes pending` and approve any capability update, then inspect
 
 ### Command requires explicit opt-in
 
-Add `health.summary` to `gateway.nodes.allowCommands`. Also check that
-`gateway.nodes.denyCommands` does not contain it; the deny list wins.
+Add `health.summary` to `gateway.nodes.commands.allow`. Also check that
+`gateway.nodes.commands.deny` does not contain it; the deny list wins.
 
 ### `HEALTH_ACCESS_DISABLED`
 
-The app-side sharing switch is off. Enable **Apple Health Summaries** under
-**Settings -> Permissions -> Apple Health** on the iOS device.
+The app-side sharing switch is off. Turn on **Health summaries** under
+**Settings** -> **Permissions** on the iOS device.
 
 ### Summary succeeds but metrics are missing
 
@@ -172,5 +173,5 @@ summaries are not supported.
 
 - [iOS app](/platforms/ios)
 - [Nodes](/nodes)
-- [Gateway configuration reference](/gateway/configuration-reference#gateway)
+- [Gateway configuration reference](/gateway/config-gateway#gateway)
 - [Security audit](/gateway/security)

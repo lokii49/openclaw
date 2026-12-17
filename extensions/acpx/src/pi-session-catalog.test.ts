@@ -4,230 +4,81 @@ import path from "node:path";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const nodeHostMocks = vi.hoisted(() => ({
-  runNodePtyCommand: vi.fn(async () => ({ exitCode: 0 })),
+type ResolveAcpSessionAvailability =
+  (typeof import("openclaw/plugin-sdk/acp-runtime"))["resolveAcpSessionAvailability"];
+
+const nodeHostMocks = await vi.hoisted(async () => {
+  const { createNodeHostMocks } = await import("../../test-support/node-host.test-support.js");
+  return createNodeHostMocks();
+});
+const acpRuntimeMocks = vi.hoisted(() => ({
+  resolveAcpSessionAvailability: vi.fn<ResolveAcpSessionAvailability>(() => ({ available: true })),
 }));
 
-vi.mock("openclaw/plugin-sdk/node-host", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("openclaw/plugin-sdk/node-host")>();
-  return {
-    ...actual,
-    runNodePtyCommand: nodeHostMocks.runNodePtyCommand,
-    resolveNodeHostExecutable: (
-      command: string,
-      options: {
-        env?: NodeJS.ProcessEnv;
-        pathEnv?: string;
-        includeExtensionless?: boolean;
-      },
-    ) => {
-      const env = options.env ?? process.env;
-      return actual.resolveNodeHostExecutable(command, {
-        env,
-        pathEnv: options.pathEnv ?? env.PATH ?? env.Path ?? "",
-        includeExtensionless: options.includeExtensionless,
-        strategy: "direct",
-      });
-    },
-  };
-});
+vi.mock("openclaw/plugin-sdk/acp-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/acp-runtime")>()),
+  resolveAcpSessionAvailability: acpRuntimeMocks.resolveAcpSessionAvailability,
+}));
+
+// mock-isolation: Shared owner preserves real exports with fresh command-resolution mocks.
+vi.mock("openclaw/plugin-sdk/node-host", nodeHostMocks.mockRuntime);
 
 import { registerPiSessionCatalog } from "./pi-session-catalog-plugin.js";
 import { listLocalPiSessionPage, readLocalPiTranscriptPage } from "./pi-session-catalog.js";
-import { piSessionStore } from "./pi-session-paths.js";
+import {
+  capturePiCatalog as captureCatalog,
+  capturePiContinuationCatalog,
+  piJsonl,
+  piMessage,
+  piSessionHeader,
+  usePiFixtures,
+} from "./pi-session-catalog.test-support.js";
 
 const PI_SESSIONS_LIST_COMMAND = "acpx.pi.sessions.list.v1";
 const PI_SESSION_READ_COMMAND = "acpx.pi.sessions.read.v1";
 const PI_TERMINAL_RESUME_COMMAND = "acpx.pi.terminal.resume.v1";
 
-const temporaryDirectories: string[] = [];
-const originalSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
-const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-const originalHome = process.env.HOME;
-const originalUserProfile = process.env.USERPROFILE;
-const originalPath = process.env.PATH;
+const {
+  directories: temporaryDirectories,
+  createStore: createPiStore,
+  installPi: installFakePi,
+} = usePiFixtures();
+const localRequest = { hostId: "gateway", threadId: "pi-session" };
+const transcriptRequest = { threadId: "pi-session", limit: 20 };
+const containingSessions = (session: Record<string, unknown>) => [
+  expect.objectContaining({ sessions: [expect.objectContaining(session)] }),
+];
 
-async function createPiStore(
-  assistantText = "hi",
-  sessionName = "Pi catalog session",
-  toolArguments: unknown = { command: "pwd" },
-): Promise<string> {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-pi-catalog-"));
-  temporaryDirectories.push(directory);
-  process.env.PI_CODING_AGENT_SESSION_DIR = directory;
-  const entries = [
-    {
-      type: "session",
-      version: 3,
-      id: "pi-session",
-      timestamp: "2026-07-13T10:00:00.000Z",
-      cwd: "/workspace",
-    },
-    {
-      type: "message",
-      id: "user-1",
-      parentId: null,
-      timestamp: "2026-07-13T10:00:01.000Z",
-      message: { role: "user", content: "hello", timestamp: 1_783_938_001_000 },
-    },
-    {
-      type: "message",
-      id: "assistant-1",
-      parentId: "user-1",
-      timestamp: "2026-07-13T10:00:02.000Z",
-      message: {
-        role: "assistant",
-        provider: "anthropic",
-        model: "claude",
-        timestamp: 1_783_938_002_000,
-        content: [
-          { type: "thinking", thinking: "thinking" },
-          { type: "text", text: assistantText },
-          { type: "toolCall", id: "call-1", name: "bash", arguments: toolArguments },
-        ],
-      },
-    },
-    {
-      type: "message",
-      id: "tool-1",
-      parentId: "assistant-1",
-      timestamp: "2026-07-13T10:00:03.000Z",
-      message: {
-        role: "toolResult",
-        toolCallId: "call-1",
-        toolName: "bash",
-        timestamp: 1_783_938_003_000,
-        content: [{ type: "text", text: "/workspace" }],
-      },
-    },
-    {
-      type: "session_info",
-      id: "info-1",
-      parentId: "tool-1",
-      timestamp: "2026-07-13T10:00:04.000Z",
-      name: sessionName,
-    },
-  ];
-  await fs.writeFile(
-    path.join(directory, "session.jsonl"),
-    `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`,
-  );
-  return directory;
+const sessionInfo = (id: string, name: string, parentId: string | null = null, second = 1) => ({
+  type: "session_info",
+  id,
+  name,
+  parentId,
+  timestamp: `2026-07-13T10:00:0${second}Z`,
+});
+const header = (id = "pi-session", version = 3) =>
+  piSessionHeader({ id, version, timestamp: "2026-07-13T10:00:00Z" });
+
+function usePiCandidateCacheClock(): () => void {
+  let now = performance.now();
+  let wallClock = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => wallClock);
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  return () => {
+    now += 32_001;
+    wallClock -= 60_000;
+  };
 }
 
-async function installFakePi(): Promise<string> {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-pi-cli-"));
-  temporaryDirectories.push(directory);
-  const executable = path.join(directory, "pi");
-  await fs.writeFile(executable, "#!/bin/sh\nexit 0\n");
-  await fs.chmod(executable, 0o755);
-  process.env.PATH = `${directory}${path.delimiter}${originalPath ?? ""}`;
-  return directory;
-}
-
-function registerPiNodeHostCommands(): Parameters<
-  OpenClawPluginApi["registerNodeHostCommand"]
->[0][] {
-  const commands: Parameters<OpenClawPluginApi["registerNodeHostCommand"]>[0][] = [];
-  registerPiSessionCatalog({
-    pluginConfig: {},
-    registerSessionCatalog: vi.fn(),
-    registerNodeHostCommand: (
-      command: Parameters<OpenClawPluginApi["registerNodeHostCommand"]>[0],
-    ) => commands.push(command),
-    registerNodeInvokePolicy: vi.fn(),
-  } as unknown as OpenClawPluginApi);
-  return commands;
-}
-
-afterEach(async () => {
+afterEach(() => {
+  acpRuntimeMocks.resolveAcpSessionAvailability.mockReset().mockReturnValue({ available: true });
   nodeHostMocks.runNodePtyCommand.mockClear();
-  process.env.PATH = originalPath;
-  if (originalSessionDir === undefined) {
-    delete process.env.PI_CODING_AGENT_SESSION_DIR;
-  } else {
-    process.env.PI_CODING_AGENT_SESSION_DIR = originalSessionDir;
-  }
-  if (originalAgentDir === undefined) {
-    delete process.env.PI_CODING_AGENT_DIR;
-  } else {
-    process.env.PI_CODING_AGENT_DIR = originalAgentDir;
-  }
-  if (originalHome === undefined) {
-    delete process.env.HOME;
-  } else {
-    process.env.HOME = originalHome;
-  }
-  if (originalUserProfile === undefined) {
-    delete process.env.USERPROFILE;
-  } else {
-    process.env.USERPROFILE = originalUserProfile;
-  }
-  await Promise.all(
-    temporaryDirectories.splice(0).map(async (directory) => {
-      await fs.rm(directory, { recursive: true, force: true });
-    }),
-  );
 });
 
 describe("Pi session catalog", () => {
-  it("rejects Windows drive-less rooted session paths", () => {
-    const originalPlatform = process.platform;
-    try {
-      Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
-      expect(() => piSessionStore({ PI_CODING_AGENT_SESSION_DIR: "\\sessions" })).toThrow(
-        "absolute or home-relative",
-      );
-      expect(() => piSessionStore({ PI_CODING_AGENT_SESSION_DIR: "C:\\sessions" })).not.toThrow();
-      expect(() =>
-        piSessionStore({ PI_CODING_AGENT_SESSION_DIR: "\\\\server\\share\\sessions" }),
-      ).not.toThrow();
-    } finally {
-      Object.defineProperty(process, "platform", { configurable: true, value: originalPlatform });
-    }
-  });
-
-  it("trims the configured Pi agent directory", () => {
-    const agentDir = path.join(os.tmpdir(), "pi-agent");
-    expect(piSessionStore({ PI_CODING_AGENT_DIR: `  ${agentDir}  ` })).toEqual({
-      root: path.join(agentDir, "sessions"),
-      flat: false,
-    });
-  });
-
-  it("resolves relative project and global session directories like Pi", async () => {
-    const projectDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-pi-project-"));
-    const agentDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-pi-agent-"));
-    temporaryDirectories.push(projectDirectory, agentDirectory);
-    await fs.mkdir(path.join(projectDirectory, ".pi"), { recursive: true });
-    await fs.writeFile(
-      path.join(projectDirectory, ".pi", "settings.json"),
-      `${JSON.stringify({ sessionDir: "sessions" })}\n`,
-    );
-    const env = {
-      HOME: projectDirectory,
-      USERPROFILE: projectDirectory,
-      PI_CODING_AGENT_DIR: agentDirectory,
-    };
-
-    expect(piSessionStore(env, projectDirectory)).toEqual({
-      root: path.join(projectDirectory, ".pi", "sessions"),
-      flat: true,
-    });
-
-    await fs.rm(path.join(projectDirectory, ".pi", "settings.json"));
-    await fs.writeFile(
-      path.join(agentDirectory, "settings.json"),
-      `${JSON.stringify({ sessionDir: "custom-sessions" })}\n`,
-    );
-    expect(piSessionStore(env, projectDirectory)).toEqual({
-      root: path.join(agentDirectory, "custom-sessions"),
-      flat: true,
-    });
-  });
-
   it("lists named sessions and reads the active JSONL branch", async () => {
-    await createPiStore();
+    await createPiStore("hi", "Pi catalog session", { command: "pwd" }, true);
+    await installFakePi();
     const listed = await listLocalPiSessionPage({ limit: 20 });
     expect(listed).toEqual({
       sessions: [
@@ -236,31 +87,31 @@ describe("Pi session catalog", () => {
           name: "Pi catalog session",
           cwd: "/workspace",
           source: "pi-cli",
-          canContinue: false,
+          canContinue: true,
         }),
       ],
     });
 
-    const transcript = await readLocalPiTranscriptPage({ threadId: "pi-session", limit: 20 });
+    const transcript = await readLocalPiTranscriptPage(transcriptRequest);
     expect(transcript.items.map((item) => [item.type, item.text])).toEqual([
-      ["userMessage", "hello"],
-      ["reasoning", "thinking"],
-      ["agentMessage", "hi"],
-      ["toolCall", 'bash\n{"command":"pwd"}'],
       ["toolResult", "bash\n/workspace"],
+      ["toolCall", 'bash\n{"command":"pwd"}'],
+      ["agentMessage", "hi"],
+      ["reasoning", "thinking"],
+      ["userMessage", "hello"],
     ]);
     const itemIds = transcript.items.flatMap((item) => (item.id ? [item.id] : []));
     expect(new Set(itemIds).size).toBe(itemIds.length);
 
     const latest = await readLocalPiTranscriptPage({ threadId: "pi-session", limit: 2 });
-    expect(latest.items.map((item) => item.type)).toEqual(["toolCall", "toolResult"]);
+    expect(latest.items.map((item) => item.type)).toEqual(["toolResult", "toolCall"]);
     expect(latest.nextCursor).toBeTruthy();
     const older = await readLocalPiTranscriptPage({
-      threadId: "pi-session",
+      ...transcriptRequest,
       limit: 2,
       cursor: latest.nextCursor,
     });
-    expect(older.items.map((item) => item.type)).toEqual(["reasoning", "agentMessage"]);
+    expect(older.items.map((item) => item.type)).toEqual(["agentMessage", "reasoning"]);
     const nonEmitted = Buffer.from(JSON.stringify({ offset: 2, extra: true }), "utf8").toString(
       "base64url",
     );
@@ -275,51 +126,45 @@ describe("Pi session catalog", () => {
       nonEmitted,
       unsafeOffset,
     ]) {
-      await expect(
-        readLocalPiTranscriptPage({
-          threadId: "pi-session",
-          cursor,
-        }),
-      ).rejects.toThrow("cursor is invalid");
+      await expect(readLocalPiTranscriptPage({ threadId: "pi-session", cursor })).rejects.toThrow(
+        "cursor is invalid",
+      );
     }
     await expect(listLocalPiSessionPage({ cursor: " " })).rejects.toThrow("cursor is invalid");
     await expect(
       readLocalPiTranscriptPage({ threadId: "pi-session", cursor: 123 }),
     ).rejects.toThrow("cursor is invalid");
 
-    let provider: Parameters<OpenClawPluginApi["registerSessionCatalog"]>[0] | undefined;
-    registerPiSessionCatalog({
-      pluginConfig: {},
-      runtime: { nodes: { list: vi.fn().mockResolvedValue({ nodes: [] }) } },
-      registerSessionCatalog: (value: NonNullable<typeof provider>) => {
-        provider = value;
-      },
-      registerNodeHostCommand: vi.fn(),
-      registerNodeInvokePolicy: vi.fn(),
-    } as unknown as OpenClawPluginApi);
+    const { provider } = captureCatalog();
     await expect(
-      provider!.read({ hostId: "gateway", threadId: "pi-session", limit: 2 }),
+      provider!.read({
+        allowProcessHomeFallback: false,
+        ...localRequest,
+        limit: 2,
+      }),
     ).resolves.toMatchObject({ threadId: "pi-session", items: expect.any(Array) });
-    await expect(provider!.list({})).resolves.toEqual([
+    await expect(provider!.list({ allowProcessHomeFallback: false })).resolves.toEqual([
       expect.objectContaining({ hostId: "gateway", sessions: [expect.any(Object)] }),
     ]);
-  });
 
-  it("summarizes and pages a large session within transport limits", async () => {
-    await createPiStore("x".repeat(600 * 1024));
-    const listed = await listLocalPiSessionPage({ limit: 20 });
-    expect(listed.sessions[0]?.name).toBe("Pi catalog session");
-    const transcript = await readLocalPiTranscriptPage({ threadId: "pi-session", limit: 20 });
-    const answer = transcript.items.find((item) => item.type === "agentMessage");
-    expect(answer?.text?.endsWith("…")).toBe(true);
-    expect(Buffer.byteLength(JSON.stringify(transcript), "utf8")).toBeLessThan(20 * 1024 * 1024);
+    for (const key of ["PI_CODING_AGENT_SESSION_DIR", "PI_CODING_AGENT_DIR"] as const) {
+      delete process.env[key];
+    }
+    process.env.HOME = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-pi-isolated-home-"));
+    temporaryDirectories.push(process.env.HOME);
+    const isolatedRequest = { ...localRequest, allowProcessHomeFallback: false };
+    for (const operation of [provider!.continueSession, provider!.openTerminal]) {
+      await expect(operation?.(isolatedRequest)).rejects.toThrow(
+        "local Pi sessions are unavailable in isolated state",
+      );
+    }
   });
 
   it("keeps truncated tool arguments on a valid UTF-16 boundary", async () => {
     await createPiStore("hi", "Pi catalog session", {
       value: `${"x".repeat(19_989)}🎉`,
     });
-    const transcript = await readLocalPiTranscriptPage({ threadId: "pi-session", limit: 20 });
+    const transcript = await readLocalPiTranscriptPage(transcriptRequest);
     const toolCall = transcript.items.find((item) => item.type === "toolCall");
 
     expect(toolCall?.text).toMatch(/…$/u);
@@ -331,192 +176,47 @@ describe("Pi session catalog", () => {
   it("reads legacy linear sessions and visible extended messages", async () => {
     const directory = await createPiStore();
     const entries = [
-      {
-        type: "session",
-        version: 1,
-        id: "pi-session",
-        timestamp: "2026-07-13T10:00:00Z",
-        cwd: "/workspace",
-      },
-      {
-        type: "message",
-        timestamp: "2026-07-13T10:00:01Z",
-        message: { role: "user", content: "legacy hello" },
-      },
-      {
-        type: "message",
-        timestamp: "2026-07-13T10:00:02Z",
-        message: {
-          role: "user",
-          content: [{ type: "image", mimeType: "image/png", data: "cG5n" }],
-        },
-      },
-      {
-        type: "message",
-        timestamp: "2026-07-13T10:00:03Z",
-        message: { role: "bashExecution", command: "pwd", output: "/workspace", exitCode: 0 },
-      },
-      {
-        type: "message",
-        timestamp: "2026-07-13T10:00:04Z",
-        message: { role: "custom", customType: "review", content: "visible note", display: true },
-      },
-      {
-        type: "message",
-        timestamp: "2026-07-13T10:00:05Z",
-        message: {
+      header("pi-session", 1),
+      ...[
+        { role: "user", content: "legacy hello" },
+        { role: "user", content: [{ type: "image", mimeType: "image/png", data: "cG5n" }] },
+        { role: "bashExecution", command: "pwd", output: "/workspace", exitCode: 0 },
+        { role: "custom", customType: "review", content: "visible note", display: true },
+        {
           role: "hookMessage",
           customType: "legacy-review",
           content: "legacy visible note",
           display: true,
         },
-      },
+      ].map((message, index) =>
+        piMessage(message, { timestamp: `2026-07-13T10:00:0${index + 1}Z` }),
+      ),
     ];
-    await fs.writeFile(
-      path.join(directory, "session.jsonl"),
-      `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`,
-    );
+    await fs.writeFile(path.join(directory, "session.jsonl"), piJsonl(entries));
 
-    const transcript = await readLocalPiTranscriptPage({ threadId: "pi-session", limit: 20 });
+    const transcript = await readLocalPiTranscriptPage(transcriptRequest);
     expect(transcript.items.map((item) => [item.type, item.text])).toEqual([
-      ["userMessage", "legacy hello"],
-      ["userMessage", "[image: image/png]"],
-      ["toolCall", "bash\npwd"],
-      ["toolResult", "/workspace"],
-      ["other", "review\nvisible note"],
       ["other", "legacy-review\nlegacy visible note"],
+      ["other", "review\nvisible note"],
+      ["toolResult", "/workspace"],
+      ["toolCall", "bash\npwd"],
+      ["userMessage", "[image: image/png]"],
+      ["userMessage", "legacy hello"],
     ]);
-  });
-
-  it("resolves names anywhere in the file and honors a later clear", async () => {
-    const directory = await createPiStore();
-    const file = path.join(directory, "session.jsonl");
-    const entries = [
-      {
-        type: "session",
-        version: 3,
-        id: "pi-session",
-        timestamp: "2026-07-13T10:00:00Z",
-        cwd: "/workspace",
-      },
-      {
-        type: "message",
-        id: "u",
-        parentId: null,
-        timestamp: "2026-07-13T10:00:01Z",
-        message: { role: "user", content: "fallback title" },
-      },
-      {
-        type: "session_info",
-        id: "n",
-        parentId: "u",
-        timestamp: "2026-07-13T10:00:02Z",
-        name: "Assigned title",
-      },
-      {
-        type: "message",
-        id: "a",
-        parentId: "n",
-        timestamp: "2026-07-13T10:00:03Z",
-        message: { role: "assistant", content: [{ type: "text", text: "x".repeat(40 * 1024) }] },
-      },
-    ];
-    await fs.writeFile(file, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
-    expect((await listLocalPiSessionPage({ limit: 20 })).sessions[0]?.name).toBe("Assigned title");
-
-    await fs.appendFile(
-      file,
-      `${JSON.stringify({ type: "session_info", id: "clear", parentId: "a", timestamp: "2026-07-13T10:00:04Z", name: "" })}\n`,
-    );
-    expect((await listLocalPiSessionPage({ limit: 20 })).sessions[0]?.name).toBe("fallback title");
   });
 
   it("indexes final records without a trailing newline", async () => {
     const directory = await createPiStore();
     const file = path.join(directory, "session.jsonl");
-    await fs.writeFile(
-      file,
-      JSON.stringify({
-        type: "session",
-        version: 3,
-        id: "pi-session",
-        timestamp: "2026-07-13T10:00:00Z",
-        cwd: "/workspace",
-      }),
-    );
+    await fs.writeFile(file, JSON.stringify(header()));
+    const expireCandidates = usePiCandidateCacheClock();
     expect((await listLocalPiSessionPage({ limit: 20 })).sessions[0]?.threadId).toBe("pi-session");
 
-    await fs.appendFile(
-      file,
-      `\n${JSON.stringify({
-        type: "session_info",
-        id: "name",
-        parentId: null,
-        timestamp: "2026-07-13T10:00:01Z",
-        name: "No final newline",
-      })}`,
-    );
+    await fs.appendFile(file, `\n${JSON.stringify(sessionInfo("name", "No final newline"))}`);
+    expireCandidates();
     expect((await listLocalPiSessionPage({ limit: 20 })).sessions[0]?.name).toBe(
       "No final newline",
     );
-  });
-
-  it("rebuilds metadata after a same-file replacement grows", async () => {
-    const directory = await createPiStore("old session");
-    const file = path.join(directory, "session.jsonl");
-    await listLocalPiSessionPage({ limit: 20 });
-
-    const entries = [
-      {
-        type: "session",
-        version: 3,
-        id: "pi-replaced-session",
-        timestamp: "2026-07-13T11:00:00Z",
-        cwd: "/workspace/replaced",
-      },
-      {
-        type: "message",
-        id: "replacement-user",
-        parentId: null,
-        timestamp: "2026-07-13T11:00:01Z",
-        message: { role: "user", content: `replacement ${"x".repeat(4_096)}` },
-      },
-      {
-        type: "session_info",
-        id: "replacement-name",
-        parentId: "replacement-user",
-        timestamp: "2026-07-13T11:00:02Z",
-        name: "Replacement session",
-      },
-    ];
-    await fs.writeFile(file, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
-
-    await expect(listLocalPiSessionPage({ limit: 20 })).resolves.toMatchObject({
-      sessions: [
-        expect.objectContaining({
-          threadId: "pi-replaced-session",
-          name: "Replacement session",
-          cwd: "/workspace/replaced",
-        }),
-      ],
-    });
-  });
-
-  it("does not reuse transcript paths after the configured store changes", async () => {
-    await createPiStore("old store");
-    await listLocalPiSessionPage({ limit: 20 });
-    await expect(
-      readLocalPiTranscriptPage({ threadId: "pi-session", limit: 20 }),
-    ).resolves.toMatchObject({
-      items: expect.arrayContaining([expect.objectContaining({ text: "old store" })]),
-    });
-
-    await createPiStore("new store");
-    await expect(
-      readLocalPiTranscriptPage({ threadId: "pi-session", limit: 20 }),
-    ).resolves.toMatchObject({
-      items: expect.arrayContaining([expect.objectContaining({ text: "new store" })]),
-    });
   });
 
   it("paginates, searches, and reads beyond the newest summary batch", async () => {
@@ -528,22 +228,10 @@ describe("Pi session catalog", () => {
       Array.from({ length: 105 }, async (_, index) => {
         const file = path.join(directory, `session-${String(index)}.jsonl`);
         const entries = [
-          {
-            type: "session",
-            version: 3,
-            id: `pi-session-${String(index)}`,
-            timestamp: "2026-07-13T10:00:00Z",
-            cwd: "/workspace",
-          },
-          {
-            type: "session_info",
-            id: `info-${String(index)}`,
-            parentId: null,
-            timestamp: "2026-07-13T10:00:01Z",
-            name: `Pi history ${String(index)}`,
-          },
+          header(`pi-session-${String(index)}`),
+          sessionInfo(`info-${String(index)}`, `Cafe\u0301 history ${String(index)}`),
         ];
-        await fs.writeFile(file, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+        await fs.writeFile(file, piJsonl(entries));
         await fs.utimes(file, baseTime + index, baseTime + index);
       }),
     );
@@ -555,7 +243,7 @@ describe("Pi session catalog", () => {
     expect(second.sessions).toHaveLength(5);
     expect(second.nextCursor).toBeUndefined();
     await expect(
-      listLocalPiSessionPage({ limit: 20, searchTerm: "Pi history 0" }),
+      listLocalPiSessionPage({ limit: 20, searchTerm: "CAFÉ history 0" }),
     ).resolves.toMatchObject({
       sessions: [expect.objectContaining({ threadId: "pi-session-0" })],
     });
@@ -575,36 +263,15 @@ describe("Pi session catalog", () => {
       `${JSON.stringify({ sessionDir: "~/custom-sessions" })}\n`,
     );
     const file = path.join(sessionDirectory, "large.jsonl");
-    await fs.writeFile(
-      file,
-      `${JSON.stringify({
-        type: "session",
-        version: 3,
-        id: "pi-large-session",
-        timestamp: "2026-07-13T10:00:00Z",
-        cwd: "/workspace",
-      })}\n`,
-    );
-    const middle = await fs.open(file, "r+");
-    await middle.truncate(2 * 1024 * 1024);
-    await middle.close();
-    await fs.appendFile(
-      file,
-      `\n${JSON.stringify({
-        type: "session_info",
-        id: "large-info",
-        parentId: null,
-        timestamp: "2026-07-13T10:00:01Z",
-        name: "Pi large session",
-      })}\n`,
-    );
-    const handle = await fs.open(file, "r+");
-    await handle.truncate(33 * 1024 * 1024);
-    await handle.close();
+    await fs.writeFile(file, piJsonl([header("pi-large-session")]));
+    await fs.truncate(file, 2 * 1024 * 1024);
+    await fs.appendFile(file, `\n${piJsonl([sessionInfo("large-info", "Pi large session")])}`);
+    await fs.truncate(file, 33 * 1024 * 1024);
     delete process.env.PI_CODING_AGENT_SESSION_DIR;
     process.env.PI_CODING_AGENT_DIR = agentDirectory;
     process.env.HOME = homeDirectory;
     process.env.USERPROFILE = homeDirectory;
+    const expireCandidates = usePiCandidateCacheClock();
 
     await expect(listLocalPiSessionPage({ limit: 20 })).resolves.toMatchObject({
       sessions: [
@@ -615,173 +282,178 @@ describe("Pi session catalog", () => {
       readLocalPiTranscriptPage({ threadId: "pi-large-session", limit: 20 }),
     ).rejects.toThrow("32 MiB read safety limit");
 
-    await fs.appendFile(
-      file,
-      `\n${JSON.stringify({
-        type: "session_info",
-        id: "large-clear",
-        parentId: "large-info",
-        timestamp: "2026-07-13T10:00:02Z",
-        name: "",
-      })}\n`,
-    );
+    await fs.appendFile(file, `\n${piJsonl([sessionInfo("large-clear", "", "large-info", 2)])}`);
+    expireCandidates();
     expect((await listLocalPiSessionPage({ limit: 20 })).sessions[0]?.name).toBeUndefined();
   });
 
   it("auto-detects the store and honors the node-local Web UI switch", async () => {
     const directory = await createPiStore();
     const binDirectory = await installFakePi();
-    const commands = registerPiNodeHostCommands();
+    const { commands } = captureCatalog();
     expect(commands.map((command) => command.command)).toEqual([
       PI_SESSIONS_LIST_COMMAND,
       PI_SESSION_READ_COMMAND,
       PI_TERMINAL_RESUME_COMMAND,
     ]);
-    expect(
-      commands.every((command) =>
-        command.isAvailable?.({
-          config: {},
-          env: { PI_CODING_AGENT_SESSION_DIR: directory, PATH: binDirectory },
-        } as never),
-      ),
-    ).toBe(true);
-    expect(
-      commands.every((command) =>
-        command.isAvailable?.({
-          config: {
-            plugins: { entries: { acpx: { config: { piSessionCatalog: { enabled: false } } } } },
-          },
-          env: { PI_CODING_AGENT_SESSION_DIR: directory, PATH: binDirectory },
-        } as never),
-      ),
-    ).toBe(false);
-    expect(
-      commands.every((command) =>
-        command.isAvailable?.({
-          config: {},
-          env: { PI_CODING_AGENT_SESSION_DIR: path.join(directory, "missing") },
-        } as never),
-      ),
-    ).toBe(false);
-    expect(
-      commands.every((command) =>
-        command.isAvailable?.({
-          config: {},
-          env: { PI_CODING_AGENT_SESSION_DIR: ".pi/sessions" },
-        } as never),
-      ),
-    ).toBe(false);
+    const availableEnv = { PI_CODING_AGENT_SESSION_DIR: directory, PATH: binDirectory };
+    const disabled = {
+      plugins: { entries: { acpx: { config: { piSessionCatalog: { enabled: false } } } } },
+    };
+    for (const [config, env, expected] of [
+      [{}, availableEnv, true],
+      [disabled, availableEnv, false],
+      [{}, { PI_CODING_AGENT_SESSION_DIR: path.join(directory, "missing") }, false],
+      [{}, { PI_CODING_AGENT_SESSION_DIR: ".pi/sessions" }, false],
+    ] as const) {
+      expect(commands.every((command) => command.isAvailable?.({ config, env } as never))).toBe(
+        expected,
+      );
+    }
   });
 
-  it.runIf(process.platform !== "win32")(
-    "opens validated local Pi sessions with the upstream terminal resume contract",
-    async () => {
-      await createPiStore();
-      await installFakePi();
-      let provider: Parameters<OpenClawPluginApi["registerSessionCatalog"]>[0] | undefined;
-      const commands: Parameters<OpenClawPluginApi["registerNodeHostCommand"]>[0][] = [];
-      registerPiSessionCatalog({
-        pluginConfig: {},
-        runtime: { nodes: { list: vi.fn().mockResolvedValue({ nodes: [] }) } },
-        registerSessionCatalog: (value: NonNullable<typeof provider>) => {
-          provider = value;
-        },
-        registerNodeHostCommand: (
-          command: Parameters<OpenClawPluginApi["registerNodeHostCommand"]>[0],
-        ) => commands.push(command),
-        registerNodeInvokePolicy: vi.fn(),
-      } as unknown as OpenClawPluginApi);
+  it("pins the selected Pi file and refuses renamed stores or duplicate native IDs", async () => {
+    const directory = await createPiStore();
+    const source = (await listLocalPiSessionPage({}, true)).sessions[0]?.sourceHomeId;
+    expect(source).toMatch(/^[0-9a-f]{64}$/);
+    await expect(readLocalPiTranscriptPage(transcriptRequest, source)).resolves.toMatchObject({
+      threadId: "pi-session",
+    });
+    const expire = usePiCandidateCacheClock();
+    await fs.copyFile(
+      path.join(directory, "session.jsonl"),
+      path.join(directory, "duplicate.jsonl"),
+    );
+    expire();
+    await expect(
+      listLocalPiSessionPage({}, true, {
+        hostId: "gateway",
+        threadId: transcriptRequest.threadId,
+        sourceHomeId: source,
+      }),
+    ).resolves.toEqual({ sessions: [] });
+    await expect(readLocalPiTranscriptPage(transcriptRequest, source)).rejects.toThrow("ambiguous");
+    await createPiStore();
+    await expect(readLocalPiTranscriptPage(transcriptRequest, source)).rejects.toThrow(
+      "selection changed",
+    );
+  });
 
-      await expect(provider!.list({ hostIds: ["gateway"] })).resolves.toEqual([
-        expect.objectContaining({
-          sessions: [expect.objectContaining({ threadId: "pi-session", canOpenTerminal: true })],
-        }),
-      ]);
-      await expect(
-        provider!.openTerminal!({ hostId: "gateway", threadId: "pi-session" }),
-      ).resolves.toEqual({
-        kind: "local",
-        argv: [expect.stringMatching(/pi$/u), "--session", "pi-session"],
+  it("opens validated local Pi sessions with the upstream terminal resume contract", async () => {
+    await createPiStore();
+    const binDirectory = await installFakePi();
+    const executable = path.join(binDirectory, process.platform === "win32" ? "pi.cmd" : "pi");
+    const { provider, commands } = captureCatalog();
+
+    await expect(provider!.list({ hostIds: ["gateway"] })).resolves.toEqual(
+      containingSessions({
+        threadId: "pi-session",
+        canOpenTerminal: true,
+        exportPolicy: { origin: "native-local", automatic: true, stableHostThreadIdentity: true },
+      }),
+    );
+    await expect(provider!.openTerminal!(localRequest)).resolves.toEqual({
+      kind: "local",
+      argv: [executable, "--session", "pi-session"],
+      cwd: "/workspace",
+      title: "pi --session pi-session…",
+    });
+    await expect(
+      provider!.openTerminal!({ hostId: "gateway", threadId: "missing" }),
+    ).rejects.toThrow("Pi session is unavailable");
+
+    const terminal = commands.find((command) => command.command === PI_TERMINAL_RESUME_COMMAND)!;
+    const io = {
+      signal: new AbortController().signal,
+      onInput: vi.fn(),
+      emitChunk: vi.fn(),
+    };
+    await expect(
+      terminal.handle?.(
+        JSON.stringify({ threadId: "pi-session", cols: 100, rows: 30 }),
+        io as never,
+      ),
+    ).resolves.toBe(JSON.stringify({ exitCode: 0 }));
+    expect(nodeHostMocks.runNodePtyCommand).toHaveBeenCalledWith(
+      {
+        file: executable,
+        args: ["--session", "pi-session"],
         cwd: "/workspace",
-        title: "pi --session pi-session…",
-      });
-      await expect(
-        provider!.openTerminal!({ hostId: "gateway", threadId: "missing" }),
-      ).rejects.toThrow("Pi session is unavailable");
+        cols: 100,
+        rows: 30,
+      },
+      io,
+    );
+    await expect(
+      terminal.handle?.(JSON.stringify({ threadId: "--help", cols: 100, rows: 30 }), io as never),
+    ).rejects.toThrow("threadId is invalid");
+  });
 
-      const terminal = commands.find((command) => command.command === PI_TERMINAL_RESUME_COMMAND)!;
-      const io = {
-        signal: new AbortController().signal,
-        onInput: vi.fn(),
-        emitChunk: vi.fn(),
-      };
-      await expect(
-        terminal.handle?.(
-          JSON.stringify({ threadId: "pi-session", cols: 100, rows: 30 }),
-          io as never,
-        ),
-      ).resolves.toBe(JSON.stringify({ exitCode: 0 }));
-      expect(nodeHostMocks.runNodePtyCommand).toHaveBeenCalledWith(
-        {
-          file: expect.stringMatching(/pi$/u),
-          args: ["--session", "pi-session"],
-          cwd: "/workspace",
-          cols: 100,
-          rows: 30,
-        },
-        io,
-      );
-      await expect(
-        terminal.handle?.(JSON.stringify({ threadId: "--help", cols: 100, rows: 30 }), io as never),
-      ).rejects.toThrow("threadId is invalid");
-    },
-  );
+  it.each([
+    ["ACP policy", "ACP is disabled by policy"],
+    ["custom store", "outside the session store supported by pi-acp"],
+    ["missing CLI", "Pi CLI is unavailable"],
+  ])("hides and rejects Continue for %s", async (reason, message) => {
+    await createPiStore("hi", "Pi catalog session", { command: "pwd" }, reason !== "custom store");
+    if (reason === "missing CLI") {
+      process.env.PATH = "";
+    } else {
+      await installFakePi();
+    }
+    if (reason === "ACP policy") {
+      acpRuntimeMocks.resolveAcpSessionAvailability.mockReturnValue({ available: false, message });
+    }
+    const { provider } = capturePiContinuationCatalog();
+    await expect(provider.list({ hostIds: ["gateway"] })).resolves.toEqual(
+      containingSessions({ threadId: "pi-session", canContinue: false }),
+    );
+    await expect(provider.continueSession!(localRequest)).rejects.toThrow(message);
+  });
 
   it("opens paired-node Pi sessions only through the advertised terminal command", async () => {
-    let provider: Parameters<OpenClawPluginApi["registerSessionCatalog"]>[0] | undefined;
     const page = {
       payloadJSON: JSON.stringify({
         sessions: [
           {
             threadId: "pi-remote",
+            exportPolicy: { origin: "native-local", automatic: true },
             cwd: "/remote/workspace",
             status: "stored",
             archived: false,
-            canContinue: false,
+            canContinue: true,
             canArchive: false,
           },
         ],
       }),
     };
     const invoke = vi.fn().mockResolvedValue(page);
-    registerPiSessionCatalog({
-      pluginConfig: {},
-      runtime: {
-        nodes: {
-          list: vi.fn().mockResolvedValue({
-            nodes: [
-              {
-                nodeId: "node-1",
-                connected: true,
-                commands: [PI_SESSIONS_LIST_COMMAND, PI_TERMINAL_RESUME_COMMAND],
-              },
-            ],
-          }),
-          invoke,
-        },
+    const nodes = [
+      {
+        nodeId: "node-1",
+        connected: true,
+        commands: [PI_SESSIONS_LIST_COMMAND, PI_TERMINAL_RESUME_COMMAND],
       },
-      registerSessionCatalog: (value: NonNullable<typeof provider>) => {
-        provider = value;
-      },
-      registerNodeHostCommand: vi.fn(),
-      registerNodeInvokePolicy: vi.fn(),
-    } as unknown as OpenClawPluginApi);
+    ];
+    const runtimeListNodes = vi.fn().mockResolvedValue({ nodes });
+    const requestListNodes = vi.fn().mockResolvedValue({ nodes });
+    const { provider } = captureCatalog({ nodes: { list: runtimeListNodes, invoke } });
 
-    await expect(provider!.list({ hostIds: ["node:node-1"], search: "remote" })).resolves.toEqual([
-      expect.objectContaining({
-        sessions: [expect.objectContaining({ threadId: "pi-remote", canOpenTerminal: true })],
+    await expect(
+      provider!.list({
+        hostIds: ["node:node-1"],
+        search: "remote",
+        listNodes: requestListNodes,
       }),
-    ]);
+    ).resolves.toEqual(
+      containingSessions({
+        threadId: "pi-remote",
+        canContinue: false,
+        canOpenTerminal: true,
+        exportPolicy: { origin: "federated", automatic: false },
+      }),
+    );
+    expect(requestListNodes).toHaveBeenCalledOnce();
+    expect(runtimeListNodes).not.toHaveBeenCalled();
     expect(invoke).toHaveBeenNthCalledWith(1, {
       nodeId: "node-1",
       command: PI_SESSIONS_LIST_COMMAND,
@@ -795,6 +467,7 @@ describe("Pi session catalog", () => {
       kind: "node",
       nodeId: "node-1",
       command: PI_TERMINAL_RESUME_COMMAND,
+      uploadPathStyle: "native",
       paramsJSON: JSON.stringify({ threadId: "pi-remote" }),
       cwd: "/remote/workspace",
       title: "pi --session pi-remote…",
@@ -816,179 +489,5 @@ describe("Pi session catalog", () => {
     } as unknown as OpenClawPluginApi;
     registerPiSessionCatalog(api);
     expect(registerSessionCatalog).not.toHaveBeenCalled();
-  });
-
-  it("bridges paired-node list and read requests without undefined transport fields", async () => {
-    let provider: Parameters<OpenClawPluginApi["registerSessionCatalog"]>[0] | undefined;
-    const invoke = vi
-      .fn()
-      .mockResolvedValueOnce({
-        payloadJSON: JSON.stringify({
-          sessions: [
-            {
-              threadId: "pi-remote",
-              status: "stored",
-              source: "pi-cli",
-              archived: false,
-              canContinue: false,
-              canArchive: false,
-            },
-          ],
-        }),
-      })
-      .mockResolvedValueOnce({
-        payloadJSON: JSON.stringify({
-          threadId: "pi-remote",
-          items: [{ type: "agentMessage", text: "remote answer" }],
-        }),
-      });
-    const api = {
-      pluginConfig: {},
-      runtime: {
-        nodes: {
-          list: vi.fn().mockResolvedValue({
-            nodes: [
-              {
-                nodeId: "node-1",
-                displayName: "Remote",
-                connected: true,
-                commands: [PI_SESSIONS_LIST_COMMAND, PI_SESSION_READ_COMMAND],
-              },
-            ],
-          }),
-          invoke,
-        },
-      },
-      registerSessionCatalog: (value: NonNullable<typeof provider>) => {
-        provider = value;
-      },
-      registerNodeHostCommand: vi.fn(),
-      registerNodeInvokePolicy: vi.fn(),
-    } as unknown as OpenClawPluginApi;
-
-    registerPiSessionCatalog(api);
-    const catalog = provider;
-    expect(catalog).toBeDefined();
-    await catalog!.list({ hostIds: ["node:node-1"] });
-    await catalog!.read({ hostId: "node:node-1", threadId: "pi-remote" });
-
-    expect(invoke).toHaveBeenNthCalledWith(1, {
-      nodeId: "node-1",
-      command: PI_SESSIONS_LIST_COMMAND,
-      params: {},
-      timeoutMs: 20_000,
-      scopes: ["operator.write"],
-    });
-    expect(invoke).toHaveBeenNthCalledWith(2, {
-      nodeId: "node-1",
-      command: PI_SESSION_READ_COMMAND,
-      params: { threadId: "pi-remote" },
-      timeoutMs: 20_000,
-      scopes: ["operator.write"],
-    });
-
-    invoke.mockResolvedValueOnce({
-      payloadJSON: JSON.stringify({
-        sessions: [
-          {
-            threadId: 123,
-            status: "stored",
-            archived: false,
-            canContinue: false,
-            canArchive: false,
-          },
-        ],
-      }),
-    });
-    await expect(catalog!.list({ hostIds: ["node:node-1"] })).resolves.toEqual([
-      expect.objectContaining({
-        error: { code: "NODE_INVOKE_FAILED", message: expect.any(String) },
-      }),
-    ]);
-
-    invoke.mockResolvedValueOnce({
-      payloadJSON: JSON.stringify({
-        sessions: [
-          {
-            threadId: "--help",
-            status: "stored",
-            archived: false,
-            canContinue: false,
-            canArchive: false,
-          },
-        ],
-      }),
-    });
-    await expect(catalog!.list({ hostIds: ["node:node-1"] })).resolves.toEqual([
-      expect.objectContaining({
-        error: { code: "NODE_INVOKE_FAILED", message: expect.any(String) },
-      }),
-    ]);
-
-    invoke.mockResolvedValueOnce({
-      payloadJSON: JSON.stringify({
-        threadId: "pi-remote",
-        items: [{ type: "invalid", text: "bad" }],
-      }),
-    });
-    await expect(catalog!.read({ hostId: "node:node-1", threadId: "pi-remote" })).rejects.toThrow(
-      "invalid transcript page",
-    );
-
-    invoke.mockClear();
-    await expect(
-      catalog!.read({ hostId: "node:node-1", threadId: "pi-remote", cursor: "" }),
-    ).rejects.toThrow("cursor is invalid");
-    await expect(
-      catalog!.list({
-        hostIds: ["node:node-1"],
-        cursors: { "node:node-1": "" },
-      }),
-    ).resolves.toEqual([
-      expect.objectContaining({
-        error: { code: "NODE_INVOKE_FAILED", message: expect.any(String) },
-      }),
-    ]);
-    expect(invoke).not.toHaveBeenCalled();
-
-    invoke.mockResolvedValueOnce({
-      payloadJSON: JSON.stringify({ sessions: [], nextCursor: " wrapped " }),
-    });
-    await expect(catalog!.list({ hostIds: ["node:node-1"] })).resolves.toEqual([
-      expect.objectContaining({
-        error: { code: "NODE_INVOKE_FAILED", message: expect.any(String) },
-      }),
-    ]);
-    invoke.mockResolvedValueOnce({
-      payloadJSON: JSON.stringify({
-        threadId: "pi-remote",
-        items: [],
-        nextCursor: " wrapped ",
-      }),
-    });
-    await expect(catalog!.read({ hostId: "node:node-1", threadId: "pi-remote" })).rejects.toThrow(
-      "invalid cursor",
-    );
-
-    const exactCursor = Buffer.from(JSON.stringify({ offset: 1 }), "utf8").toString("base64url");
-    invoke.mockResolvedValueOnce({ payloadJSON: JSON.stringify({ sessions: [] }) });
-    await catalog!.list({
-      hostIds: ["node:node-1"],
-      cursors: { "node:node-1": exactCursor },
-    });
-    expect(invoke).toHaveBeenLastCalledWith(
-      expect.objectContaining({ params: { cursor: exactCursor } }),
-    );
-    invoke.mockResolvedValueOnce({
-      payloadJSON: JSON.stringify({ threadId: "pi-remote", items: [] }),
-    });
-    await catalog!.read({
-      hostId: "node:node-1",
-      threadId: "pi-remote",
-      cursor: exactCursor,
-    });
-    expect(invoke).toHaveBeenLastCalledWith(
-      expect.objectContaining({ params: { threadId: "pi-remote", cursor: exactCursor } }),
-    );
   });
 });

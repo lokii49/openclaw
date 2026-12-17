@@ -1,9 +1,7 @@
+import { readNonEmptyStringPreservingWhitespace as normalizeTurnId } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { describe, expect, it } from "vitest";
 import type { CodexThread } from "./app-server/protocol.js";
 import { codexUpstreamBaseline } from "./session-upstream-marker.js";
-
-const normalizeTurnId = (value: unknown) =>
-  typeof value === "string" && value ? value : undefined;
 
 describe("codexUpstreamBaseline", () => {
   it("baselines an active adoption-time turn including its current user items", () => {
@@ -26,8 +24,6 @@ describe("codexUpstreamBaseline", () => {
       ],
     } as unknown as CodexThread;
 
-    // Skipping to the last terminal turn would replay the active turn's existing
-    // user items as external activity once it completes.
     expect(codexUpstreamBaseline(thread, normalizeTurnId)).toEqual({
       turnId: "turn-active",
       userMessageCount: 2,

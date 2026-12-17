@@ -1,8 +1,9 @@
-// Writes canonical package build provenance for runtime and release diagnostics.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { normalizeControlUiBuildInfo } from "../ui/src/build-info-normalizers.ts";
+import { isDirectRunUrl } from "./lib/direct-run.mjs";
 
 const defaultRootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FULL_GIT_COMMIT_RE = /^[0-9a-f]{40}$/iu;
@@ -22,6 +23,8 @@ export type BuildInfo = {
   version: string | null;
   commit: string | null;
   builtAt: string;
+  modelCatalogUpdatedAt: string;
+  buildId: string;
 };
 
 type ResolveBuildInfoOptions = {
@@ -86,6 +89,32 @@ function resolveGitCommit(rootDir: string, execFileSyncImpl: ExecFileSync): stri
   return normalizeBuildCommit(raw, "git rev-parse HEAD");
 }
 
+const MODEL_CATALOG_PATHSPEC = ":(glob)extensions/*/openclaw.plugin.json";
+
+function resolveModelCatalogUpdatedAt(
+  rootDir: string,
+  execFileSyncImpl: ExecFileSync,
+  builtAt: string,
+): string {
+  const git = (args: string[]) =>
+    execFileSyncImpl("git", args, {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+      .toString()
+      .trim();
+  try {
+    if (git(["status", "--porcelain", "--", MODEL_CATALOG_PATHSPEC])) {
+      return builtAt;
+    }
+    const changedAt = Date.parse(git(["log", "-1", "--format=%cI", "--", MODEL_CATALOG_PATHSPEC]));
+    return changedAt < Date.parse(builtAt) ? new Date(changedAt).toISOString() : builtAt;
+  } catch {
+    return builtAt;
+  }
+}
+
 export function resolveBuildInfo(options: ResolveBuildInfoOptions = {}): BuildInfo {
   const rootDir = options.rootDir ?? defaultRootDir;
   const env = options.env ?? process.env;
@@ -93,11 +122,9 @@ export function resolveBuildInfo(options: ResolveBuildInfoOptions = {}): BuildIn
   const explicitSha = env.GIT_SHA?.trim();
   const githubSha = env.GITHUB_SHA?.trim();
   const explicitTimestamp = env.OPENCLAW_BUILD_TIMESTAMP?.trim();
+  const execFileSyncImpl = options.execFileSync ?? execFileSync;
   const checkedOutCommit =
-    explicitCommit || explicitSha
-      ? null
-      : resolveGitCommit(rootDir, options.execFileSync ?? execFileSync);
-  // GITHUB_SHA names the workflow invocation and can differ from a checked-out tag.
+    explicitCommit || explicitSha ? null : resolveGitCommit(rootDir, execFileSyncImpl);
   const commit = explicitCommit
     ? normalizeBuildCommit(explicitCommit)
     : explicitSha
@@ -106,11 +133,24 @@ export function resolveBuildInfo(options: ResolveBuildInfoOptions = {}): BuildIn
   const builtAt = explicitTimestamp
     ? normalizeBuildTimestamp(explicitTimestamp)
     : (options.now ?? (() => new Date()))().toISOString();
+  const releaseFlag = env.OPENCLAW_CONTROL_UI_RELEASE_BUILD?.trim();
+  if (releaseFlag && releaseFlag !== "1") {
+    throw new Error("OPENCLAW_CONTROL_UI_RELEASE_BUILD must be 1 when set");
+  }
+  const buildId = normalizeControlUiBuildInfo({
+    version: readPackageVersion(rootDir),
+    commit,
+    builtAt,
+    release: releaseFlag === "1",
+    buildId: env.OPENCLAW_CONTROL_UI_BUILD_ID,
+  }).buildId;
 
   return {
     version: readPackageVersion(rootDir),
     commit,
     builtAt,
+    modelCatalogUpdatedAt: resolveModelCatalogUpdatedAt(rootDir, execFileSyncImpl, builtAt),
+    buildId,
   };
 }
 
@@ -125,12 +165,7 @@ export function writeBuildInfo(options: ResolveBuildInfoOptions = {}): string {
   return outputPath;
 }
 
-function isMainModule(): boolean {
-  const argv1 = process.argv[1];
-  return Boolean(argv1 && import.meta.url === pathToFileURL(argv1).href);
-}
-
-if (isMainModule()) {
+if (isDirectRunUrl(process.argv[1], import.meta.url)) {
   try {
     writeBuildInfo();
   } catch (error) {

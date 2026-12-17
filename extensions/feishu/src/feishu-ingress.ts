@@ -1,30 +1,30 @@
-// Feishu plugin owns raw Lark event admission, replay, and turn adoption.
 import * as Lark from "@larksuiteoapi/node-sdk";
+import { fanInChannelIngressLifecycles } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import {
+  createChannelIngressError,
   createChannelIngressMonitor,
   DEFAULT_INGRESS_ADOPTION_STALL_MS,
   type ChannelIngressMonitorDeliveryResult,
   type ChannelIngressMonitorLifecycle,
   type ChannelIngressQueue,
 } from "openclaw/plugin-sdk/channel-outbound";
+import { isRecord } from "openclaw/plugin-sdk/channel-secret-basic-runtime";
+import { createDeferred } from "openclaw/plugin-sdk/concurrency-runtime";
 import { collectErrorGraphCandidates, formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import type { ChannelReplayClaimHandle } from "openclaw/plugin-sdk/persistent-dedupe";
+import { normalizeNullableString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { racePromiseWithAbortSignal } from "openclaw/plugin-sdk/time-runtime";
 import { getFeishuRuntime } from "./runtime.js";
 
 const FEISHU_INGRESS_PAYLOAD_VERSION = 1;
 const FEISHU_INGRESS_POLL_INTERVAL_MS = 500;
-const FEISHU_INGRESS_PRUNE_INTERVAL_MS = 60 * 60 * 1_000;
-const FEISHU_INGRESS_COMPLETED_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
-const FEISHU_INGRESS_COMPLETED_MAX_ENTRIES = 20_000;
-const FEISHU_INGRESS_FAILED_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
-const FEISHU_INGRESS_FAILED_MAX_ENTRIES = 20_000;
 const FEISHU_DURABLE_EVENT_TYPES = new Set([
   "drive.notice.comment_add_v1",
   "im.message.receive_v1",
 ]);
 
 export type FeishuIngressLifecycle = Omit<ChannelIngressMonitorLifecycle, "admission"> & {
-  registerAbandonHandler?: (handler: () => void | Promise<void>) => () => void;
+  onBeforeAbandon?: () => void | Promise<void>;
 };
 
 type FeishuIngressPayload = {
@@ -35,7 +35,6 @@ type FeishuIngressPayload = {
 
 type FeishuIngressFacts = {
   eventId: string;
-  eventType: string;
   laneKey: string;
 };
 
@@ -52,38 +51,20 @@ type FeishuIngressOptions = {
   adoptionStallTimeoutMs?: number;
 };
 
-type FeishuDurableIngress = {
-  invoke: Lark.EventDispatcher["invoke"];
-  resolveLifecycle: (data: unknown) => FeishuIngressLifecycle | undefined;
-  setSocketTerminator: (terminate: (() => void) | undefined) => void;
-  start: () => void;
-  stop: () => Promise<void>;
-  waitForIdle: () => Promise<void>;
-};
+export type FeishuWebhookInvoker = (
+  data: unknown,
+  params?: { needCheck?: boolean },
+) => Promise<{ kind: "durable" | "non-durable"; value: unknown }>;
 
 type FeishuLifecycleSource = {
   lifecycle?: FeishuIngressLifecycle;
   replayClaim?: ChannelReplayClaimHandle;
 };
 
-export class FeishuIngressPermanentError extends Error {
-  constructor(
-    readonly reason: "authentication-failed" | "invalid-event",
-    message: string,
-    options?: ErrorOptions,
-  ) {
-    super(message, options);
-    this.name = "FeishuIngressPermanentError";
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function readString(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
+export const FeishuIngressPermanentError = createChannelIngressError<
+  "authentication-failed" | "invalid-event"
+>("FeishuIngressPermanentError", { withReason: true });
+export type FeishuIngressPermanentError = InstanceType<typeof FeishuIngressPermanentError>;
 
 function parseRawEnvelope(rawEnvelope: string): Record<string, unknown> {
   let parsed: unknown;
@@ -109,7 +90,7 @@ function decryptEnvelope(
   envelope: Record<string, unknown>,
   encryptKey: string | undefined,
 ): Record<string, unknown> {
-  const encrypted = readString(envelope.encrypt);
+  const encrypted = normalizeNullableString(envelope.encrypt);
   if (!encrypted) {
     return envelope;
   }
@@ -142,13 +123,14 @@ function inspectFeishuIngressEnvelope(
   const envelope = decryptEnvelope(parseRawEnvelope(rawEnvelope), encryptKey);
   const nestedHeader = isRecord(envelope.header) ? envelope.header : null;
   const nestedEvent = isRecord(envelope.event) ? envelope.event : null;
-  const eventType = readString(nestedHeader?.event_type) ?? readString(envelope.event_type);
+  const eventType =
+    normalizeNullableString(nestedHeader?.event_type) ??
+    normalizeNullableString(envelope.event_type);
   if (!eventType || !FEISHU_DURABLE_EVENT_TYPES.has(eventType)) {
     return null;
   }
-  // Lark v2 carries delivery identity in header.event_id. The flattened shape
-  // is also accepted because EventDispatcher hands that exact shape to handlers.
-  const eventId = readString(nestedHeader?.event_id) ?? readString(envelope.event_id);
+  const eventId =
+    normalizeNullableString(nestedHeader?.event_id) ?? normalizeNullableString(envelope.event_id);
   if (!eventId) {
     throw new FeishuIngressPermanentError(
       "invalid-event",
@@ -156,33 +138,27 @@ function inspectFeishuIngressEnvelope(
     );
   }
   const event = nestedEvent ?? envelope;
+  const missingLane = (message: string): FeishuIngressFacts => {
+    if (allowInvalidLane) {
+      return { eventId, laneKey: `invalid:${eventType}:${eventId}` };
+    }
+    throw new FeishuIngressPermanentError("invalid-event", message);
+  };
   if (eventType === "im.message.receive_v1") {
     const message = isRecord(event.message) ? event.message : null;
-    const chatId = readString(message?.chat_id);
+    const chatId = normalizeNullableString(message?.chat_id);
     if (!chatId) {
-      if (allowInvalidLane) {
-        return { eventId, eventType, laneKey: `invalid:${eventType}:${eventId}` };
-      }
-      throw new FeishuIngressPermanentError(
-        "invalid-event",
-        "Feishu message ingress envelope is missing event.message.chat_id.",
-      );
+      return missingLane("Feishu message ingress envelope is missing event.message.chat_id.");
     }
-    return { eventId, eventType, laneKey: `chat:${chatId}` };
+    return { eventId, laneKey: `chat:${chatId}` };
   }
   const noticeMeta = isRecord(event.notice_meta) ? event.notice_meta : null;
-  const fileType = readString(noticeMeta?.file_type);
-  const documentId = readString(noticeMeta?.file_token);
+  const fileType = normalizeNullableString(noticeMeta?.file_type);
+  const documentId = normalizeNullableString(noticeMeta?.file_token);
   if (!fileType || !documentId) {
-    if (allowInvalidLane) {
-      return { eventId, eventType, laneKey: `invalid:${eventType}:${eventId}` };
-    }
-    throw new FeishuIngressPermanentError(
-      "invalid-event",
-      "Feishu comment ingress envelope is missing its document identity.",
-    );
+    return missingLane("Feishu comment ingress envelope is missing its document identity.");
   }
-  return { eventId, eventType, laneKey: `comment-doc:${fileType}:${documentId}` };
+  return { eventId, laneKey: `comment-doc:${fileType}:${documentId}` };
 }
 
 function resolveFeishuIngressNonRetryableFailure(error: unknown) {
@@ -201,10 +177,12 @@ function resolveFeishuIngressNonRetryableFailure(error: unknown) {
   return null;
 }
 
-/** Fan one merged Feishu turn's adoption across every transport and logical claim. */
 export function buildFeishuFlushIngressLifecycle(
   sources: readonly FeishuLifecycleSource[],
-  options?: { onReplayCommitError?: (error: unknown) => void },
+  options?: {
+    onReplayCommitError?: (error: unknown) => void;
+    trackTask?: (task: Promise<void>) => void;
+  },
 ): {
   lifecycle: FeishuIngressLifecycle | undefined;
   settle: () => Promise<void>;
@@ -219,154 +197,112 @@ export function buildFeishuFlushIngressLifecycle(
   const replayClaims = durableSources
     .map((source) => source.replayClaim)
     .filter((claim) => claim !== undefined);
-  const [firstLifecycle] = lifecycles;
-  if (!firstLifecycle) {
+  const transportLifecycle = fanInChannelIngressLifecycles(lifecycles).lifecycle;
+  if (!transportLifecycle) {
     return { lifecycle: undefined, settle: async () => {} };
   }
   let handedOff = false;
-  let terminal: "adopted" | "abandoned" | undefined;
-  let adopting: Promise<void> | undefined;
-  let abandoning: Promise<void> | undefined;
+  let settled = false;
   const releaseReplayClaims = () => {
     for (const claim of replayClaims) {
       claim.release({ error: new Error("feishu-ingress-not-adopted") });
     }
   };
-  const runAbandon = async () => {
-    if (terminal) {
-      return;
-    }
-    releaseReplayClaims();
-    await Promise.all(lifecycles.map(async (lifecycle) => await lifecycle.onAbandoned()));
-    terminal = "abandoned";
-  };
-  const ensureAbandoned = async () => {
-    if (terminal) {
-      return;
-    }
-    const activeAbandonment = abandoning ?? runAbandon();
-    abandoning = activeAbandonment;
-    try {
-      await activeAbandonment;
-    } finally {
-      if (abandoning === activeAbandonment && terminal !== "abandoned") {
-        abandoning = undefined;
-      }
-    }
-  };
   const abandonAll = async () => {
-    if (terminal) {
+    if (settled) {
       return;
     }
-    if (adopting) {
-      await adopting.catch(() => undefined);
-      if (terminal) {
-        return;
+    settled = true;
+    releaseReplayClaims();
+    await transportLifecycle.onAbandoned();
+  };
+  const commitReplayClaims = async () => {
+    const results = await Promise.allSettled(replayClaims.map((claim) => claim.commit()));
+    for (const result of results) {
+      if (result.status === "rejected") {
+        options?.onReplayCommitError?.(result.reason);
       }
     }
-    await ensureAbandoned();
+  };
+  const dropAll = async (
+    reason: Parameters<NonNullable<FeishuIngressLifecycle["onDropped"]>>[0],
+  ) => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    try {
+      await transportLifecycle.onDropped?.(reason);
+    } catch (error) {
+      releaseReplayClaims();
+      throw error;
+    }
+    await commitReplayClaims();
   };
   const adoptAll = async () => {
-    if (terminal) {
+    if (settled) {
       return;
     }
-    if (abandoning) {
-      await abandoning.catch(() => undefined);
-      if (terminal) {
-        return;
-      }
-    }
-    const activeAdoption =
-      adopting ??
-      (async () => {
-        try {
-          for (const lifecycle of lifecycles) {
-            await lifecycle.onAdopted();
-          }
-          terminal = "adopted";
-          // Queue adoption is authoritative. Logical twin guards commit only
-          // afterward: partial best-effort guard writes may admit a duplicate,
-          // but can never split or suppress recovery of an unadopted turn.
-          const results = await Promise.allSettled(
-            replayClaims.map(async (claim) => claim.commit()),
-          );
-          for (const result of results) {
-            if (result.status === "rejected") {
-              try {
-                options?.onReplayCommitError?.(result.reason);
-              } catch {
-                // Reporting cannot undo an already adopted durable turn.
-              }
-            }
-          }
-        } catch (error) {
-          await ensureAbandoned().catch(() => undefined);
-          throw error;
-        }
-      })();
-    adopting = activeAdoption;
+    settled = true;
     try {
-      await activeAdoption;
-    } finally {
-      if (adopting === activeAdoption && terminal !== "adopted") {
-        adopting = undefined;
-      }
+      await transportLifecycle.onAdopted();
+    } catch (error) {
+      releaseReplayClaims();
+      await Promise.resolve(transportLifecycle.onAbandoned()).catch(() => undefined);
+      throw error;
     }
+    await commitReplayClaims();
   };
   return {
     lifecycle: {
-      abortSignal:
-        lifecycles.length === 1
-          ? firstLifecycle.abortSignal
-          : AbortSignal.any(lifecycles.map((lifecycle) => lifecycle.abortSignal)),
+      abortSignal: transportLifecycle.abortSignal,
       onAdopted: async () => {
         handedOff = true;
-        await adoptAll();
+        const adoption = adoptAll();
+        options?.trackTask?.(adoption);
+        await adoption;
       },
       onDeferred: () => {
         handedOff = true;
-        for (const lifecycle of lifecycles) {
-          lifecycle.onDeferred();
-        }
+        transportLifecycle.onDeferred();
       },
+      onDeferredHeartbeat: () => transportLifecycle.onDeferredHeartbeat?.(),
+      deferredHeartbeatIntervalMs: transportLifecycle.deferredHeartbeatIntervalMs,
       onAdoptionFinalizing: () => {
-        for (const lifecycle of lifecycles) {
-          lifecycle.onAdoptionFinalizing();
-        }
+        transportLifecycle.onAdoptionFinalizing();
       },
       onAbandoned: async () => {
         handedOff = true;
         await abandonAll();
       },
+      onDropped: transportLifecycle.onDropped
+        ? async (reason) => {
+            handedOff = true;
+            await dropAll(reason);
+          }
+        : undefined,
     },
-    // A gated/no-turn envelope is terminal for transport replay, but its
-    // logical claim releases so a different event_id twin can run the gate.
     settle: async () => {
       if (handedOff) {
         return;
       }
       handedOff = true;
+      settled = true;
       releaseReplayClaims();
       try {
-        for (const lifecycle of lifecycles) {
-          lifecycle.onAdoptionFinalizing();
-        }
-        for (const lifecycle of lifecycles) {
-          await lifecycle.onAdopted();
-        }
-        terminal = "adopted";
+        transportLifecycle.onAdoptionFinalizing();
+        await transportLifecycle.onAdopted();
       } catch (error) {
-        await ensureAbandoned().catch(() => undefined);
+        await Promise.resolve(transportLifecycle.onAbandoned()).catch(() => undefined);
         throw error;
       }
     },
   };
 }
 
-export function createFeishuDurableIngress(options: FeishuIngressOptions): FeishuDurableIngress {
+export function createFeishuDurableIngress(options: FeishuIngressOptions) {
   let socketTerminator: (() => void) | undefined;
   const activeLifecycles = new Map<string, FeishuIngressLifecycle>();
-  const deferredClaims = new Map<string, Promise<void>>();
 
   const monitor = createChannelIngressMonitor<
     string,
@@ -379,14 +315,8 @@ export function createFeishuDurableIngress(options: FeishuIngressOptions): Feish
         getFeishuRuntime().state.openChannelIngressQueue<FeishuIngressPayload>({
           accountId: options.accountId,
         })),
-    inspect: (rawEnvelope, context) => {
-      const facts = inspectFeishuIngressEnvelope(
-        rawEnvelope,
-        options.encryptKey,
-        context.phase === "admission",
-      );
-      return facts ? { eventId: facts.eventId, laneKey: facts.laneKey } : null;
-    },
+    inspect: (rawEnvelope, context) =>
+      inspectFeishuIngressEnvelope(rawEnvelope, options.encryptKey, context.phase === "admission"),
     payload: {
       version: FEISHU_INGRESS_PAYLOAD_VERSION,
       serialize: (rawEnvelope, { receivedAt }) => ({ receivedAt, rawEnvelope }),
@@ -405,44 +335,36 @@ export function createFeishuDurableIngress(options: FeishuIngressOptions): Feish
         ),
     },
     deliver: async (rawEnvelope, lifecycle, claim) => {
-      let resolveDeferred!: () => void;
-      const deferred = new Promise<void>((resolve) => {
-        resolveDeferred = resolve;
-      });
-      let deferredSettled = false;
-      const settleDeferred = () => {
-        if (deferredSettled) {
-          return;
-        }
-        deferredSettled = true;
-        if (deferredClaims.get(claim.id) === deferred) {
-          deferredClaims.delete(claim.id);
-        }
-        resolveDeferred();
-      };
-      const abandonHandlers = new Set<() => void | Promise<void>>();
-      // Feishu handlers can defer transport settlement across broadcast lanes.
-      // Keep their lifecycle registry local while the monitor owns the durable claim.
+      const handoff = createDeferred();
       const wrappedLifecycle: FeishuIngressLifecycle = {
         ...lifecycle,
+        onDeferred: () => {
+          lifecycle.onDeferred();
+          handoff.resolve();
+        },
         onAdopted: async () => {
           try {
             await lifecycle.onAdopted();
           } finally {
-            settleDeferred();
+            handoff.resolve();
           }
         },
         onAbandoned: async () => {
           try {
-            await Promise.allSettled([...abandonHandlers].map(async (handler) => await handler()));
+            await Promise.resolve()
+              .then(() => wrappedLifecycle.onBeforeAbandon?.())
+              .catch(() => undefined);
             await lifecycle.onAbandoned();
           } finally {
-            settleDeferred();
+            handoff.resolve();
           }
         },
-        registerAbandonHandler: (handler) => {
-          abandonHandlers.add(handler);
-          return () => abandonHandlers.delete(handler);
+        onDropped: async (reason) => {
+          try {
+            await lifecycle.onDropped?.(reason);
+          } finally {
+            handoff.resolve();
+          }
         },
       };
       activeLifecycles.set(claim.id, wrappedLifecycle);
@@ -454,8 +376,11 @@ export function createFeishuDurableIngress(options: FeishuIngressOptions): Feish
           return undefined;
         }
         if (result.kind === "deferred") {
-          if (!deferredSettled) {
-            deferredClaims.set(claim.id, deferred);
+          try {
+            await racePromiseWithAbortSignal(handoff.promise, lifecycle.abortSignal);
+          } catch (error) {
+            await wrappedLifecycle.onAbandoned();
+            throw error;
           }
           return { kind: "deferred" };
         }
@@ -475,15 +400,11 @@ export function createFeishuDurableIngress(options: FeishuIngressOptions): Feish
         }
       }
     },
+    deferredClaims: "wait-on-stop",
     pollIntervalMs: options.pollIntervalMs ?? FEISHU_INGRESS_POLL_INTERVAL_MS,
-    retention: {
-      pruneIntervalMs: FEISHU_INGRESS_PRUNE_INTERVAL_MS,
-      completedTtlMs: FEISHU_INGRESS_COMPLETED_TTL_MS,
-      completedMaxEntries: FEISHU_INGRESS_COMPLETED_MAX_ENTRIES,
-      failedTtlMs: FEISHU_INGRESS_FAILED_TTL_MS,
-      failedMaxEntries: FEISHU_INGRESS_FAILED_MAX_ENTRIES,
-    },
+    retention: "standard",
     drain: {
+      deferredLaneOccupancy: "release",
       adoptionStallTimeoutMs: options.adoptionStallTimeoutMs ?? DEFAULT_INGRESS_ADOPTION_STALL_MS,
       resolveNonRetryableFailure: resolveFeishuIngressNonRetryableFailure,
       onLog: (message) => options.runtime.error?.(`feishu ingress: ${message}`),
@@ -493,7 +414,7 @@ export function createFeishuDurableIngress(options: FeishuIngressOptions): Feish
       options.runtime.error?.(`feishu ingress drain failed: ${formatErrorMessage(error)}`),
   });
 
-  const invoke: Lark.EventDispatcher["invoke"] = async (data, params) => {
+  const invokeWebhook: FeishuWebhookInvoker = async (data, params) => {
     let rawEnvelope: string;
     try {
       const serialized = JSON.stringify(data);
@@ -508,38 +429,37 @@ export function createFeishuDurableIngress(options: FeishuIngressOptions): Feish
         { cause: error },
       );
     }
-    // Webhook transport verifies the raw-body signature before invoke; the
-    // Lark WS client invokes from its authenticated socket with needCheck=false.
-    // Keep malformed recognized deliveries durable when their stable event id
-    // exists. Claim-side validation then dead-letters them without retry.
     const facts = inspectFeishuIngressEnvelope(rawEnvelope, options.encryptKey, true);
     if (!facts) {
-      return await options.dispatcher.invoke(data, params);
+      return {
+        kind: "non-durable",
+        value: await options.dispatcher.invoke(data, params),
+      };
     }
     try {
-      await monitor.admit(rawEnvelope, {
-        facts: { eventId: facts.eventId, laneKey: facts.laneKey },
-      });
+      await monitor.admit(rawEnvelope, { facts });
     } catch (error) {
       socketTerminator?.();
       throw error;
     }
-    return undefined;
+    return { kind: "durable", value: undefined };
   };
+  const invoke: Lark.EventDispatcher["invoke"] = async (data, params) =>
+    (await invokeWebhook(data, params)).value;
 
   return {
     invoke,
-    resolveLifecycle: (data) => {
-      const eventId = isRecord(data) ? readString(data.event_id) : null;
+    invokeWebhook,
+    resolveLifecycle: (data: unknown) => {
+      const eventId = isRecord(data) ? normalizeNullableString(data.event_id) : null;
       return eventId ? activeLifecycles.get(eventId) : undefined;
     },
-    setSocketTerminator: (terminate) => {
+    setSocketTerminator: (terminate: (() => void) | undefined) => {
       socketTerminator = terminate;
     },
     start: monitor.start,
     stop: async () => {
       await monitor.stop();
-      await Promise.allSettled(deferredClaims.values());
       activeLifecycles.clear();
       socketTerminator = undefined;
     },

@@ -1,12 +1,16 @@
-export type MeetingRealtimeAudioTransportHealth = {
+import type { MeetingOutputLoopbackHealth } from "./output-loopback-verifier.js";
+
+export type MeetingRealtimeAudioTransportHealth = Partial<MeetingOutputLoopbackHealth> & {
   consecutiveInputErrors?: number;
   lastInputError?: string;
 };
 
 export interface MeetingRealtimeAudioTransport {
-  /** Delivers a prior failure immediately so provider setup cannot outrun transport teardown. */
+  inputAudioIsolated?: boolean;
   onFatal(handler: () => void): void;
   startInput(onAudio: (audio: Buffer) => void): void;
+  drainInput?(): Buffer | undefined;
+  beginOutput?(): void;
   stop(): Promise<void>;
   writeOutput(audio: Buffer): Promise<void>;
   clearOutput(): Promise<void>;

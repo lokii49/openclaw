@@ -1,104 +1,173 @@
-/** Gateway JSON-RPC style error codes shared by clients and server handlers. */
-export const ErrorCodes = {
-  /** Client has not completed account/device linking for this gateway. */
-  NOT_LINKED: "NOT_LINKED",
-  /** Device exists but still needs an explicit pairing approval. */
-  NOT_PAIRED: "NOT_PAIRED",
-  /** Agent turn exceeded the gateway wait window. */
-  AGENT_TIMEOUT: "AGENT_TIMEOUT",
-  /** Request payload failed protocol validation or method preconditions. */
-  INVALID_REQUEST: "INVALID_REQUEST",
-  /** Authenticated caller lacks permission for the requested operation. */
-  FORBIDDEN: "FORBIDDEN",
-  /** Approval resolution referenced a missing or expired approval request. */
-  APPROVAL_NOT_FOUND: "APPROVAL_NOT_FOUND",
-  /** Gateway service or required backend is temporarily unavailable. */
-  UNAVAILABLE: "UNAVAILABLE",
-} as const;
+import type { Static } from "typebox";
+import type { ClawHubRiskAcknowledgementRequiredErrorDetails } from "./clawhub-trust-error-details.js";
+import {
+  ErrorCodes,
+  SETUP_ADMISSION_BUSY_ERROR_CODE,
+  WIZARD_NOT_FOUND_ERROR_CODE,
+} from "./gateway-error-codes.js";
+import { MISSING_SCOPE_ERROR_CODE, type MissingScopeErrorDetails } from "./missing-scope-error.js";
+import { asProtocolRecord } from "./protocol-value-normalization.js";
+import type * as ErrorSchemas from "./schema/error-codes.js";
 
-/** Closed set of canonical gateway error code strings. */
-export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
+export {
+  readClawHubRiskAcknowledgementRequiredError,
+  type ClawHubRiskAcknowledgementRequiredErrorDetails,
+} from "./clawhub-trust-error-details.js";
+export { ErrorCodes, type ErrorCode } from "./gateway-error-codes.js";
+export {
+  readMissingScopeError,
+  readMissingScopeErrorDetails,
+  type MissingScopeErrorDetails,
+} from "./missing-scope-error.js";
 
-/** Stable discriminants for structured method-level authorization failures. */
+export const GATEWAY_ASSISTANT_ERROR_FALLBACK_TEXT =
+  "The agent run failed before producing a reply.";
+
+const CRON_JOB_NOT_FOUND = "CRON_JOB_NOT_FOUND";
+const MCP_APP_VIEW_EXPIRED = "MCP_APP_VIEW_EXPIRED";
+const GITHUB_PUBLICATION_SELECTION_REJECTED = "GITHUB_PUBLICATION_SELECTION_REJECTED";
+const CLAWHUB_RISK_ACKNOWLEDGEMENT_REQUIRED = "CLAWHUB_RISK_ACKNOWLEDGEMENT_REQUIRED";
+const TEMPLATE_REVIEW_REQUIRED = "TEMPLATE_REVIEW_REQUIRED";
+
 export const GatewayErrorDetailCodes = {
-  MISSING_SCOPE: "MISSING_SCOPE",
+  CRON_JOB_NOT_FOUND,
+  MISSING_SCOPE: MISSING_SCOPE_ERROR_CODE,
+  MCP_APP_VIEW_EXPIRED,
+  OUTBOUND_DELIVERY_QUEUED: "OUTBOUND_DELIVERY_QUEUED",
+  USER_PREFS_LIMIT_EXCEEDED: "USER_PREFS_LIMIT_EXCEEDED",
+  ARCHIVED_SESSION_LABEL_IN_USE: "ARCHIVED_SESSION_LABEL_IN_USE",
+  SESSION_COMPANION_BUSY: "SESSION_COMPANION_BUSY",
+  PROJECT_CLONE_FAILED: "PROJECT_CLONE_FAILED",
+  UNKNOWN_AGENT_ID: "UNKNOWN_AGENT_ID",
+  WIZARD_NOT_FOUND: WIZARD_NOT_FOUND_ERROR_CODE,
+  SETUP_ADMISSION_BUSY: SETUP_ADMISSION_BUSY_ERROR_CODE,
+  GITHUB_PUBLICATION_SELECTION_REJECTED,
+  SESSION_WORKSPACE_RECOVERY_REQUIRED: "SESSION_WORKSPACE_RECOVERY_REQUIRED",
+  TASK_WORKTREE_SOURCE_REQUIRED: "TASK_WORKTREE_SOURCE_REQUIRED",
+  TASK_HISTORY_PREVIEW_CAPACITY: "TASK_HISTORY_PREVIEW_CAPACITY",
+  CLAWHUB_RISK_ACKNOWLEDGEMENT_REQUIRED,
+  TEMPLATE_REVIEW_REQUIRED,
+  PENDING_INPUT_NOT_RETIRED: "PENDING_INPUT_NOT_RETIRED",
+  OPENCLAW_CONFIG_READONLY: "OPENCLAW_CONFIG_READONLY",
 } as const;
 
-/** Missing operator-scope details shared by WebSocket and HTTP responses. */
-export type MissingScopeErrorDetails = {
-  code: typeof GatewayErrorDetailCodes.MISSING_SCOPE;
-  missingScope: string;
-  requiredScopes: string[];
+export type CronJobNotFoundErrorDetails = Static<
+  typeof ErrorSchemas.CronJobNotFoundErrorDetailsSchema
+>;
+
+export type McpAppViewExpiredErrorDetails = Static<
+  typeof ErrorSchemas.McpAppViewExpiredErrorDetailsSchema
+>;
+
+export type OutboundDeliveryQueuedErrorDetails = Static<
+  typeof ErrorSchemas.OutboundDeliveryQueuedErrorDetailsSchema
+>;
+
+export type UserPrefsLimitExceededErrorDetails = Static<
+  typeof ErrorSchemas.UserPrefsLimitExceededErrorDetailsSchema
+>;
+
+export type UnknownAgentIdErrorDetails = Static<
+  typeof ErrorSchemas.UnknownAgentIdErrorDetailsSchema
+>;
+
+export type SetupAdmissionBusyErrorDetails = Static<
+  typeof ErrorSchemas.SetupAdmissionBusyErrorDetailsSchema
+>;
+
+export type GitHubPublicationSelectionRejectedErrorDetails = Static<
+  typeof ErrorSchemas.GitHubPublicationSelectionRejectedErrorDetailsSchema
+>;
+
+export type WizardNotFoundErrorDetails = Static<
+  typeof ErrorSchemas.WizardNotFoundErrorDetailsSchema
+>;
+
+export type ProjectCloneFailureCause =
+  | "invalid_url"
+  | "auth_required"
+  | "not_found"
+  | "network"
+  | "target_exists"
+  | "clone_failed";
+
+export type ProjectCloneErrorDetails = {
+  code: typeof GatewayErrorDetailCodes.PROJECT_CLONE_FAILED;
+  cause: ProjectCloneFailureCause;
 };
 
-/** Structured details emitted by method-level authorization failures. */
-export type GatewayErrorDetails = MissingScopeErrorDetails;
+export type SessionWorkspaceRecoveryRequiredErrorDetails = Static<
+  typeof ErrorSchemas.SessionWorkspaceRecoveryRequiredErrorDetailsSchema
+>;
 
-type GatewayErrorLike = {
-  code?: unknown;
-  gatewayCode?: unknown;
-  message?: unknown;
-  details?: unknown;
-};
+export type TaskWorktreeSourceRequiredErrorDetails = Static<
+  typeof ErrorSchemas.TaskWorktreeSourceRequiredErrorDetailsSchema
+>;
 
-const LEGACY_MISSING_SCOPE_PATTERN = /\bmissing scope:\s*([a-z0-9._-]+)/i;
+export type TemplateReviewRequiredErrorDetails = Static<
+  typeof ErrorSchemas.TemplateReviewRequiredErrorDetailsSchema
+>;
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
+export type PendingInputNotRetiredErrorDetails = Static<
+  typeof ErrorSchemas.PendingInputNotRetiredErrorDetailsSchema
+>;
+
+export type GatewayErrorDetails =
+  | CronJobNotFoundErrorDetails
+  | MissingScopeErrorDetails
+  | McpAppViewExpiredErrorDetails
+  | OutboundDeliveryQueuedErrorDetails
+  | UserPrefsLimitExceededErrorDetails
+  | ProjectCloneErrorDetails
+  | UnknownAgentIdErrorDetails
+  | WizardNotFoundErrorDetails
+  | SetupAdmissionBusyErrorDetails
+  | GitHubPublicationSelectionRejectedErrorDetails
+  | SessionWorkspaceRecoveryRequiredErrorDetails
+  | TaskWorktreeSourceRequiredErrorDetails
+  | ClawHubRiskAcknowledgementRequiredErrorDetails
+  | TemplateReviewRequiredErrorDetails
+  | PendingInputNotRetiredErrorDetails
+  | { code: typeof GatewayErrorDetailCodes.TASK_HISTORY_PREVIEW_CAPACITY }
+  | { code: typeof GatewayErrorDetailCodes.OPENCLAW_CONFIG_READONLY };
+
+export function readTemplateReviewRequiredError(
+  error: unknown,
+): TemplateReviewRequiredErrorDetails | null {
+  const record = asProtocolRecord(error);
+  const details = asProtocolRecord(record?.details);
+  return record?.code === ErrorCodes.INVALID_REQUEST &&
+    details?.code === TEMPLATE_REVIEW_REQUIRED &&
+    (details.kind === "plugin" || details.kind === "skill")
+    ? { code: TEMPLATE_REVIEW_REQUIRED, kind: details.kind }
     : null;
 }
 
-/** Reads validated missing-scope details from an untrusted protocol payload. */
-export function readMissingScopeErrorDetails(details: unknown): MissingScopeErrorDetails | null {
-  const record = asRecord(details);
-  if (record?.code !== GatewayErrorDetailCodes.MISSING_SCOPE) {
-    return null;
-  }
-  const missingScope = typeof record.missingScope === "string" ? record.missingScope.trim() : "";
-  const requiredScopes = Array.isArray(record.requiredScopes)
-    ? record.requiredScopes.map((scope) => (typeof scope === "string" ? scope.trim() : ""))
-    : [];
-  if (!missingScope || requiredScopes.length === 0 || requiredScopes.some((scope) => !scope)) {
-    return null;
-  }
-  return {
-    code: GatewayErrorDetailCodes.MISSING_SCOPE,
-    missingScope,
-    requiredScopes,
-  };
+export function readGitHubPublicationSelectionRejectedError(
+  error: unknown,
+): GitHubPublicationSelectionRejectedErrorDetails | null {
+  const record = asProtocolRecord(error);
+  const details = asProtocolRecord(record?.details);
+  return record?.code === ErrorCodes.UNAVAILABLE &&
+    details?.code === GITHUB_PUBLICATION_SELECTION_REJECTED &&
+    Object.keys(details).length === 2 &&
+    typeof details.idempotencyKey === "string" &&
+    details.idempotencyKey.length > 0
+    ? { code: details.code, idempotencyKey: details.idempotencyKey }
+    : null;
 }
 
-/**
- * Reads a method-level missing-scope failure, preferring structured details.
- * The message fallback keeps clients compatible with gateways predating structured details.
- */
-export function readMissingScopeError(error: unknown): MissingScopeErrorDetails | null {
-  const record = asRecord(error);
-  if (!record) {
+export function readCronJobNotFoundError(error: unknown): CronJobNotFoundErrorDetails | null {
+  const record = asProtocolRecord(error);
+  const details = asProtocolRecord(record?.details);
+  if (details?.code !== CRON_JOB_NOT_FOUND) {
     return null;
   }
-  const structured = readMissingScopeErrorDetails(record.details);
-  if (structured) {
-    return structured;
-  }
-  const gatewayError = record as GatewayErrorLike;
-  const code =
-    typeof gatewayError.gatewayCode === "string"
-      ? gatewayError.gatewayCode
-      : typeof gatewayError.code === "string"
-        ? gatewayError.code
-        : "";
-  if (code !== ErrorCodes.FORBIDDEN && code !== ErrorCodes.INVALID_REQUEST) {
-    return null;
-  }
-  const message = typeof gatewayError.message === "string" ? gatewayError.message : "";
-  const missingScope = message.match(LEGACY_MISSING_SCOPE_PATTERN)?.[1];
-  return missingScope
-    ? {
-        code: GatewayErrorDetailCodes.MISSING_SCOPE,
-        missingScope,
-        requiredScopes: [missingScope],
-      }
-    : null;
+  const jobId = typeof details.jobId === "string" ? details.jobId.trim() : "";
+  return jobId ? { code: CRON_JOB_NOT_FOUND, jobId } : null;
+}
+
+export function isMcpAppViewExpiredError(error: unknown): boolean {
+  const record = asProtocolRecord(error);
+  return asProtocolRecord(record?.details)?.code === MCP_APP_VIEW_EXPIRED;
 }

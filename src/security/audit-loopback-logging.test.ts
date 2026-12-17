@@ -1,4 +1,3 @@
-// Covers loopback logging exposure audit findings.
 import { describe, expect, it } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
 import { withEnvAsync } from "../test-utils/env.js";
@@ -26,6 +25,7 @@ describe("security audit loopback and logging findings", () => {
     await Promise.all([
       (async () => {
         const cfg: OpenClawConfig = {
+          agents: { entries: { main: {} } },
           gateway: {
             bind: "loopback",
             controlUi: { enabled: true },
@@ -46,6 +46,7 @@ describe("security audit loopback and logging findings", () => {
         },
         async () => {
           const cfg: OpenClawConfig = {
+            agents: { entries: { main: {} } },
             gateway: {
               bind: "loopback",
               controlUi: { enabled: true },
@@ -62,12 +63,10 @@ describe("security audit loopback and logging findings", () => {
         },
       ),
       (async () => {
-        const cfg: OpenClawConfig = {
-          logging: { redactSensitive: "off" },
-        };
+        const cfg: OpenClawConfig = {};
         expect(
           hasLoggingFinding("logging.redact_off", "warn", await collectSecurityAuditFindings(cfg)),
-        ).toBe(true);
+        ).toBe(false);
       })(),
     ]);
   });

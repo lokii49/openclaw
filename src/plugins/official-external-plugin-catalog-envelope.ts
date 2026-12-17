@@ -3,91 +3,62 @@ import {
   verifyEd25519SignatureBytes,
 } from "../infra/ed25519-signature.js";
 import { isRecord } from "../utils.js";
-import {
-  isOfficialExternalPluginCatalogFeed,
-  type OfficialExternalPluginCatalogFeed,
-} from "./official-external-plugin-catalog.js";
+import { isOfficialExternalPluginCatalogFeed } from "./official-external-plugin-catalog.js";
+import type { OfficialExternalPluginCatalogFeedSigningKey } from "./official-external-plugin-catalog.types.js";
 
 const OFFICIAL_EXTERNAL_PLUGIN_CATALOG_FEED_PAYLOAD_TYPE =
   "openclaw.official-external-plugin-catalog-feed.v1";
 const OFFICIAL_EXTERNAL_PLUGIN_CATALOG_MAX_SIGNATURES = 16;
 
 type OfficialExternalPluginCatalogEnvelopeSignature = {
+  keyid?: string;
+  sig?: string;
+};
+type LegacyOfficialExternalPluginCatalogEnvelopeSignature = {
   keyId?: string;
   algorithm?: string;
   signature?: string;
 };
-type OfficialExternalPluginCatalogTrustedSigningKey = {
-  keyId: string;
-  publicKey: string;
-};
-
-type OfficialExternalPluginCatalogEnvelopeVerificationResult =
-  | {
-      ok: true;
-      feed: OfficialExternalPluginCatalogFeed;
-      signedBy: string;
-      signedByKeyIds?: readonly string[];
-      signatureCount?: number;
-      threshold?: number;
-    }
-  | {
-      ok: false;
-      error:
-        | "invalid-envelope"
-        | "unsupported-payload"
-        | "invalid-payload"
-        | "missing-trust-key"
-        | "invalid-signature";
-      message: string;
-      authenticatedPayload?: unknown;
-    };
-function createOfficialExternalPluginCatalogEnvelopeSigningInput(params: {
-  payloadType: string;
-  payloadBytes: Buffer;
-}): Buffer {
-  return dssePreAuthenticationEncoding(params.payloadType, params.payloadBytes);
-}
 
 export function verifyOfficialExternalPluginCatalogSignedEnvelope(
   raw: unknown,
   params: {
-    trustedKeys: readonly OfficialExternalPluginCatalogTrustedSigningKey[];
+    trustedKeys: readonly OfficialExternalPluginCatalogFeedSigningKey[];
     threshold?: number;
+    allowLegacyBetaEnvelope?: boolean;
   },
-): OfficialExternalPluginCatalogEnvelopeVerificationResult {
-  const envelope = parseOfficialExternalPluginCatalogSignedEnvelope(raw);
+) {
+  const envelope = parseOfficialExternalPluginCatalogSignedEnvelope(raw, {
+    allowLegacyBetaEnvelope: params.allowLegacyBetaEnvelope === true,
+  });
   if (!envelope) {
     return {
-      ok: false,
-      error: "invalid-envelope",
+      ok: false as const,
+      error: "invalid-envelope" as const,
       message: "hosted catalog signed envelope is malformed",
     };
   }
   if (envelope.payloadType !== OFFICIAL_EXTERNAL_PLUGIN_CATALOG_FEED_PAYLOAD_TYPE) {
     return {
-      ok: false,
-      error: "unsupported-payload",
+      ok: false as const,
+      error: "unsupported-payload" as const,
       message: "hosted catalog signed envelope payload type is unsupported",
     };
   }
   const payloadBytes = decodeOfficialExternalPluginCatalogEnvelopePayloadBytes(envelope.payload);
   if (!payloadBytes) {
     return {
-      ok: false,
-      error: "invalid-payload",
+      ok: false as const,
+      error: "invalid-payload" as const,
       message: "hosted catalog signed envelope payload is invalid",
     };
   }
-  const signingInput = createOfficialExternalPluginCatalogEnvelopeSigningInput({
-    payloadType: envelope.payloadType,
-    payloadBytes,
-  });
+  const signingInput = dssePreAuthenticationEncoding(envelope.payloadType, payloadBytes);
   const threshold = Math.max(1, Math.trunc(params.threshold ?? 1));
   const trustedSignatureKeyIds: string[] = [];
   const trustedSignaturePublicKeys = new Set<string>();
   for (const envelopeSignature of envelope.signatures) {
-    const keyId = envelopeSignature.keyId;
+    const keyId = envelopeSignature.keyid;
     const trustedKey = params.trustedKeys.find((candidate) => candidate.keyId === keyId);
     if (!trustedKey || trustedSignatureKeyIds.includes(trustedKey.keyId)) {
       continue;
@@ -100,7 +71,7 @@ export function verifyOfficialExternalPluginCatalogSignedEnvelope(
       verifyEd25519SignatureBytes({
         publicKey: trustedKey.publicKey,
         payload: signingInput,
-        signatureBase64Url: envelopeSignature.signature,
+        signatureBase64Url: envelopeSignature.sig,
       })
     ) {
       trustedSignatureKeyIds.push(trustedKey.keyId);
@@ -114,14 +85,14 @@ export function verifyOfficialExternalPluginCatalogSignedEnvelope(
     const decoded = decodeOfficialExternalPluginCatalogEnvelopePayload(payloadBytes);
     if (!decoded?.feed) {
       return {
-        ok: false,
-        error: "invalid-payload",
+        ok: false as const,
+        error: "invalid-payload" as const,
         message: "hosted catalog signed envelope payload is invalid",
         ...(decoded ? { authenticatedPayload: decoded.raw } : {}),
       };
     }
     return {
-      ok: true,
+      ok: true as const,
       feed: decoded.feed,
       signedBy: trustedSignatureKeyIds[0] ?? "",
       ...(threshold > 1
@@ -134,30 +105,29 @@ export function verifyOfficialExternalPluginCatalogSignedEnvelope(
     };
   }
   const hasKnownKey = envelope.signatures.some((signature) =>
-    params.trustedKeys.some((key) => key.keyId === signature.keyId),
+    params.trustedKeys.some((key) => key.keyId === signature.keyid),
   );
   return hasKnownKey
     ? {
-        ok: false,
-        error: "invalid-signature",
+        ok: false as const,
+        error: "invalid-signature" as const,
         message:
           trustedSignatureKeyIds.length > 0
             ? "hosted catalog signed envelope did not meet the configured signature threshold"
             : "hosted catalog signed envelope signature is invalid",
       }
     : {
-        ok: false,
-        error: "missing-trust-key",
+        ok: false as const,
+        error: "missing-trust-key" as const,
         message: "hosted catalog signed envelope was not signed by a trusted key",
       };
 }
 
-function parseOfficialExternalPluginCatalogSignedEnvelope(raw: unknown): {
-  payloadType: string;
-  payload: string;
-  signatures: readonly Required<OfficialExternalPluginCatalogEnvelopeSignature>[];
-} | null {
-  if (!isRecord(raw) || raw.schemaVersion !== 1) {
+function parseOfficialExternalPluginCatalogSignedEnvelope(
+  raw: unknown,
+  params: { allowLegacyBetaEnvelope: boolean },
+) {
+  if (!isRecord(raw)) {
     return null;
   }
   const payloadType = raw.payloadType;
@@ -172,27 +142,48 @@ function parseOfficialExternalPluginCatalogSignedEnvelope(raw: unknown): {
   if (signatures.length > OFFICIAL_EXTERNAL_PLUGIN_CATALOG_MAX_SIGNATURES) {
     return null;
   }
-  const parsedSignatures = signatures.filter(
+  const standardSignatures = signatures.filter(
     (signature): signature is Required<OfficialExternalPluginCatalogEnvelopeSignature> =>
       isRecord(signature) &&
-      typeof signature.keyId === "string" &&
-      signature.keyId.trim().length > 0 &&
-      signature.algorithm === "ed25519" &&
-      typeof signature.signature === "string" &&
-      signature.signature.trim().length > 0,
+      typeof signature.keyid === "string" &&
+      signature.keyid.trim().length > 0 &&
+      typeof signature.sig === "string" &&
+      signature.sig.trim().length > 0,
   );
-  if (parsedSignatures.length === 0) {
+  const legacySignatures =
+    raw.schemaVersion === 1
+      ? signatures
+          .filter(
+            (
+              signature,
+            ): signature is Required<LegacyOfficialExternalPluginCatalogEnvelopeSignature> =>
+              isRecord(signature) &&
+              typeof signature.keyId === "string" &&
+              signature.keyId.trim().length > 0 &&
+              signature.algorithm === "ed25519" &&
+              typeof signature.signature === "string" &&
+              signature.signature.trim().length > 0,
+          )
+          .map((signature) => ({ keyid: signature.keyId, sig: signature.signature }))
+      : [];
+  if (standardSignatures.length > 0 && legacySignatures.length > 0) {
     return null;
   }
-  if (parsedSignatures.length > OFFICIAL_EXTERNAL_PLUGIN_CATALOG_MAX_SIGNATURES) {
+  const parsedSignatures =
+    standardSignatures.length > 0
+      ? standardSignatures
+      : params.allowLegacyBetaEnvelope
+        ? legacySignatures
+        : [];
+  if (parsedSignatures.length === 0) {
     return null;
   }
   const keyIds = new Set<string>();
   for (const signature of parsedSignatures) {
-    if (keyIds.has(signature.keyId)) {
+    if (keyIds.has(signature.keyid)) {
       return null;
     }
-    keyIds.add(signature.keyId);
+    keyIds.add(signature.keyid);
   }
   return {
     payloadType,
@@ -218,9 +209,7 @@ function decodeOfficialExternalPluginCatalogEnvelopePayloadBytes(payload: string
   }
 }
 
-function decodeOfficialExternalPluginCatalogEnvelopePayload(
-  payloadBytes: Buffer,
-): { raw: unknown; feed: OfficialExternalPluginCatalogFeed | null } | null {
+function decodeOfficialExternalPluginCatalogEnvelopePayload(payloadBytes: Buffer) {
   try {
     const raw = JSON.parse(payloadBytes.toString("utf8")) as unknown;
     return {

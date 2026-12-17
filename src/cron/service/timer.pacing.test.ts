@@ -1,219 +1,168 @@
-import { describe, expect, it, vi } from "vitest";
+import { MAX_DATE_TIMESTAMP_MS } from "@openclaw/normalization-core/number-coercion";
+import { expect, it, vi } from "vitest";
+import { createCronRegressionState } from "../../../test/helpers/cron/service-regression-fixtures.js";
 import { makeCronJob } from "../delivery.test-helpers.js";
-import { createNoopLogger } from "../service.test-harness.js";
+import { resolveCronRunErrorReason } from "../run-error-reason.js";
 import type { CronJob, CronPacing } from "../types.js";
-import { recomputeNextRunsForMaintenance } from "./jobs.js";
-import { createCronServiceState } from "./state.js";
-import { applyJobResult } from "./timer.js";
+import { recomputeNextRunsForMaintenance } from "./jobs-scheduling.test-support.js";
+import type { DeferredCronNotifications } from "./state.js";
+import type { CronJobRunResult } from "./timer-execution-timeout.js";
+import { authorCronRunCompletion } from "./timer-job-runner.js";
+import { applyJobResult, applyOutcomeToAuthoritativeJob } from "./timer-outcomes.js";
 
 const ENDED_AT = Date.parse("2026-07-18T12:00:00.000Z");
 const STARTED_AT = ENDED_AT - 1_000;
 
-function makeState(triggerMinIntervalMs?: number) {
-  return createCronServiceState({
+function makeState() {
+  return createCronRegressionState({
     storePath: "/tmp/cron-pacing-timer/jobs.json",
-    cronEnabled: true,
-    log: createNoopLogger(),
     nowMs: () => ENDED_AT,
-    enqueueSystemEvent: vi.fn(),
-    requestHeartbeat: vi.fn(),
     runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
-    ...(triggerMinIntervalMs !== undefined
-      ? { cronConfig: { triggers: { enabled: true, minIntervalMs: triggerMinIntervalMs } } }
-      : {}),
   });
 }
 
-function makePacedJob(pacing: CronPacing, everyMs = 60 * 60_000): CronJob {
+function makePacedJob(pacing: CronPacing = { min: "15m", max: "4h" }) {
   return makeCronJob({
     pacing,
-    schedule: { kind: "every", everyMs, anchorMs: STARTED_AT },
+    schedule: { kind: "every", everyMs: 3_600_000, anchorMs: STARTED_AT },
     state: { nextRunAtMs: STARTED_AT },
   });
 }
 
-describe("applyJobResult dynamic cadence", () => {
-  it.each([
-    ["honors an in-range proposal", { min: "15m", max: "4h" }, 60 * 60_000, 60 * 60_000],
-    ["clamps below the minimum", { min: "15m", max: "4h" }, 5 * 60_000, 15 * 60_000],
-    ["clamps above the maximum", { min: "15m", max: "4h" }, 6 * 60 * 60_000, 4 * 60 * 60_000],
-    ["clamps a minimum-only job", { min: "15m" }, 5 * 60_000, 15 * 60_000],
-    ["clamps a maximum-only job", { max: "4h" }, 6 * 60 * 60_000, 4 * 60 * 60_000],
-  ] as const)("%s", (_label, pacing, delayMs, expectedDelayMs) => {
-    const job = makePacedJob(pacing);
-
-    applyJobResult(makeState(), job, {
+function complete(job: CronJob, result: Partial<CronJobRunResult>) {
+  const state = makeState();
+  const deferredNotifications: DeferredCronNotifications = [];
+  applyJobResult(
+    state,
+    job,
+    {
       status: "ok",
       startedAt: STARTED_AT,
       endedAt: ENDED_AT,
-      nextCheck: { delayMs },
+      ...result,
+      errorReason: resolveCronRunErrorReason(
+        result.error,
+        result.provider,
+        result.errorClassification,
+      ),
+    },
+    { deferredNotifications },
+  );
+  return { state, deferredNotifications };
+}
+
+function maintain(job: CronJob) {
+  const state = makeState();
+  state.store = { version: 1, jobs: [job] };
+  recomputeNextRunsForMaintenance(state, { deferredNotifications: [], nowMs: ENDED_AT + 1_000 });
+}
+
+function expectSlot(job: CronJob, nextRunAtMs: number) {
+  expect(job.state).toMatchObject({ nextRunAtMs, pacedNextRunAtMs: nextRunAtMs });
+}
+
+it.each(["recurring retry", "pacing"])(
+  "auto-disables a job when %s cannot produce a Date-valid next run",
+  (scenario) => {
+    const endedAt = MAX_DATE_TIMESTAMP_MS - 1_000;
+    const job = makeCronJob({
+      schedule: { kind: "every", everyMs: 1_000, anchorMs: 0 },
+      state: { nextRunAtMs: endedAt },
+      ...(scenario === "pacing" ? { pacing: { min: "1s" } } : {}),
     });
-
-    expect(job.state.nextRunAtMs).toBe(ENDED_AT + expectedDelayMs);
-    expect(job.state.pacedNextRunAtMs).toBe(ENDED_AT + expectedDelayMs);
-  });
-
-  it("keeps existing schedule math when no proposal was recorded", () => {
-    const job = makePacedJob({ min: "15m", max: "4h" });
-    job.state.pacedNextRunAtMs = ENDED_AT + 30 * 60_000;
-    job.state.forcePreservedNextRunAtMs = job.state.nextRunAtMs;
-
-    applyJobResult(makeState(), job, {
-      status: "ok",
-      startedAt: STARTED_AT,
-      endedAt: ENDED_AT,
+    const retry = scenario === "recurring retry";
+    const { state, deferredNotifications } = complete(job, {
+      startedAt: endedAt - 1,
+      endedAt,
+      status: retry ? "error" : "ok",
+      ...(retry
+        ? {
+            error: "temporary timeout",
+            errorClassification: { kind: "reason" as const, reason: "timeout" as const },
+            executionStarted: true,
+          }
+        : {}),
+      ...(scenario === "pacing" ? { nextCheck: { delayMs: 2_000 } } : {}),
     });
-
-    expect(job.state.nextRunAtMs).toBe(STARTED_AT + 60 * 60_000);
+    expect(job.enabled).toBe(false);
+    expect(job.state.nextRunAtMs).toBeUndefined();
     expect(job.state.pacedNextRunAtMs).toBeUndefined();
-    expect(job.state.forcePreservedNextRunAtMs).toBeUndefined();
-  });
-
-  it.each([
-    ["without a new proposal", undefined],
-    ["when the forced run records a new proposal", 2 * 60 * 60_000],
-  ] as const)("preserves the exact paced slot on a forced run %s", (_label, delayMs) => {
-    const job = makePacedJob({ min: "15m", max: "4h" });
-    const pendingSlot = ENDED_AT + 45 * 60_000;
-    job.state.nextRunAtMs = pendingSlot;
-    job.state.pacedNextRunAtMs = pendingSlot;
-
-    applyJobResult(
-      makeState(),
-      job,
-      {
-        status: "ok",
-        startedAt: STARTED_AT,
-        endedAt: ENDED_AT,
-        ...(delayMs !== undefined ? { nextCheck: { delayMs } } : {}),
-      },
-      { scheduleMode: "preserve" },
+    expect(job.state.autoDisabled).toEqual({
+      reason: "schedule-errors",
+      atMs: ENDED_AT,
+      consecutiveErrors: 1,
+    });
+    expect(state.deps.enqueueSessionEvent).not.toHaveBeenCalled();
+    expect(deferredNotifications.map(({ kind }) => kind)).toEqual(
+      retry ? ["auto-disabled", "failure-alert"] : ["auto-disabled"],
     );
+  },
+);
 
-    expect(job.state.nextRunAtMs).toBe(pendingSlot);
-    expect(job.state.pacedNextRunAtMs).toBe(pendingSlot);
+it("disables an exhausted every schedule instead of synthesizing a backoff-only run", () => {
+  const endedAt = MAX_DATE_TIMESTAMP_MS - 39_000;
+  const job = makeCronJob({
+    schedule: { kind: "every", everyMs: 60_000, anchorMs: 0 },
+    state: { nextRunAtMs: endedAt },
   });
+  complete(job, {
+    status: "error",
+    error: "permanent failure",
+    errorClassification: { kind: "permanent" },
+    startedAt: endedAt - 1_000,
+    endedAt,
+  });
+  expect(job.enabled).toBe(false);
+  expect(job.state.nextRunAtMs).toBeUndefined();
+});
 
-  it("applies the operator trigger floor after the job-local pacing clamp", () => {
-    const job = makePacedJob({ min: "1s", max: "2m" });
+it.each([
+  ["maximum-only clamp", { max: "4h" }, 6 * 3_600_000, 4 * 3_600_000, false],
+  ["trigger floor after pacing clamp", { min: "1s", max: "2m" }, 1_000, 30_000, true],
+] as const)("applies %s", (_label, pacing, delayMs, expectedDelay, trigger) => {
+  const job = makePacedJob(pacing);
+  if (trigger) {
     job.trigger = { script: "return true" };
+  }
+  complete(job, { nextCheck: { delayMs } });
+  expectSlot(job, ENDED_AT + expectedDelay);
+});
 
-    applyJobResult(makeState(60_000), job, {
+it("preserves an edited pacing override and force marker after a stale quiet trigger", () => {
+  const state = makeState();
+  const job = makePacedJob();
+  const admittedJob = structuredClone(job);
+  const nextRunAtMs = ENDED_AT + 45 * 60_000;
+  const forcePreservedNextRunAtMs = ENDED_AT + 15 * 60_000;
+  job.schedule = { kind: "every", everyMs: 2 * 3_600_000, anchorMs: STARTED_AT };
+  job.state = { nextRunAtMs, pacedNextRunAtMs: nextRunAtMs, forcePreservedNextRunAtMs };
+  state.store = { version: 1, jobs: [job] };
+  applyOutcomeToAuthoritativeJob(
+    state,
+    job,
+    authorCronRunCompletion(admittedJob, {
+      errorReason: undefined,
+      jobId: job.id,
+      job: admittedJob,
       status: "ok",
       startedAt: STARTED_AT,
       endedAt: ENDED_AT,
-      nextCheck: { delayMs: 1_000 },
-    });
+      triggerEval: { fired: false, stateChanged: false },
+    }),
+    { deferredNotifications: [] },
+  );
+  expectSlot(job, nextRunAtMs);
+  expect(job.state.forcePreservedNextRunAtMs).toBe(forcePreservedNextRunAtMs);
+});
 
-    expect(job.state.nextRunAtMs).toBe(ENDED_AT + 60_000);
-    expect(job.state.pacedNextRunAtMs).toBe(ENDED_AT + 60_000);
-  });
-
-  it("keeps the cron anti-spin floor when the configured trigger floor is smaller", () => {
-    const job = makePacedJob({ min: "1ms", max: "2m" });
-    job.trigger = { script: "return true" };
-
-    applyJobResult(makeState(1), job, {
-      status: "ok",
-      startedAt: STARTED_AT,
-      endedAt: ENDED_AT,
-      nextCheck: { delayMs: 1 },
-    });
-
-    expect(job.state.nextRunAtMs).toBe(ENDED_AT + 2_000);
-    expect(job.state.pacedNextRunAtMs).toBe(ENDED_AT + 2_000);
-  });
-
-  it("discards proposals on error so normal backoff wins", () => {
-    const job = makePacedJob({ min: "1h", max: "2h" }, 10_000);
-    job.state.pacedNextRunAtMs = ENDED_AT + 90 * 60_000;
-
-    applyJobResult(makeState(), job, {
-      status: "error",
-      error: "temporary failure",
-      startedAt: STARTED_AT,
-      endedAt: ENDED_AT,
-      nextCheck: { delayMs: 90 * 60_000 },
-    });
-
-    expect(job.state.nextRunAtMs).toBe(ENDED_AT + 30_000);
-    expect(job.state.pacedNextRunAtMs).toBeUndefined();
-  });
-
-  it("preserves a paced cron-expression override during future-slot repair", () => {
-    const state = makeState();
-    const job = makeCronJob({
-      pacing: { min: "15m", max: "4h" },
-      schedule: { kind: "cron", expr: "* * * * *", tz: "UTC" },
-      state: { nextRunAtMs: STARTED_AT },
-    });
-    state.store = { version: 1, jobs: [job] };
-
-    applyJobResult(state, job, {
-      status: "ok",
-      startedAt: STARTED_AT,
-      endedAt: ENDED_AT,
-      nextCheck: { delayMs: 30 * 60_000 },
-    });
-    recomputeNextRunsForMaintenance(state, { nowMs: ENDED_AT + 1_000 });
-
-    expect(job.state.nextRunAtMs).toBe(ENDED_AT + 30 * 60_000);
-    expect(job.state.pacedNextRunAtMs).toBe(ENDED_AT + 30 * 60_000);
-  });
-
-  it("repairs an unmarked future slot even when it falls within pacing bounds", () => {
-    const state = makeState();
-    const job = makeCronJob({
-      pacing: { min: "15m", max: "4h" },
-      schedule: { kind: "cron", expr: "* * * * *", tz: "UTC" },
-      state: { nextRunAtMs: STARTED_AT },
-    });
-    state.store = { version: 1, jobs: [job] };
-
-    applyJobResult(state, job, {
-      status: "ok",
-      startedAt: STARTED_AT,
-      endedAt: ENDED_AT,
-    });
-    job.state.nextRunAtMs = ENDED_AT + 30 * 60_000 + 1_234;
-    recomputeNextRunsForMaintenance(state, { nowMs: ENDED_AT + 1_000 });
-
-    expect(job.state.nextRunAtMs).toBe(ENDED_AT + 60_000);
-  });
-
-  it("repairs a future slot whose persisted pacing marker does not match", () => {
-    const state = makeState();
-    const job = makeCronJob({
-      pacing: { min: "15m", max: "4h" },
-      schedule: { kind: "cron", expr: "* * * * *", tz: "UTC" },
-      state: {
-        nextRunAtMs: ENDED_AT + 30 * 60_000 + 1_234,
-        pacedNextRunAtMs: ENDED_AT + 45 * 60_000,
-      },
-    });
-    state.store = { version: 1, jobs: [job] };
-
-    recomputeNextRunsForMaintenance(state, { nowMs: ENDED_AT + 1_000 });
-
-    expect(job.state.nextRunAtMs).toBe(ENDED_AT + 60_000);
-    expect(job.state.pacedNextRunAtMs).toBeUndefined();
-  });
-
-  it("clears a paced marker when maintenance normalizes the schedule", () => {
-    const state = makeState();
-    const pacedNextRunAtMs = ENDED_AT + 30 * 60_000;
-    const job = makeCronJob({
-      createdAtMs: STARTED_AT,
-      updatedAtMs: STARTED_AT,
-      pacing: { min: "15m" },
-      schedule: { kind: "every", everyMs: 60 * 60_000 },
-      state: { nextRunAtMs: pacedNextRunAtMs, pacedNextRunAtMs },
-    });
-    state.store = { version: 1, jobs: [job] };
-
-    recomputeNextRunsForMaintenance(state, { nowMs: ENDED_AT + 1_000 });
-
-    expect(job.schedule).toEqual({ kind: "every", everyMs: 60 * 60_000, anchorMs: STARTED_AT });
-    expect(job.state.pacedNextRunAtMs).toBeUndefined();
-  });
+it("repairs a future slot whose persisted pacing marker does not match", () => {
+  const job = makePacedJob();
+  job.schedule = { kind: "cron", expr: "* * * * *", tz: "UTC" };
+  job.state = {
+    nextRunAtMs: ENDED_AT + 30 * 60_000 + 1_234,
+    pacedNextRunAtMs: ENDED_AT + 45 * 60_000,
+  };
+  maintain(job);
+  expect(job.state.nextRunAtMs).toBe(ENDED_AT + 60_000);
+  expect(job.state.pacedNextRunAtMs).toBeUndefined();
 });

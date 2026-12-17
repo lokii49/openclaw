@@ -1,23 +1,27 @@
-import { randomUUID } from "node:crypto";
+import { isMainThread } from "node:worker_threads";
+import { toErrorObject } from "@openclaw/normalization-core/error-coercion";
 import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
-import { extractAssistantVisibleText } from "../../shared/chat-message-content.js";
+import { runSqliteImmediateTransactionSync } from "../../infra/sqlite-transaction.js";
+import { readDatabasePathIdentitySync } from "../../infra/sqlite-worker-identity.js";
 import {
   openOpenClawAgentDatabase,
-  runOpenClawAgentWriteTransaction,
   type OpenClawAgentDatabase,
 } from "../../state/openclaw-agent-db.js";
-import type { TranscriptEvent } from "./session-accessor.sqlite-contract.js";
+import { resolveOpenClawAgentSqlitePath } from "../../state/openclaw-agent-db.paths.js";
+import { supportsOpenClawAgentDatabaseExecution } from "../../state/openclaw-agent-execution.js";
+import { invalidateSessionBranchCache } from "./session-accessor.sqlite-branches.js";
 import {
-  collectSessionEntryLookupKeys,
+  runSqliteSessionDeletionTransaction,
+  withSqliteSessionContextReset,
+} from "./session-accessor.sqlite-deletion.js";
+import { retainPreparedSessionSharingFacts } from "./session-accessor.sqlite-entry-cache-publication-state.js";
+import {
   readSessionEntryRow,
-  readSqliteSessionIdentitySnapshot,
+  readSessionIdentitySnapshot,
   writeSessionEntry,
 } from "./session-accessor.sqlite-entry-store.js";
-import { emitCommittedSessionIdentityDiff } from "./session-accessor.sqlite-identity.js";
-import { loadSqliteTranscriptEventsFromDatabase } from "./session-accessor.sqlite-read.js";
+import { prepareSessionIdentityPublication } from "./session-accessor.sqlite-identity.js";
 import {
-  formatSqliteSessionMarkerForScope,
-  normalizeSqliteSessionKey,
   resolveSqliteScope,
   runExclusiveSqliteSessionWrite,
   toDatabaseOptions,
@@ -25,439 +29,461 @@ import {
 } from "./session-accessor.sqlite-scope.js";
 import { appendTranscriptEventsInTransaction } from "./session-accessor.sqlite-transcript-store.js";
 import type {
-  SessionBranchListParams,
-  SessionBranchListResult,
-  SessionBranchSummary,
   SessionBranchSwitchMutationParams,
   SessionBranchSwitchMutationResult,
   SessionMessageCutMutationParams,
   SessionMessageCutMutationResult,
 } from "./session-accessor.types.js";
-import { inheritSessionSelection } from "./session-entry-selection.js";
-import { reconcileSessionTranscriptIndexInTransaction } from "./session-transcript-index.js";
-import { parseSqliteSessionFileMarker } from "./sqlite-marker.js";
-import { createSessionTranscriptHeader } from "./transcript-header.js";
+import { withSessionActorStorage } from "./session-actor-storage-acquisition.js";
+import { captureSessionActorStorageOwner } from "./session-actor-storage-binding.js";
+import { readSessionActorStorageResult } from "./session-actor-storage-result.js";
 import {
-  isSessionTranscriptLeafControl,
-  scanSessionTranscriptTree,
-  selectSessionTranscriptTreePathNodes,
-  type SessionTranscriptTree,
-} from "./transcript-tree.js";
-import type { SessionEntry } from "./types.js";
-
-type MessageCut = {
-  editorText?: string;
-  parentId: string | null;
-  prefix: TranscriptEvent[];
-};
-
-type SessionTranscriptMutationResult =
-  | SessionMessageCutMutationResult
-  | SessionBranchSwitchMutationResult;
+  inPlaceSessionMessageCutPreflightNeedsWrite,
+  installInPlaceSessionMessageCut,
+  refuseInPlaceSessionMessageCutInDatabase,
+} from "./session-message-cut-in-place.kernel.js";
+import { prepareMessageCutLocalWorkspace } from "./session-message-cut-local-workspace.js";
+import {
+  createMemorySessionMessageCutReader,
+  planInPlaceSessionMessageCut,
+  planSessionMessageCut,
+} from "./session-message-cut-plan.js";
+import {
+  readSessionMessageCut,
+  SESSION_MESSAGE_CUT_MAX_BYTES,
+} from "./session-message-cut-read.js";
+import type {
+  SessionMessageCutIntent,
+  SessionMessageCutPreconditions,
+  SessionMessageCutResult,
+} from "./session-message-cut.types.js";
+import { loadSessionTranscriptEvents } from "./session-transcript-events.js";
+import { withSessionTranscriptHydrationCaller } from "./session-transcript-hydration-caller.js";
+import { collectSessionEntryLookupKeys, normalizeStoreSessionKey } from "./store-entry.js";
+import {
+  captureSessionTranscriptStorageEnvironment,
+  captureSessionTranscriptTargetBinding,
+} from "./transcript-target-binding.js";
+import type { InternalSessionEntry as SessionEntry } from "./types.js";
 
 type SessionTranscriptMutationMode = "fork" | "rewind" | "switch";
+type SessionEntryExpectedState = Pick<SessionEntry, "lifecycleRevision" | "sessionId">;
 
-const BRANCH_HEADLINE_MAX_CHARS = 120;
-
-export async function listSqliteSessionBranches(
-  params: SessionBranchListParams,
-): Promise<SessionBranchListResult> {
-  const sourceKey = normalizeSqliteSessionKey(params.sessionStoreKey ?? params.sessionKey);
-  const resolved = resolveSqliteScope({
-    ...(params.agentId ? { agentId: params.agentId } : {}),
-    ...(params.env ? { env: params.env } : {}),
-    sessionKey: sourceKey,
-    ...(params.storePath ? { storePath: params.storePath } : {}),
-  });
-  try {
-    const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-    const currentEntry = readSessionEntryRow(database, sourceKey)?.entry;
-    if (!currentEntry?.sessionId) {
-      return { status: "missing-session" };
-    }
-    if (
-      currentEntry.sessionFile?.trim() &&
-      !parseSqliteSessionFileMarker(currentEntry.sessionFile)
-    ) {
-      return { status: "unsupported-storage" };
-    }
-    const events = loadSqliteTranscriptEventsFromDatabase(database, currentEntry.sessionId);
-    return { status: "ok", branches: summarizeSessionBranches(events) };
-  } catch {
-    return { status: "failed" };
-  }
-}
-
-export async function rewindSqliteSessionToMessage(
+export async function rewindSessionToMessage(
   params: SessionMessageCutMutationParams,
-): Promise<SessionMessageCutMutationResult> {
-  return await mutateSqliteSessionAtMessage(params, "rewind");
+  expectedState?: SessionEntryExpectedState,
+): Promise<SessionMessageCutMutationResult | { status: "conflict" }> {
+  return await mutateSqliteSessionAtMessage(params, "rewind", expectedState);
 }
 
-export async function forkSqliteSessionAtMessage(
+export async function forkSessionAtMessage(
   params: SessionMessageCutMutationParams & { targetKey: string },
-): Promise<SessionMessageCutMutationResult> {
-  return await mutateSqliteSessionAtMessage(params, "fork");
+  expectedState?: SessionEntryExpectedState,
+): Promise<SessionMessageCutMutationResult | { status: "conflict" }> {
+  return await mutateSqliteSessionAtMessage(params, "fork", expectedState);
 }
 
-export async function switchSqliteSessionBranch(
+export async function switchSessionBranch(
   params: SessionBranchSwitchMutationParams,
-): Promise<SessionBranchSwitchMutationResult> {
-  return await mutateSqliteSessionAtMessage({ ...params, entryId: params.leafEntryId }, "switch");
+  expectedState?: SessionEntryExpectedState,
+): Promise<SessionBranchSwitchMutationResult | { status: "conflict" }> {
+  return await mutateSqliteSessionAtMessage(
+    { ...params, entryId: params.leafEntryId },
+    "switch",
+    expectedState,
+  );
 }
 
-function mutateSqliteSessionAtMessage(
+export function mutateSqliteSessionAtMessage(
   params: SessionMessageCutMutationParams,
   mode: "fork" | "rewind",
-): Promise<SessionMessageCutMutationResult>;
-function mutateSqliteSessionAtMessage(
+  expectedState?: SessionEntryExpectedState,
+  preconditions?: SessionMessageCutPreconditions,
+): Promise<SessionMessageCutMutationResult | { status: "conflict" }>;
+export function mutateSqliteSessionAtMessage(
   params: SessionMessageCutMutationParams,
   mode: "switch",
-): Promise<SessionBranchSwitchMutationResult>;
-
-async function mutateSqliteSessionAtMessage(
+  expectedState?: SessionEntryExpectedState,
+  preconditions?: SessionMessageCutPreconditions,
+): Promise<SessionBranchSwitchMutationResult | { status: "conflict" }>;
+export function mutateSqliteSessionAtMessage(
   params: SessionMessageCutMutationParams,
   mode: SessionTranscriptMutationMode,
-): Promise<SessionTranscriptMutationResult> {
-  const canonicalSourceKey = normalizeSqliteSessionKey(params.sessionKey);
-  const sourceKey = normalizeSqliteSessionKey(params.sessionStoreKey ?? params.sessionKey);
+  expectedState?: SessionEntryExpectedState,
+  preconditions?: SessionMessageCutPreconditions,
+): Promise<SessionMessageCutResult>;
+
+export async function mutateSqliteSessionAtMessage(
+  params: SessionMessageCutMutationParams,
+  mode: SessionTranscriptMutationMode,
+  expectedState?: SessionEntryExpectedState,
+  preconditions?: SessionMessageCutPreconditions,
+): Promise<SessionMessageCutResult> {
+  const canonicalSourceKey = normalizeStoreSessionKey(params.sessionKey);
+  const sourceKey = normalizeStoreSessionKey(params.sessionStoreKey ?? params.sessionKey);
   const targetKey =
-    mode === "fork" ? normalizeSqliteSessionKey(params.targetKey ?? params.sessionKey) : sourceKey;
+    mode === "fork" ? normalizeStoreSessionKey(params.targetKey ?? params.sessionKey) : sourceKey;
+  const intent: SessionMessageCutIntent = {
+    canonicalSourceKey,
+    creation: params.creation ? structuredClone(params.creation) : undefined,
+    forkWorkspace: params.forkWorkspace ? structuredClone(params.forkWorkspace) : undefined,
+    entryId: params.entryId,
+    expectedState: expectedState ? { ...expectedState } : undefined,
+    mode,
+    repositoryWorkspaceId: params.repositoryWorkspaceId,
+    sourceKey,
+    targetKey,
+  };
+  const memoryScope = { ...params, sessionKey: sourceKey };
+  let forkVisibility: SessionEntry["visibility"];
+  const assertCurrent = () => {
+    params.commitGuard?.();
+    preconditions?.assertUpstreamCurrent?.();
+  };
+  const authority = { assertCurrent, authorize() {} };
+  const owner = captureSessionActorStorageOwner(memoryScope, authority);
+  if (owner) {
+    return (
+      (await withSessionActorStorage(
+        memoryScope,
+        {
+          authority,
+          lifetime: { assertCurrent, assertReadable: assertCurrent },
+        },
+        async (memory) => {
+          const mutate = async (
+            assertResetCurrent = () => {},
+            capture?: Parameters<Parameters<typeof withSqliteSessionContextReset>[2]>[1],
+          ) => {
+            let authorityError: unknown;
+            const companions: { settlement?: ReturnType<NonNullable<typeof capture>> } = {};
+            const outcome = await memory.actor.storage.mutate(
+              {
+                type: "session.messageCut",
+                input: {
+                  intent,
+                  sourceRepositoryWorkspaceId: preconditions?.sourceRepositoryWorkspaceId,
+                },
+              },
+              {
+                authorize: (stage, facts, publication) =>
+                  memory.authority.authorize(stage, facts, publication),
+                assertCurrent() {
+                  try {
+                    memory.authority.assertCurrent();
+                    assertResetCurrent();
+                    if (mode === "fork") {
+                      preconditions?.assertForkVisibilityAllowed?.(forkVisibility);
+                    }
+                  } catch (error) {
+                    authorityError = error;
+                    throw error;
+                  }
+                },
+              },
+              {
+                beforeCommit(receipt) {
+                  if (mode === "fork" && receipt.value.status === "created") {
+                    forkVisibility = receipt.value.entry.visibility;
+                  }
+                  const entry = receipt.changes.find((change) => change.sessionKey === sourceKey)
+                    ?.before?.entry;
+                  if (capture && receipt.value.status === "created" && entry) {
+                    companions.settlement = capture([{ sessionKey: sourceKey, entry }]);
+                    return companions.settlement.beforeCommit();
+                  }
+                  return undefined;
+                },
+                settled: (settledOutcome) => companions.settlement?.settle(settledOutcome.kind),
+              },
+            );
+            if (outcome.kind === "rolled-back" && authorityError) {
+              throw toErrorObject(
+                authorityError,
+                "Session message cut authority rejected the operation",
+              );
+            }
+            return readSessionActorStorageResult(outcome);
+          };
+          if (mode === "fork") {
+            return mutate();
+          }
+          const entry = await memory.actor.storage.read(
+            { type: "session.entry.read", input: {} },
+            memory.authority,
+          );
+          if (!entry) {
+            return { status: "missing-session" } as const;
+          }
+          if (entry.worktree) {
+            intent.expectedState ??= {
+              sessionId: entry.sessionId,
+              lifecycleRevision: entry.lifecycleRevision,
+            };
+            const events = await withSessionTranscriptHydrationCaller("history-mutation", () =>
+              loadSessionTranscriptEvents({
+                ...memoryScope,
+                maxEventBytes: SESSION_MESSAGE_CUT_MAX_BYTES,
+                agentId: memory.agentId,
+                storePath: memory.path,
+                sessionId: entry.sessionId,
+              }),
+            );
+            memory.authority.assertCurrent();
+            const planned = planInPlaceSessionMessageCut(
+              entry,
+              createMemorySessionMessageCutReader(events),
+              { ...intent, mode },
+              preconditions?.sourceRepositoryWorkspaceId,
+            );
+            if (planned.status !== "prepared") {
+              return planned;
+            }
+          }
+          const target = captureSessionTranscriptTargetBinding({
+            agentId: memory.agentId,
+            storePath: memory.path,
+            env: params.env,
+          });
+          intent.settledLocalWorkspace = await prepareMessageCutLocalWorkspace(
+            {
+              agentId: memory.agentId,
+              sessionKey: sourceKey,
+              storePath: memory.path,
+              env: target.env,
+            },
+            entry,
+            () => memory.authority.assertCurrent(),
+          );
+          return withSqliteSessionContextReset(
+            {
+              agentId: memory.agentId,
+              path: memory.path,
+              env: target.env,
+              ownerStorePath: params.storePath,
+            },
+            { sessionKey: sourceKey, entry },
+            mutate,
+            preconditions?.assertUpstreamCurrent,
+            owner.owner,
+          );
+        },
+      )) ?? { status: "missing-session" }
+    );
+  }
   const resolved = resolveSqliteScope({
     ...(params.agentId ? { agentId: params.agentId } : {}),
     ...(params.env ? { env: params.env } : {}),
     sessionKey: sourceKey,
     ...(params.storePath ? { storePath: params.storePath } : {}),
   });
-  return await runExclusiveSqliteSessionWrite(resolved, async () => {
-    let result: SessionTranscriptMutationResult = { status: "failed" };
-    let previousIdentity = new Map<string, SessionEntry>();
-    let currentIdentity = new Map<string, SessionEntry>();
-    runOpenClawAgentWriteTransaction((database) => {
-      const identityKeys = uniqueStrings([
-        ...collectSessionEntryLookupKeys(database, sourceKey),
-        ...collectSessionEntryLookupKeys(database, targetKey),
-      ]);
-      previousIdentity = readSqliteSessionIdentitySnapshot(database, identityKeys);
-      result = mutateSqliteSessionAtMessageInTransaction(database, resolved, {
-        entryId: params.entryId,
-        canonicalSourceKey,
-        mode,
-        sourceKey,
-        targetKey,
-      });
-      currentIdentity = readSqliteSessionIdentitySnapshot(database, identityKeys);
-    }, toDatabaseOptions(resolved));
-    emitCommittedSessionIdentityDiff(previousIdentity, currentIdentity);
-    return result;
-  });
-}
-
-function mutateSqliteSessionAtMessageInTransaction(
-  database: OpenClawAgentDatabase,
-  resolved: ResolvedSqliteScope,
-  params: {
-    canonicalSourceKey: string;
-    entryId: string;
-    mode: SessionTranscriptMutationMode;
-    sourceKey: string;
-    targetKey: string;
-  },
-): SessionTranscriptMutationResult {
-  const currentEntry = readSessionEntryRow(database, params.sourceKey)?.entry;
-  if (!currentEntry?.sessionId) {
-    return { status: "missing-session" };
-  }
-  if (currentEntry.sessionFile?.trim() && !parseSqliteSessionFileMarker(currentEntry.sessionFile)) {
-    return { status: "unsupported-storage" };
-  }
-  const events = loadSqliteTranscriptEventsFromDatabase(database, currentEntry.sessionId);
-  const cut = params.mode === "switch" ? undefined : resolveMessageCut(events, params.entryId);
-  if (cut && "status" in cut) {
-    return cut;
-  }
-  if (params.mode === "switch") {
-    const tipStatus = validateBranchTip(events, params.entryId);
-    if (tipStatus) {
-      return { status: tipStatus };
+  const options = toDatabaseOptions(resolved);
+  if (isMainThread && supportsOpenClawAgentDatabaseExecution(options)) {
+    const pathname = resolveOpenClawAgentSqlitePath(options);
+    const source = readDatabasePathIdentitySync(pathname);
+    const env = captureSessionTranscriptStorageEnvironment(resolved.env ?? process.env);
+    const selection =
+      !intent.expectedState && source.key.startsWith("file:")
+        ? retainPreparedSessionSharingFacts({
+            databaseIdentity: source.key,
+            sessionKey: sourceKey,
+            acquiring: true,
+          })
+        : undefined;
+    try {
+      const { mutateSessionHistoryInWorker } = await import("./session-message-cut.js");
+      return await mutateSessionHistoryInWorker(
+        { ...params, env },
+        { ...resolved, env, path: pathname },
+        { ...intent, mode },
+        source,
+        (prepared, assertPreparedCurrent) =>
+          mutatePreparedSqliteSessionAtMessage(
+            { ...params, env },
+            { ...resolved, env },
+            prepared,
+            assertPreparedCurrent,
+            preconditions,
+          ),
+        selection,
+        preconditions,
+      );
+    } finally {
+      selection?.release();
     }
   }
-
-  const nextSessionId = randomUUID();
-  const targetScope = {
-    ...resolved,
-    sessionId: nextSessionId,
-    sessionKey: params.targetKey,
-  };
-  const nextSessionFile = formatSqliteSessionMarkerForScope(targetScope);
-  const header = createSessionTranscriptHeader({
-    cwd: readTranscriptHeaderCwd(events),
-    sessionId: nextSessionId,
-  });
-  const nextEvents =
-    params.mode === "fork" && cut && !("status" in cut)
-      ? [header, ...cut.prefix]
-      : [
-          header,
-          ...events.filter((event) => !isSessionHeader(event)),
-          {
-            type: "leaf",
-            id: uniqueEntryId(events),
-            parentId: readLastEventId(events),
-            timestamp: new Date().toISOString(),
-            targetId: params.mode === "switch" ? params.entryId : (cut?.parentId ?? null),
-          },
-        ];
-  appendTranscriptEventsInTransaction(database, targetScope, nextEvents);
-  if (params.mode !== "fork") {
-    reconcileSessionTranscriptIndexInTransaction(database.db, nextSessionId);
+  const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
+  const preparedEntry = readSessionEntryRow(database, sourceKey)?.entry;
+  const preparedExpectedState =
+    expectedState ??
+    (preparedEntry?.sessionId
+      ? {
+          sessionId: preparedEntry.sessionId,
+          lifecycleRevision: preparedEntry.lifecycleRevision,
+        }
+      : undefined);
+  if (preparedEntry?.sessionId) {
+    params.commitGuard?.();
+    const { restoreSessionColdTranscript } = await import("./session-cold-storage.js");
+    await restoreSessionColdTranscript({
+      ...params,
+      agentId: resolved.agentId,
+      sessionId: preparedEntry.sessionId,
+    });
   }
-
-  // Rotating transcript identity fences stale live managers: later snapshot-replace writes
-  // target the old session and cannot erase this leaf repoint from the active session.
-  const nextEntry = cloneMessageCutSessionEntry({
-    currentEntry,
-    forked: params.mode === "fork",
-    nextSessionFile,
-    nextSessionId,
-    parentSessionKey: params.mode === "fork" ? params.canonicalSourceKey : undefined,
-  });
-  writeSessionEntry(database, params.targetKey, nextEntry);
-  return {
-    status: "created",
-    key: params.targetKey,
-    entry: nextEntry,
-    ...(cut && !("status" in cut) && cut.editorText ? { editorText: cut.editorText } : {}),
-  };
-}
-
-function validateBranchTip(
-  events: readonly TranscriptEvent[],
-  entryId: string,
-): "missing-entry" | "not-branch-tip" | "already-active" | undefined {
-  const tree = scanSessionTranscriptTree(events);
-  const target = tree.byId.get(entryId);
-  if (!target) {
-    return "missing-entry";
-  }
-  if (isSessionTranscriptLeafControl(target.entry)) {
-    return "not-branch-tip";
-  }
-  if (!sessionBranchTipNodes(tree).some((node) => node.id === entryId)) {
-    return "not-branch-tip";
-  }
-  return tree.leafId === entryId ? "already-active" : undefined;
-}
-
-function summarizeSessionBranches(events: readonly TranscriptEvent[]): SessionBranchSummary[] {
-  const tree = scanSessionTranscriptTree(events);
-  return sessionBranchTipNodes(tree)
-    .toSorted(
-      (left, right) =>
-        Number(right.id === tree.leafId) - Number(left.id === tree.leafId) ||
-        right.index - left.index,
-    )
-    .map((node) => summarizeSessionBranch(tree, node.id));
-}
-
-function sessionBranchTipNodes(tree: SessionTranscriptTree<TranscriptEvent>) {
-  const referencedParents = new Set(
-    tree.nodes.flatMap((node) =>
-      isSessionTranscriptLeafControl(node.entry) || node.parentId === null ? [] : [node.parentId],
-    ),
-  );
-  return tree.nodes.filter(
-    (node) =>
-      !isSessionTranscriptLeafControl(node.entry) &&
-      (node.id === tree.leafId || !referencedParents.has(node.id)),
-  );
-}
-
-function summarizeSessionBranch(
-  tree: SessionTranscriptTree<TranscriptEvent>,
-  leafEntryId: string,
-): SessionBranchSummary {
-  const path = selectSessionTranscriptTreePathNodes(tree, leafEntryId);
-  const messages = path.flatMap((node) => {
-    const record = asRecord(node.entry);
-    return record?.type === "message" ? [record] : [];
-  });
-  const headline = messages
-    .toReversed()
-    .map((record) => extractHeadlineText(record.message))
-    .find((value): value is string => value !== undefined);
-  const timestamp = asRecord(tree.byId.get(leafEntryId)?.entry)?.timestamp;
-  return {
-    leafEntryId,
-    headline: truncateBranchHeadline(headline ?? ""),
-    messageCount: messages.length,
-    ...(typeof timestamp === "string" && timestamp.trim() ? { updatedAt: timestamp } : {}),
-    active: tree.leafId === leafEntryId,
-  };
-}
-
-function extractHeadlineText(messageValue: unknown): string | undefined {
-  const message = asRecord(messageValue);
-  if (message?.role !== "user" && message?.role !== "assistant") {
-    return undefined;
-  }
-  const text =
-    message.role === "assistant"
-      ? extractAssistantVisibleText(message)
-      : extractEditorText(message.content ?? message.text);
-  const normalized = text?.replace(/\s+/g, " ").trim();
-  return normalized || undefined;
-}
-
-function truncateBranchHeadline(value: string): string {
-  const characters = Array.from(value);
-  return characters.length <= BRANCH_HEADLINE_MAX_CHARS
-    ? value
-    : `${characters.slice(0, BRANCH_HEADLINE_MAX_CHARS - 1).join("")}…`;
-}
-
-function resolveMessageCut(
-  events: readonly TranscriptEvent[],
-  entryId: string,
-): MessageCut | Exclude<SessionMessageCutMutationResult, { status: "created" }> {
-  const tree = scanSessionTranscriptTree(events);
-  const target = tree.byId.get(entryId);
-  if (!target) {
-    return { status: "missing-entry" };
-  }
-  const record = asRecord(target.entry);
-  const message = asRecord(record?.message);
-  if (record?.type !== "message" || message?.role !== "user") {
-    return { status: "not-user-message" };
-  }
-  const activePath = selectSessionTranscriptTreePathNodes(tree, tree.leafId);
-  const targetIndex = activePath.findIndex((node) => node.id === entryId);
-  if (targetIndex < 0) {
-    return { status: "off-active-path" };
-  }
-  const prefix: TranscriptEvent[] = [];
-  for (const node of activePath.slice(0, targetIndex)) {
-    const entry = asRecord(node.entry);
-    // Spread (not Object.assign) so a parsed own `__proto__` key stays an inert
-    // data property instead of rebinding the copy's prototype.
-    prefix.push(
-      entry && entry.parentId !== node.parentId
-        ? ({ ...entry, parentId: node.parentId } as TranscriptEvent)
-        : node.entry,
+  const mutate = (assertPreparedCurrent?: () => void) =>
+    mutatePreparedSqliteSessionAtMessage(
+      params,
+      resolved,
+      { ...intent, expectedState: preparedExpectedState },
+      assertPreparedCurrent,
+      preconditions,
+    );
+  if (mode !== "fork" && preparedEntry) {
+    if (preparedEntry.worktree) {
+      const refuse = () =>
+        refuseInPlaceSessionMessageCutInDatabase(
+          database,
+          preparedEntry.sessionId,
+          preparedEntry,
+          { ...intent, mode, expectedState: preparedExpectedState },
+          preconditions?.sourceRepositoryWorkspaceId,
+        );
+      const refused = inPlaceSessionMessageCutPreflightNeedsWrite(database, preparedEntry.sessionId)
+        ? runSqliteImmediateTransactionSync(database.db, refuse, {
+            databaseLabel: "agent sessions",
+            operationLabel: "session.transcript.message-cut-preflight",
+          })
+        : refuse();
+      assertCurrent();
+      if (refused) {
+        return refused;
+      }
+    }
+    intent.settledLocalWorkspace = await prepareMessageCutLocalWorkspace(
+      {
+        agentId: resolved.agentId,
+        sessionKey: sourceKey,
+        storePath: resolved.path,
+        env: resolved.env,
+      },
+      preparedEntry,
+      assertCurrent,
     );
   }
-  return {
-    editorText: extractEditorText(message.content),
-    parentId: target.parentId,
-    prefix,
-  };
+  return mode !== "fork" && preparedEntry
+    ? await withSqliteSessionContextReset(
+        resolved,
+        { sessionKey: sourceKey, entry: preparedEntry },
+        mutate,
+        preconditions?.assertUpstreamCurrent,
+      )
+    : await mutate();
 }
 
-function cloneMessageCutSessionEntry(params: {
-  currentEntry: SessionEntry;
-  forked: boolean;
-  nextSessionFile: string;
-  nextSessionId: string;
-  parentSessionKey?: string;
-}): SessionEntry {
-  const baseEntry = params.forked
-    ? inheritSessionSelection(params.currentEntry)
-    : params.currentEntry;
-  return {
-    ...baseEntry,
-    sessionId: params.nextSessionId,
-    sessionFile: params.nextSessionFile,
-    lifecycleRevision: params.forked ? randomUUID() : params.currentEntry.lifecycleRevision,
-    updatedAt: Date.now(),
-    systemSent: false,
-    abortedLastRun: false,
-    startedAt: undefined,
-    endedAt: undefined,
-    runtimeMs: undefined,
-    status: undefined,
-    inputTokens: undefined,
-    outputTokens: undefined,
-    cacheRead: undefined,
-    cacheWrite: undefined,
-    estimatedCostUsd: undefined,
-    totalTokens: undefined,
-    totalTokensFresh: undefined,
-    // A rotated transcript cannot resume provider/runtime identity from the old tail.
-    // Clear transcript-derived accounting too so the next turn rebuilds canonical state.
-    contextTokens: undefined,
-    contextBudgetStatus: undefined,
-    compactionCount: undefined,
-    compactionCheckpoints: undefined,
-    memoryFlushAt: undefined,
-    memoryFlushCompactionCount: undefined,
-    memoryFlushContextHash: undefined,
-    memoryFlushFailureCount: undefined,
-    memoryFlushLastFailedAt: undefined,
-    memoryFlushLastFailureError: undefined,
-    cliSessionBindings: undefined,
-    cliSessionIds: undefined,
-    claudeCliSessionId: undefined,
-    agentHarnessId: undefined,
-    modelSelectionLocked: undefined,
-    skillsSnapshot: undefined,
-    systemPromptReport: undefined,
-    restartRecoveryRuns: undefined,
-    restartRecoveryForceSafeTools: undefined,
-    abortCutoffMessageSid: undefined,
-    abortCutoffTimestamp: undefined,
-    usageFamilyKey: params.forked ? undefined : params.currentEntry.usageFamilyKey,
-    usageFamilySessionIds: params.forked ? undefined : params.currentEntry.usageFamilySessionIds,
-    ...(params.parentSessionKey ? { parentSessionKey: params.parentSessionKey } : {}),
-  };
-}
-
-function extractEditorText(content: unknown): string | undefined {
-  if (typeof content === "string") {
-    return content;
-  }
-  if (!Array.isArray(content)) {
-    return undefined;
-  }
-  const text = content
-    .flatMap((block) => {
-      const record = asRecord(block);
-      return record?.type === "text" && typeof record.text === "string" ? [record.text] : [];
-    })
-    .join("");
-  return text || undefined;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function isSessionHeader(event: unknown): boolean {
-  return asRecord(event)?.type === "session";
-}
-
-function readTranscriptHeaderCwd(events: readonly TranscriptEvent[]): string | undefined {
-  const cwd = asRecord(events.find(isSessionHeader))?.cwd;
-  return typeof cwd === "string" && cwd.trim() ? cwd : undefined;
-}
-
-function readLastEventId(events: readonly TranscriptEvent[]): string | null {
-  const id = asRecord(events.findLast((event) => !isSessionHeader(event)))?.id;
-  return typeof id === "string" && id.trim() ? id : null;
-}
-
-function uniqueEntryId(events: readonly TranscriptEvent[]): string {
-  const ids = new Set(
-    events.flatMap((event) => {
-      const id = asRecord(event)?.id;
-      return typeof id === "string" ? [id] : [];
-    }),
+function mutatePreparedSqliteSessionAtMessage(
+  params: SessionMessageCutMutationParams,
+  resolved: ResolvedSqliteScope,
+  intent: SessionMessageCutIntent,
+  assertPreparedCurrent?: () => void,
+  preconditions?: SessionMessageCutPreconditions,
+): Promise<SessionMessageCutResult> {
+  return runExclusiveSqliteSessionWrite(
+    resolved,
+    async () => {
+      let previousIdentity = new Map<string, SessionEntry>();
+      const { databasePath, result, publish } = runSqliteSessionDeletionTransaction(
+        (database) => {
+          assertPreparedCurrent?.();
+          params.commitGuard?.();
+          preconditions?.assertUpstreamCurrent?.();
+          const identityKeys = uniqueStrings([
+            ...collectSessionEntryLookupKeys(intent.sourceKey),
+            ...collectSessionEntryLookupKeys(intent.targetKey),
+          ]);
+          previousIdentity = readSessionIdentitySnapshot(database, identityKeys);
+          const mutationResult = mutateSqliteSessionAtMessageInTransaction(
+            database,
+            resolved,
+            intent,
+            { sourceRepositoryWorkspaceId: preconditions?.sourceRepositoryWorkspaceId },
+          );
+          if (intent.mode === "fork" && mutationResult.status === "created") {
+            preconditions?.assertForkVisibilityAllowed?.(mutationResult.entry.visibility);
+          }
+          const currentIdentity = readSessionIdentitySnapshot(database, identityKeys);
+          const publishIdentity = prepareSessionIdentityPublication(
+            database,
+            resolved.agentId,
+            previousIdentity,
+            currentIdentity,
+          );
+          preconditions?.assertUpstreamCurrent?.();
+          return {
+            databasePath: database.path,
+            result: mutationResult,
+            publish: publishIdentity,
+          };
+        },
+        toDatabaseOptions(resolved),
+        { operationLabel: "session.transcript.message-cut" },
+      );
+      if (result.status === "created") {
+        invalidateSessionBranchCache(databasePath, [
+          ...[...previousIdentity.values()].flatMap((entry) =>
+            entry.sessionId ? [entry.sessionId] : [],
+          ),
+          ...(result.entry.sessionId ? [result.entry.sessionId] : []),
+        ]);
+      }
+      publish();
+      return result;
+    },
+    "session.message-cut.mutate",
   );
-  for (;;) {
-    const id = randomUUID().slice(0, 8);
-    if (!ids.has(id)) {
-      return id;
-    }
+}
+
+export function mutateSqliteSessionAtMessageInTransaction(
+  database: OpenClawAgentDatabase,
+  resolved: ResolvedSqliteScope,
+  params: SessionMessageCutIntent,
+  projection?: {
+    scheduleProjectionReconcile?: boolean;
+    onProjectionReconcileNeeded?: () => void;
+    sourceRepositoryWorkspaceId?: string;
+  },
+): SessionMessageCutResult {
+  const currentEntry = readSessionEntryRow(database, params.sourceKey)?.entry;
+  if (params.mode !== "fork") {
+    return installInPlaceSessionMessageCut(
+      database,
+      resolved,
+      { ...params, mode: params.mode },
+      currentEntry,
+      projection,
+    );
   }
+  const source = currentEntry?.sessionId
+    ? readSessionMessageCut(database, currentEntry.sessionId, params.entryId)
+    : undefined;
+  const plan = planSessionMessageCut(
+    currentEntry,
+    source?.events ?? [],
+    { ...params, mode: "fork" },
+    projection?.sourceRepositoryWorkspaceId,
+    source ? (prefix) => source.hasDegradedCompaction(prefix) : undefined,
+  );
+  if (plan.status !== "prepared") {
+    return plan;
+  }
+  const nextSessionId = plan.result.entry.sessionId;
+  const targetScope = { ...resolved, sessionId: nextSessionId, sessionKey: params.targetKey };
+  appendTranscriptEventsInTransaction(
+    database,
+    targetScope,
+    source!.hydrate(plan.events),
+    projection,
+  );
+  writeSessionEntry(database, params.targetKey, plan.result.entry);
+  return plan.result;
 }

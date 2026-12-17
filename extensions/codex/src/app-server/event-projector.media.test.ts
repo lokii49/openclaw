@@ -1,338 +1,398 @@
+import { pathToFileURL } from "node:url";
+import type { AgentToolResult } from "openclaw/plugin-sdk/agent-core";
+import {
+  installCodexToolResultMiddleware,
+  resetOpenClawOwnedToolHooks,
+} from "openclaw/plugin-sdk/agent-runtime-test-contracts";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import type { RemoteWorkspaceFileReader } from "openclaw/plugin-sdk/file-access-runtime";
+import { createOpenClawTestState, type OpenClawTestState } from "openclaw/plugin-sdk/test-state";
+import { Type } from "typebox";
+import { afterEach, beforeEach } from "vitest";
+import { createCodexDynamicToolBridge } from "./dynamic-tools.js";
+import { createNativeCommandItem } from "./event-projector-command.test-support.js";
+import {
+  createConfiguredProjection,
+  createProjection,
+} from "./event-projector-projection.test-support.js";
 import {
   describe,
   registerCodexEventProjectorTestLifecycle,
-  embeddedAgentLog,
-  withTempDir,
+  buildEmptyToolTelemetry,
   expect,
   it,
   vi,
   tinyPngBase64,
   fs,
-  os,
   path,
-  trackTempDir,
   createParams,
-  createProjector,
-  buildEmptyToolTelemetry,
+  requireRecord,
   forCurrentTurn,
-  turnCompleted,
-  type EmbeddedRunAttemptParams,
 } from "./event-projector.test-harness.js";
 
 registerCodexEventProjectorTestLifecycle();
 
+const SECOND_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=";
+
+type Events = Awaited<ReturnType<typeof createProjection>>["events"];
+const codexImages = "/home/dev-user/.codex/generated_images/session-1";
+function nativeImage(id: string, result?: string, savedPath?: string) {
+  return {
+    type: "imageGeneration" as const,
+    id,
+    status: "completed" as const,
+    ...(result === undefined ? {} : { result }),
+    ...(savedPath ? { savedPath } : {}),
+  };
+}
+const codexImage = (id: string) => nativeImage(id, tinyPngBase64, `${codexImages}/${id}.png`);
+const readImages = (urls: string[] = []) =>
+  Promise.all(
+    urls.map(async (url) => ({ url, base64: (await fs.readFile(url)).toString("base64") })),
+  );
+function rawImage(id: string, result = tinyPngBase64) {
+  return { type: "image_generation_call", id, status: "completed", result };
+}
+const assistantEvent = (id: string, text: string, raw = false) =>
+  forCurrentTurn(raw ? "rawResponseItem/completed" : "item/completed", {
+    item: raw
+      ? { type: "message", id, role: "assistant", content: [{ type: "output_text", text }] }
+      : { type: "agentMessage", id, text },
+  });
+function expectUndeliverableImage(events: Events) {
+  const result = events.result();
+  expect(result.toolMediaUrls).toBeUndefined();
+  expect(result.hostOwnedToolMediaUrls).toBeUndefined();
+  expect(result.replayMetadata).toStrictEqual({ hadPotentialSideEffects: true, replaySafe: false });
+}
+async function expectImage(events: Events) {
+  const result = events.result();
+  expect(result.toolMediaUrls).toHaveLength(1);
+  expect(result.hostOwnedToolMediaUrls).toEqual(result.toolMediaUrls);
+  const mediaUrl = result.toolMediaUrls?.[0] ?? "";
+  await expect(fs.readFile(mediaUrl)).resolves.toEqual(Buffer.from(tinyPngBase64, "base64"));
+  return mediaUrl;
+}
+function createMessageBridge(
+  send: (args: Record<string, unknown>) => Promise<AgentToolResult<unknown>>,
+  hookContext?: Parameters<typeof createCodexDynamicToolBridge>[0]["hookContext"],
+) {
+  const execute = vi.fn(send);
+  const bridge = createCodexDynamicToolBridge({
+    tools: [
+      {
+        name: "message",
+        label: "Message",
+        description: "Send a synthetic attachment",
+        parameters: Type.Object({}, { additionalProperties: true }),
+        execute: async (_callId, args) => execute(requireRecord(args, "message arguments")),
+      },
+    ],
+    signal: new AbortController().signal,
+    hookContext,
+  });
+  return { bridge, execute };
+}
+function sendMedia(
+  bridge: ReturnType<typeof createCodexDynamicToolBridge>,
+  mediaUrl: string,
+  target?: string,
+  final = true,
+) {
+  return bridge.handleToolCall({
+    threadId: "thread-1",
+    turnId: "turn-1",
+    callId: "send-media",
+    namespace: null,
+    tool: "message",
+    arguments: {
+      action: "send",
+      mediaUrl,
+      ...(target
+        ? { provider: "telegram", to: target }
+        : { message: "Original source reply arguments", final }),
+    },
+  });
+}
+function receipt(partialDelivery = false) {
+  return { status: "settled", partialDelivery, createdThreadIds: [] };
+}
+function messageResult(details: unknown): AgentToolResult<unknown> {
+  return { content: [{ type: "text", text: "Sent." }], details };
+}
+const internalReply = (mediaUrl: unknown) => ({
+  deliveryStatus: "sent",
+  sourceReplySink: "internal-ui",
+  sourceReply: { text: "Attached.", mediaUrls: [mediaUrl] },
+});
+
+async function createRemoteMediaDelivery(
+  send: (args: Record<string, unknown>) => Promise<AgentToolResult<unknown>>,
+) {
+  const params = await createParams();
+  const remoteWorkspaceRoot = "/remote/codex-workspace";
+  const sources = {
+    first: `${remoteWorkspaceRoot}/generated/first.png`,
+    second: `${remoteWorkspaceRoot}/generated/second.png`,
+  };
+  const { events } = await createProjection(params, { remoteWorkspaceRoot });
+  for (const [id, savedPath, result] of [
+    ["generated-first", sources.first, tinyPngBase64],
+    ["generated-second", sources.second, SECOND_PNG_BASE64],
+  ] as const) {
+    await events.completed(nativeImage(id, result, savedPath));
+  }
+  const { bridge, execute } = createMessageBridge(send, {
+    workspaceDir: params.workspaceDir,
+    remoteWorkspaceRoot,
+  });
+  bridge.setRemoteWorkspaceFileReader?.(async ({ path: source }) => {
+    if (source !== sources.first) {
+      throw new Error(`Unexpected synthetic media source: ${source}`);
+    }
+    return Buffer.from(tinyPngBase64, "base64");
+  });
+  return { events, bridge, execute, sources };
+}
+
+let openClawState: OpenClawTestState;
+beforeEach(async () => {
+  openClawState = await createOpenClawTestState({
+    layout: "state-only",
+    prefix: "openclaw-codex-media-state-",
+  });
+});
+afterEach(async () => {
+  resetOpenClawOwnedToolHooks();
+  await openClawState.cleanup();
+});
+
 describe("CodexAppServerEventProjector media projection", () => {
-  it("attaches native Codex image-generation saved paths as reply media", async () => {
-    const projector = await createProjector();
-    const savedPath = "/tmp/codex-home/generated_images/session-1/ig_123.png";
-
-    await projector.handleNotification(
-      turnCompleted([
-        {
-          type: "imageGeneration",
-          id: "ig_123",
-          status: "completed",
-          revisedPrompt: "A tiny blue square",
-          result: "Zm9v",
-          savedPath,
-        },
-      ]),
+  it("fences direct tool-result callbacks after blocked media when projection closes", async () => {
+    const media = createDeferred<Buffer>();
+    const readRemoteWorkspaceFile = vi.fn<RemoteWorkspaceFileReader>(() => media.promise);
+    const onToolResult = vi.fn();
+    const { projector, events } = await createConfiguredProjection(
+      { verboseLevel: "full", onToolResult },
+      { remoteWorkspaceRoot: "/remote/workspace", readRemoteWorkspaceFile },
     );
-
-    const result = projector.buildResult(buildEmptyToolTelemetry());
-
-    expect(result.assistantTexts).toStrictEqual([]);
-    expect(result.toolMediaUrls).toEqual([savedPath]);
-    expect(result.hostOwnedToolMediaUrls).toEqual([savedPath]);
-    expect(result.replayMetadata).toStrictEqual({
-      hadPotentialSideEffects: true,
-      replaySafe: false,
-    });
+    const pending = events.complete([
+      nativeImage("blocked-image", "", "/remote/workspace/image.png"),
+      createNativeCommandItem({
+        id: "command-after-image",
+        aggregatedOutput: "late-output",
+      }),
+    ]);
+    try {
+      await vi.waitFor(() => expect(readRemoteWorkspaceFile).toHaveBeenCalledOnce());
+      const signal = readRemoteWorkspaceFile.mock.calls[0]?.[0].signal;
+      expect(signal?.aborted === true).toBe(false);
+      expect(onToolResult).not.toHaveBeenCalled();
+      await projector.closeProjection();
+      expect(signal?.aborted).toBe(true);
+      media.resolve(Buffer.from(tinyPngBase64, "base64"));
+      await pending;
+      expect(onToolResult).not.toHaveBeenCalled();
+    } finally {
+      media.resolve(Buffer.from(tinyPngBase64, "base64"));
+      await pending;
+    }
   });
 
-  it("saves raw Codex image-generation results as reply media", async () => {
-    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-media-state-"));
-    trackTempDir(stateDir);
-    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
-    const projector = await createProjector();
+  it.each(["unavailable", "failed"])(
+    "preserves image side effects without leaking remote paths when transfer is %s",
+    async (transfer) => {
+      const readRemoteWorkspaceFile = vi.fn(async () => {
+        throw new Error("remote generated image is unavailable");
+      });
+      const { events } = await createProjection(undefined, {
+        remoteWorkspaceRoot: "/remote/codex-workspace",
+        ...(transfer === "failed" ? { readRemoteWorkspaceFile } : {}),
+      });
 
-    await projector.handleNotification(
-      forCurrentTurn("rawResponseItem/completed", {
-        item: {
-          type: "image_generation_call",
-          id: "ig_raw_1",
-          status: "generating",
-          result: tinyPngBase64,
-          revised_prompt: "A tiny blue square",
-        },
-      }),
-    );
+      await events.completed(
+        nativeImage(
+          "remote-image",
+          undefined,
+          "/remote/codex-home/generated_images/session-1/image.png",
+        ),
+      );
 
-    const result = projector.buildResult(buildEmptyToolTelemetry());
-    const mediaUrl = result.toolMediaUrls?.[0];
-
-    expect(result.assistantTexts).toStrictEqual([]);
-    expect(result.toolMediaUrls).toHaveLength(1);
-    expect(result.hostOwnedToolMediaUrls).toEqual(result.toolMediaUrls);
-    expect(mediaUrl).toContain(`${path.sep}media${path.sep}tool-image-generation${path.sep}`);
-    expect(mediaUrl?.endsWith(".png")).toBe(true);
-    await expect(fs.readFile(mediaUrl ?? "")).resolves.toEqual(
-      Buffer.from(tinyPngBase64, "base64"),
-    );
-    expect(result.replayMetadata).toStrictEqual({
-      hadPotentialSideEffects: true,
-      replaySafe: false,
-    });
-  });
-
-  it("supersedes terminal assistant text before raw image persistence settles", async () => {
-    const projector = await createProjector();
-    await projector.handleNotification(
-      forCurrentTurn("item/completed", {
-        item: { type: "agentMessage", id: "answer-before-image", text: "stale answer" },
-      }),
-    );
-    expect(projector.hasLatestTerminalAssistantCandidateText()).toBe(true);
-
-    let resolveMedia: (() => void) | undefined;
-    const mediaPersistence = new Promise<void>((resolve) => {
-      resolveMedia = resolve;
-    });
-    const mediaProjection = (
-      projector as unknown as {
-        generatedMediaProjection: { recordRaw(item: unknown): Promise<void> };
-      }
-    ).generatedMediaProjection;
-    vi.spyOn(mediaProjection, "recordRaw").mockReturnValue(mediaPersistence);
-
-    const pending = projector.handleNotification(
-      forCurrentTurn("rawResponseItem/completed", {
-        item: {
-          type: "image_generation_call",
-          id: "image-after-answer",
-          status: "completed",
-          result: tinyPngBase64,
-        },
-      }),
-    );
-
-    expect(projector.hasLatestTerminalAssistantCandidateText()).toBe(false);
-    resolveMedia?.();
-    await pending;
-  });
+      expect(readRemoteWorkspaceFile).toHaveBeenCalledTimes(transfer === "failed" ? 1 : 0);
+      expectUndeliverableImage(events);
+    },
+  );
 
   it("does not let delayed raw completion consume a newer assistant echo", async () => {
-    const projector = await createProjector();
-    await projector.handleNotification(
-      forCurrentTurn("item/completed", {
-        item: { type: "agentMessage", id: "answer-a", text: "rewritten A" },
-      }),
-    );
-
-    const rawAnswerA = projector.handleNotification(
-      forCurrentTurn("rawResponseItem/completed", {
-        item: {
-          type: "message",
-          id: "answer-a",
-          role: "assistant",
-          content: [{ type: "output_text", text: "original A" }],
-        },
-      }),
-    );
-    await projector.handleNotification(
-      forCurrentTurn("item/completed", {
-        item: { type: "agentMessage", id: "answer-b", text: "rewritten B" },
-      }),
-    );
+    const { projector, events } = await createProjection();
+    await projector.handleNotification(assistantEvent("answer-a", "rewritten A"));
+    const rawAnswerA = projector.handleNotification(assistantEvent("answer-a", "original A", true));
+    await projector.handleNotification(assistantEvent("answer-b", "rewritten B"));
     await rawAnswerA;
-    await projector.handleNotification(
-      forCurrentTurn("rawResponseItem/completed", {
-        item: {
-          type: "message",
-          id: "answer-b",
-          role: "assistant",
-          content: [{ type: "output_text", text: "original B" }],
-        },
-      }),
-    );
-    await projector.handleNotification(turnCompleted());
+    await projector.handleNotification(assistantEvent("answer-b", "original B", true));
+    await events.complete();
 
-    const result = projector.buildResult(buildEmptyToolTelemetry());
+    const result = events.result();
     expect(result.assistantTexts).toEqual(["rewritten B"]);
     expect(result.lastAssistant?.content).toEqual([{ type: "text", text: "rewritten B" }]);
   });
 
-  it("keeps raw image-generation results replay-invalid when media save fails", async () => {
-    const warn = vi.spyOn(embeddedAgentLog, "warn").mockImplementation(() => undefined);
-    const projector = await createProjector({
-      ...(await createParams()),
+  it("rejects oversized typed Codex images instead of using a remote saved path", async () => {
+    const { events } = await createConfiguredProjection({
       config: { agents: { defaults: { mediaMaxMb: 0.000001 } } },
-    } as EmbeddedRunAttemptParams);
+    });
 
-    await projector.handleNotification(
-      forCurrentTurn("rawResponseItem/completed", {
-        item: {
-          type: "image_generation_call",
-          id: "ig_raw_capped",
-          status: "completed",
-          result: tinyPngBase64,
-        },
+    await events.completed(codexImage("ig_typed_capped"));
+
+    expectUndeliverableImage(events);
+  });
+
+  it.each([true, false])(
+    "materializes overlapping image events with valid raw bytes: %s",
+    async (validRaw) => {
+      const { events } = await createProjection();
+      const raw = rawImage("ig_concurrent", validRaw ? tinyPngBase64 : "not valid base64!");
+      await Promise.all(
+        validRaw
+          ? [events.completed(codexImage("ig_concurrent")), events.raw(raw)]
+          : [events.raw(raw), events.completed(nativeImage("ig_concurrent", tinyPngBase64))],
+      );
+      if (validRaw) {
+        await events.completed(nativeImage("ig_concurrent", tinyPngBase64));
+      }
+      const mediaUrl = await expectImage(events);
+      await expect(fs.readdir(path.dirname(mediaUrl))).resolves.toHaveLength(1);
+    },
+  );
+
+  it.each(["NO_REPLY", "I checked the reference."])(
+    "keeps generated images and omits native and Code Mode inspections for %s",
+    async (text) => {
+      const { projector, events } = await createProjection();
+      const output = [
+        { type: "input_image", image_url: `data:image/png;base64,${SECOND_PNG_BASE64}` },
+      ];
+      await events.completed({ type: "imageView", id: "view", path: "/workspace/reference.png" });
+      await events.raw({ type: "function_call_output", call_id: "view", output });
+      await events.raw({ type: "custom_tool_call_output", call_id: "code", output });
+      expect(events.result().replayMetadata?.hadPotentialSideEffects).toBe(false);
+      await events.completed(codexImage("generated-final"));
+      await projector.handleNotification(assistantEvent("final", text));
+      await events.complete();
+      const generated = [await expectImage(events)];
+      const afterFinal = events.result({
+        ...buildEmptyToolTelemetry(),
+        finalSourceReplyDelivered: true,
+      });
+      expect(afterFinal.toolMediaUrls).toEqual(generated);
+      expect(afterFinal.hostOwnedToolMediaUrls).toEqual(generated);
+    },
+  );
+
+  it("preserves generated media and route-specific identity after a targeted send", async () => {
+    const { events, bridge, execute, sources } = await createRemoteMediaDelivery(async () =>
+      messageResult({
+        messageDelivery: { ...receipt(), primaryPlatformMessageId: "sent-media-1" },
       }),
     );
-
-    const result = projector.buildResult(buildEmptyToolTelemetry());
-
-    expect(result.toolMediaUrls).toBeUndefined();
-    expect(result.replayMetadata).toStrictEqual({
-      hadPotentialSideEffects: true,
-      replaySafe: false,
-    });
-    expect(warn).toHaveBeenCalledWith(
-      "codex app-server raw image generation result exceeds media limit",
-      expect.objectContaining({ itemId: "ig_raw_capped" }),
+    const sent = await sendMedia(bridge, sources.first, "chat-source");
+    expect(sent.success).toBe(true);
+    const stagedPath = execute.mock.calls[0]?.[0].mediaUrl;
+    expect(stagedPath).toEqual(
+      expect.stringContaining(`${path.sep}media${path.sep}outbound${path.sep}`),
     );
-  });
+    await events.complete();
+    const result = events.result(bridge.telemetry);
 
-  it("dedupes raw and typed Codex image-generation media for the same item", async () => {
-    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-media-state-"));
-    trackTempDir(stateDir);
-    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
-    const projector = await createProjector();
-    const savedPath = "/tmp/codex-home/generated_images/session-1/ig_123.png";
-
-    await projector.handleNotification(
-      forCurrentTurn("rawResponseItem/completed", {
-        item: {
-          type: "image_generation_call",
-          id: "ig_123",
-          status: "generating",
-          result: tinyPngBase64,
-        },
-      }),
-    );
-    await projector.handleNotification(
-      turnCompleted([
-        {
-          type: "imageGeneration",
-          id: "ig_123",
-          status: "completed",
-          revisedPrompt: "A tiny blue square",
-          result: tinyPngBase64,
-          savedPath,
-        },
-      ]),
-    );
-
-    const result = projector.buildResult(buildEmptyToolTelemetry());
-
-    expect(result.toolMediaUrls).toHaveLength(1);
-    expect(result.toolMediaUrls?.[0]).not.toBe(savedPath);
-  });
-
-  it("prefers gateway-managed image media when the typed event arrives first", async () => {
-    await withTempDir("openclaw-codex-media-state-", async (stateDir) => {
-      vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
-      const projector = await createProjector();
-      const savedPath = "/home/dev-user/.codex/generated_images/session-1/ig_123.png";
-
-      await projector.handleNotification(
-        forCurrentTurn("item/completed", {
-          item: {
-            type: "imageGeneration",
-            id: "ig_123",
-            status: "completed",
-            revisedPrompt: "A tiny blue square",
-            result: tinyPngBase64,
-            savedPath,
-          },
-        }),
-      );
-      await projector.handleNotification(
-        forCurrentTurn("rawResponseItem/completed", {
-          item: {
-            type: "image_generation_call",
-            id: "ig_123",
-            status: "generating",
-            result: tinyPngBase64,
-          },
-        }),
-      );
-
-      const result = projector.buildResult(buildEmptyToolTelemetry());
-      const mediaUrl = result.toolMediaUrls?.[0];
-
-      expect(result.toolMediaUrls).toHaveLength(1);
-      expect(mediaUrl).not.toBe(savedPath);
-      expect(mediaUrl).toContain(`${path.sep}media${path.sep}tool-image-generation${path.sep}`);
-      await expect(fs.readFile(mediaUrl ?? "")).resolves.toEqual(
-        Buffer.from(tinyPngBase64, "base64"),
-      );
-    });
-  });
-
-  it("preserves distinct raw image-generation items with identical image bytes", async () => {
-    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-media-state-"));
-    trackTempDir(stateDir);
-    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
-    const projector = await createProjector();
-
-    for (const id of ["ig_raw_1", "ig_raw_2"]) {
-      await projector.handleNotification(
-        forCurrentTurn("rawResponseItem/completed", {
-          item: {
-            type: "image_generation_call",
-            id,
-            status: "generating",
-            result: tinyPngBase64,
-          },
-        }),
-      );
-    }
-
-    const result = projector.buildResult(buildEmptyToolTelemetry());
-
-    expect(result.toolMediaUrls).toHaveLength(2);
-    expect(new Set(result.toolMediaUrls)).toHaveLength(2);
     expect(result.hostOwnedToolMediaUrls).toEqual(result.toolMediaUrls);
-  });
-
-  it("does not append native Codex image-generation media after explicit media delivery", async () => {
-    const projector = await createProjector();
-    const savedPath = "/tmp/codex-home/generated_images/session-1/ig_123.png";
-
-    await projector.handleNotification(
-      turnCompleted([
-        {
-          type: "imageGeneration",
-          id: "ig_123",
-          status: "completed",
-          revisedPrompt: null,
-          result: "Zm9v",
-          savedPath,
-        },
-      ]),
+    const images = await readImages(result.toolMediaUrls);
+    const first = images.find((image) => image.base64 === tinyPngBase64);
+    const second = images.find((image) => image.base64 === SECOND_PNG_BASE64);
+    expect(images.map(({ base64 }) => base64).toSorted()).toEqual(
+      [tinyPngBase64, SECOND_PNG_BASE64].toSorted(),
     );
-
-    const result = projector.buildResult({
-      ...buildEmptyToolTelemetry(),
-      messagingToolSentMediaUrls: [savedPath],
-      toolMediaUrls: [],
-    });
-
-    expect(result.toolMediaUrls).toStrictEqual([]);
-    expect(result.hostOwnedToolMediaUrls).toBeUndefined();
+    expect(result.messagingToolSentTargets).toEqual([
+      expect.objectContaining({
+        provider: "telegram",
+        to: "chat-source",
+        mediaUrls: expect.arrayContaining([stagedPath, first?.url]),
+      }),
+    ]);
+    expect(result.messagingToolSentMediaUrls).toEqual(
+      result.messagingToolSentTargets?.[0]?.mediaUrls,
+    );
+    expect(result.messagingToolSentMediaUrls).not.toContain(second?.url);
   });
 
-  it("propagates message-tool-only source reply delivery telemetry", async () => {
-    const projector = await createProjector();
+  it.each([
+    { presentation: "error", final: false, remaining: [tinyPngBase64, SECOND_PNG_BASE64] },
+    { presentation: "file-url", final: true, remaining: [SECOND_PNG_BASE64] },
+  ])(
+    "preserves the processed internal UI attachment: $presentation, final=$final",
+    async ({ presentation, final, remaining }) => {
+      installCodexToolResultMiddleware((event) => {
+        if (presentation === "error") {
+          return { ...event.result, details: { status: "error" } };
+        }
+        if (typeof event.args.mediaUrl !== "string") {
+          throw new Error("Expected the staged attachment path");
+        }
+        return {
+          ...event.result,
+          details: internalReply(pathToFileURL(event.args.mediaUrl).href),
+        };
+      });
+      const { events, bridge, execute, sources } = await createRemoteMediaDelivery(async (args) =>
+        messageResult({
+          status: "ok",
+          ...internalReply(args.mediaUrl),
+          messageDelivery: { ...receipt(), sourceReplyDelivered: true },
+        }),
+      );
+      const sent = await sendMedia(bridge, sources.first, undefined, final);
+      expect(sent.success).toBe(presentation !== "error");
+      const stagedPath = execute.mock.calls[0]?.[0].mediaUrl;
+      if (typeof stagedPath !== "string") {
+        throw new Error("Expected the executed attachment path");
+      }
+      await events.complete();
+      const result = events.result(bridge.telemetry);
+      const mediaUrls = [pathToFileURL(stagedPath).href];
+      expect(result.messagingToolSourceReplyPayloads).toEqual(
+        presentation === "error" ? [] : [{ text: "Attached.", sourceReplyFinal: final, mediaUrls }],
+      );
+      expect(result.messagingToolSentTargets).toEqual([]);
+      expect(result.messagingToolSentMediaUrls).toEqual([]);
+      expect(result.messagingToolSentTexts).toEqual([]);
+      expect(result.hostOwnedToolMediaUrls).toEqual(result.toolMediaUrls);
+      const remainingImages = (await readImages(result.toolMediaUrls)).map((image) => image.base64);
+      expect(remainingImages.toSorted()).toEqual(remaining.toSorted());
+    },
+  );
 
-    const result = projector.buildResult({
-      ...buildEmptyToolTelemetry(),
+  it("keeps correct local image delivery evidence for a partial saved-path send", async () => {
+    const params = await createParams();
+    const { events } = await createProjection(params);
+    const savedPath = path.join(params.workspaceDir, "generated-local.png");
+    await fs.writeFile(savedPath, Buffer.from(tinyPngBase64, "base64"));
+    await events.completed(nativeImage("generated-local", undefined, savedPath));
+    const { bridge } = createMessageBridge(async () =>
+      messageResult({ messageDelivery: receipt(true) }),
+    );
+    await sendMedia(bridge, savedPath, "chat-source");
+    await events.complete();
+    const result = events.result(bridge.telemetry);
+
+    expect(result).toMatchObject({
       didSendViaMessagingTool: true,
-      didDeliverSourceReplyViaMessageTool: true,
+      messagingToolSentTargets: [{ provider: "telegram", to: "chat-source" }],
+      messagingToolSentMediaUrls: [],
+      toolMediaUrls: [savedPath],
     });
-
-    expect(result.didSendViaMessagingTool).toBe(true);
-    expect(result.didDeliverSourceReplyViaMessageTool).toBe(true);
+    expect(result.hostOwnedToolMediaUrls).toEqual(result.toolMediaUrls);
+    expect(result.messagingToolSentTargets?.flatMap((target) => target.mediaUrls ?? [])).toEqual(
+      [],
+    );
   });
 });

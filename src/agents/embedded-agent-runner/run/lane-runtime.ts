@@ -7,12 +7,9 @@ import { DEFAULT_AGENT_TIMEOUT_MS } from "../../timeout.js";
 import type { RunEmbeddedAgentParams } from "./params.js";
 
 export const EMBEDDED_RUN_LANE_TIMEOUT_GRACE_MS = 30_000;
-export const EMBEDDED_RUN_LANE_HEARTBEAT_MS = EMBEDDED_RUN_LANE_TIMEOUT_GRACE_MS / 2;
 
 export function resolveEmbeddedRunLaneTimeoutMs(timeoutMs: number): number {
   const defaultLaneTimeoutMs = DEFAULT_AGENT_TIMEOUT_MS + EMBEDDED_RUN_LANE_TIMEOUT_GRACE_MS;
-  // "No timeout" resolves to the timer-safe MAX_TIMER sentinel upstream.
-  // Lane ownership still caps at the default agent deadline in that case.
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs >= MAX_TIMER_TIMEOUT_MS) {
     return defaultLaneTimeoutMs;
   }
@@ -22,29 +19,21 @@ export function resolveEmbeddedRunLaneTimeoutMs(timeoutMs: number): number {
   );
 }
 
-export function withEmbeddedRunLaneTimeout(
-  opts: CommandQueueEnqueueOptions | undefined,
-  laneTaskTimeoutMs: number,
-): CommandQueueEnqueueOptions | undefined {
-  if (opts?.taskTimeoutMs !== undefined) {
-    return opts;
-  }
-  return { ...opts, taskTimeoutMs: laneTaskTimeoutMs };
-}
-
-export function resolveEmbeddedRunSessionQueuePriority(
+export function resolveEmbeddedRunSessionLanePolicy(
   trigger: RunEmbeddedAgentParams["trigger"],
-): CommandQueueEnqueueOptions["priority"] {
-  switch (trigger) {
-    case "user":
-    case "manual":
-      return "foreground";
-    case "cron":
-    case "heartbeat":
-    case "memory":
-    case "overflow":
-      return "background";
-    default:
-      return "normal";
-  }
+  inputProvenance?: RunEmbeddedAgentParams["inputProvenance"],
+): {
+  priority: CommandQueueEnqueueOptions["priority"];
+  canResumeAcrossRotation: boolean;
+} {
+  const triggerPriority =
+    trigger === "user" || trigger === "manual"
+      ? "foreground"
+      : ["cron", "memory", "overflow"].includes(trigger ?? "")
+        ? "background"
+        : "normal";
+  return {
+    priority: inputProvenance?.kind === "inter_session" ? "background" : triggerPriority,
+    canResumeAcrossRotation: triggerPriority === "foreground",
+  };
 }

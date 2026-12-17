@@ -1,20 +1,35 @@
-/**
- * Best-effort cleanup helpers for Codex app-server startup attempts and turns.
- */
-import { embeddedAgentLog } from "openclaw/plugin-sdk/agent-harness-runtime";
-import type { CodexAppServerClient } from "./client.js";
 import {
-  clearSharedCodexAppServerClientIfCurrent,
-  clearSharedCodexAppServerClientIfCurrentAndUnclaimed,
-  retireSharedCodexAppServerClientIfCurrent,
-} from "./shared-client.js";
+  AgentHarnessPreflightError,
+  embeddedAgentLog,
+  type EmbeddedRunAttemptParamsV2 as EmbeddedRunAttemptParams,
+} from "openclaw/plugin-sdk/agent-harness-runtime";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { isCodexAppServerStartupError } from "./attempt-timeouts.js";
+import { unsubscribeCodexAppServerLiveThread } from "./client-runtime.js";
+import {
+  CodexAppServerRpcError,
+  isCodexAppServerBrokenPipeError,
+  isCodexAppServerOverloadError,
+  isCodexAppServerRequestTimeoutError,
+  type CodexAppServerClient,
+} from "./client.js";
+import { codexPrewriteRejectionCause } from "./rpc-error.js";
+import { retireSharedCodexAppServerClientIfCurrent } from "./shared-client.js";
+import { getCodexAppServerTurnRouter } from "./turn-router.js";
 
-/** Timeout for best-effort app-server turn interruption during cleanup. */
 export const CODEX_APP_SERVER_INTERRUPT_TIMEOUT_MS = 5_000;
-/** Timeout for best-effort thread unsubscribe during cleanup. */
 export const CODEX_APP_SERVER_UNSUBSCRIBE_TIMEOUT_MS = 5_000;
+const CODEX_NO_ACTIVE_TURN_ERROR_CODE = -32_600;
+const CODEX_NO_ACTIVE_TURN_ERROR_MESSAGE = "no active turn to interrupt";
 
-/** Raised when a thread subscription may be live on a client OpenClaw no longer controls. */
+export function isCodexNoActiveTurnInterruptError(error: unknown): error is CodexAppServerRpcError {
+  return (
+    error instanceof CodexAppServerRpcError &&
+    error.code === CODEX_NO_ACTIVE_TURN_ERROR_CODE &&
+    error.message === CODEX_NO_ACTIVE_TURN_ERROR_MESSAGE
+  );
+}
+
 export class CodexAppServerUnsafeSubscriptionError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
@@ -22,13 +37,6 @@ export class CodexAppServerUnsafeSubscriptionError extends Error {
   }
 }
 
-export function isCodexAppServerUnsafeSubscriptionError(
-  error: unknown,
-): error is CodexAppServerUnsafeSubscriptionError {
-  return error instanceof CodexAppServerUnsafeSubscriptionError;
-}
-
-/** Asserts Codex resumed the exact thread this attempt subscribed to. */
 export function assertCodexThreadResumeSubscription(
   requestedThreadId: string,
   returnedThreadId: string,
@@ -40,92 +48,176 @@ export function assertCodexThreadResumeSubscription(
   }
 }
 
-async function closeClientAndWaitIfAvailable(client: CodexAppServerClient): Promise<void> {
-  const closeable = client as {
-    close?: CodexAppServerClient["close"];
-    closeAndWait?: CodexAppServerClient["closeAndWait"];
-  };
-  if (typeof closeable.closeAndWait === "function") {
-    await closeable.closeAndWait();
-    return;
-  }
-  closeable.close?.();
-}
-
 export async function closeCodexStartupClientBestEffort(
   client: CodexAppServerClient | undefined,
 ): Promise<void> {
   if (!client) {
     return;
   }
-  const unclaimedSharedClient = clearSharedCodexAppServerClientIfCurrentAndUnclaimed(client);
-  if (unclaimedSharedClient.closed) {
-    await closeClientAndWaitIfAvailable(client);
-    return;
-  }
-  if (unclaimedSharedClient.found) {
-    const retired = retireSharedCodexAppServerClientIfCurrent(client);
-    if (retired?.closed) {
-      await closeClientAndWaitIfAvailable(client);
-    }
-    return;
-  }
   const retiredSharedClient = retireSharedCodexAppServerClientIfCurrent(client);
-  if (retiredSharedClient) {
-    if (retiredSharedClient.closed) {
-      await closeClientAndWaitIfAvailable(client);
-    }
-    return;
+  if (!retiredSharedClient || retiredSharedClient.closed) {
+    await client.closeAndWait();
   }
-  if (clearSharedCodexAppServerClientIfCurrent(client)) {
-    await closeClientAndWaitIfAvailable(client);
-    return;
-  }
-  await closeClientAndWaitIfAvailable(client);
 }
 
-/** Sends a turn interrupt without blocking abort cleanup on app-server errors. */
-export function interruptCodexTurnBestEffort(
+export async function retireUnsafeCodexTurnClientBestEffort(
+  client: CodexAppServerClient,
+  operation: string,
+): Promise<void> {
+  try {
+    await closeCodexStartupClientBestEffort(client);
+  } catch (error) {
+    embeddedAgentLog.debug("codex app-server unsafe turn client retirement failed", {
+      operation,
+      error,
+    });
+    try {
+      client.close();
+    } catch (closeError) {
+      embeddedAgentLog.debug("codex app-server unsafe turn client close failed", {
+        operation,
+        error: closeError,
+      });
+    }
+  }
+}
+
+export async function interruptCodexTurnAndWaitBestEffort(
   client: CodexAppServerClient,
   params: {
     threadId: string;
     turnId: string;
     timeoutMs?: number;
+    assertCurrent?: () => void;
   },
-): void {
-  const requestOptions =
+): Promise<boolean> {
+  const timeoutMs =
     params.timeoutMs && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
-      ? { timeoutMs: params.timeoutMs }
-      : undefined;
+      ? params.timeoutMs
+      : CODEX_APP_SERVER_INTERRUPT_TIMEOUT_MS;
   const requestParams = { threadId: params.threadId, turnId: params.turnId };
+  let cancelWatch: (() => void) | undefined;
   try {
-    const interrupt = requestOptions
-      ? client.request("turn/interrupt", requestParams, requestOptions)
-      : client.request("turn/interrupt", requestParams);
-    void Promise.resolve(interrupt).catch((error: unknown) => {
-      embeddedAgentLog.debug("codex app-server turn interrupt failed during abort", { error });
+    params.assertCurrent?.();
+    if (!params.turnId) {
+      await client.request("turn/interrupt", requestParams, {
+        timeoutMs,
+        assertCurrent: params.assertCurrent,
+      });
+      return true;
+    }
+    const deadline = performance.now() + timeoutMs;
+    const started = createDeferred<boolean>();
+    const completion = getCodexAppServerTurnRouter(client).watchNativeTurnCompletion({
+      threadId: params.threadId,
+      turnId: params.turnId,
+      timeoutMs,
+      onStarted: () => started.resolve(true),
     });
+    cancelWatch = completion.cancel;
+    if (completion.state !== "pending") {
+      return await completion.completion;
+    }
+    const requestInterrupt = async () => {
+      try {
+        params.assertCurrent?.();
+        await client.request("turn/interrupt", requestParams, {
+          assertCurrent: params.assertCurrent,
+          timeoutMs: Math.max(1, deadline - performance.now()),
+          signal: completion.settledSignal,
+        });
+        return true;
+      } catch (error) {
+        if (completion.state === "confirmed") {
+          return true;
+        }
+        if (isCodexNoActiveTurnInterruptError(error)) {
+          return false;
+        }
+        throw error;
+      }
+    };
+    if (!(await requestInterrupt())) {
+      const activated = await Promise.race([
+        completion.completion.then(() => false),
+        started.promise,
+      ]);
+      if (activated && completion.state === "pending" && performance.now() < deadline) {
+        await requestInterrupt();
+      }
+    }
+    return await completion.completion;
   } catch (error) {
     embeddedAgentLog.debug("codex app-server turn interrupt failed during abort", { error });
+    return false;
+  } finally {
+    cancelWatch?.();
   }
 }
 
-/** Unsubscribes from a thread while swallowing cleanup-only failures. */
+export async function terminateCodexBackgroundTerminals(
+  client: CodexAppServerClient,
+  threadId: string,
+  oneShotCliRun = false,
+  waitForNativeItems?: (signal: AbortSignal) => Promise<void>,
+  assertCurrent?: () => void,
+): Promise<void> {
+  const options = {
+    timeoutMs: CODEX_APP_SERVER_INTERRUPT_TIMEOUT_MS,
+    signal: AbortSignal.timeout(CODEX_APP_SERVER_INTERRUPT_TIMEOUT_MS),
+    assertCurrent,
+  };
+  try {
+    const { data } = await client.request("thread/backgroundTerminals/list", { threadId }, options);
+    for (const { processId } of data) {
+      await client.request(
+        "thread/backgroundTerminals/terminate",
+        { threadId, processId },
+        options,
+      );
+    }
+    if (data.length > 0) {
+      const remaining = await client.request(
+        "thread/backgroundTerminals/list",
+        { threadId, limit: 1 },
+        options,
+      );
+      if (remaining.data.length > 0) {
+        throw new Error("native background terminals remain running");
+      }
+      if (oneShotCliRun) {
+        throw new Error("native terminal termination did not confirm process cleanup");
+      }
+    }
+    await waitForNativeItems?.(options.signal);
+  } catch (cause) {
+    throw new Error(
+      "Codex background-terminal cleanup failed; inspect the thread's running terminals before starting more work.",
+      { cause },
+    );
+  }
+}
+
 export async function unsubscribeCodexThreadBestEffort(
   client: CodexAppServerClient,
   params: {
     threadId: string;
     timeoutMs: number;
+    assertCurrent?: () => void;
+    withCurrent?: (write: () => void) => Promise<void>;
   },
 ): Promise<boolean> {
   try {
-    await client.request(
-      "thread/unsubscribe",
-      { threadId: params.threadId },
-      { timeoutMs: params.timeoutMs },
+    await unsubscribeCodexAppServerLiveThread(
+      client,
+      params.threadId,
+      params.timeoutMs,
+      params.assertCurrent,
+      params.withCurrent,
     );
     return true;
   } catch (error) {
+    params.assertCurrent?.();
     embeddedAgentLog.debug("codex app-server thread unsubscribe cleanup failed", {
       threadId: params.threadId,
       error,
@@ -134,66 +226,22 @@ export async function unsubscribeCodexThreadBestEffort(
   }
 }
 
-/**
- * Retires the shared client after a timed-out turn so later runs do not reuse a
- * potentially wedged app-server connection.
- */
-export async function retireCodexAppServerClientAfterTimedOutTurn(
-  client: CodexAppServerClient,
-  params: {
-    threadId: string;
-    turnId: string;
-    reason: string;
-    /**
-     * Only the terminal-idle watch proves the physical client is dead (zero
-     * notifications for the whole window). Completion/assistant/budget
-     * timeouts are per-turn conditions on a possibly healthy shared process —
-     * failing co-leases for those would abort innocent sibling turns.
-     */
-    suspectPhysicalClient: boolean;
-  },
-): Promise<void> {
-  const retiredSharedClient = retireSharedCodexAppServerClientIfCurrent(client, {
-    failActiveLeases: params.suspectPhysicalClient,
-  });
-  const detachedSharedClient = Boolean(retiredSharedClient);
-  const clientAlreadyClosed =
-    params.suspectPhysicalClient && (retiredSharedClient?.closed ?? false);
-  // Best-effort interrupt/unsubscribe only make sense while the transport is
-  // still open; a suspect client was just closed (child gets SIGKILLed).
-  if (!clientAlreadyClosed) {
-    interruptCodexTurnBestEffort(client, {
-      threadId: params.threadId,
-      turnId: params.turnId,
-      timeoutMs: CODEX_APP_SERVER_INTERRUPT_TIMEOUT_MS,
-    });
-    await unsubscribeCodexThreadBestEffort(client, {
-      threadId: params.threadId,
-      timeoutMs: CODEX_APP_SERVER_UNSUBSCRIBE_TIMEOUT_MS,
-    });
+export function shouldRetireCodexStartupClient(
+  error: unknown,
+  spawnedBy: EmbeddedRunAttemptParams["spawnedBy"],
+  signal: AbortSignal,
+): boolean {
+  const cause = codexPrewriteRejectionCause(error);
+  if (
+    signal.aborted ||
+    isCodexAppServerStartupError(cause) ||
+    isCodexAppServerRequestTimeoutError(cause)
+  ) {
+    return true;
   }
-  let closedClient = retiredSharedClient?.closed ?? false;
-  if (!detachedSharedClient) {
-    const close = (client as { close?: () => void }).close;
-    if (typeof close === "function") {
-      try {
-        close.call(client);
-        closedClient = true;
-      } catch (error) {
-        embeddedAgentLog.debug("codex app-server client close failed during timeout cleanup", {
-          threadId: params.threadId,
-          turnId: params.turnId,
-          error,
-        });
-      }
-    }
-  }
-  embeddedAgentLog.warn("codex app-server client retired after timed-out turn", {
-    threadId: params.threadId,
-    turnId: params.turnId,
-    reason: params.reason,
-    detachedSharedClient,
-    closedClient,
-    activeSharedClientLeases: retiredSharedClient?.activeLeases ?? 0,
-  });
+  return (
+    !isCodexAppServerOverloadError(cause) &&
+    !(cause instanceof AgentHarnessPreflightError && cause.scope === undefined) &&
+    (isCodexAppServerBrokenPipeError(cause) || !spawnedBy)
+  );
 }

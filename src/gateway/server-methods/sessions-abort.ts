@@ -1,188 +1,162 @@
-// Session active-run cancellation and agent-scope resolution.
-import { expectDefined } from "@openclaw/normalization-core";
+import { asOptionalObjectRecord } from "@openclaw/normalization-core/record-coerce";
 import {
+  hasNonEmptyString,
   normalizeOptionalString,
-  readStringValue,
 } from "@openclaw/normalization-core/string-coerce";
 import {
   ErrorCodes,
-  errorShape,
   validateSessionsAbortParams,
 } from "../../../packages/gateway-protocol/src/index.js";
-import { resolveDefaultAgentId } from "../../agents/agent-scope.js";
+import { retireSessionMcpRuntime } from "../../agents/agent-bundle-mcp-manager-api.js";
 import {
-  isConfiguredSessionStoreAgentId,
-  resolveExistingAgentSessionStoreTargetsSync,
-} from "../../config/sessions.js";
-import type { OpenClawConfig } from "../../config/types.openclaw.js";
+  resolveActiveEmbeddedRunOwner,
+  resolveActiveEmbeddedRunOwnerByRunId,
+} from "../../agents/embedded-agent-runner/runs.js";
+import { captureDormantSubagentStop } from "../../agents/subagents/dormant-stop.js";
+import { isConfiguredSessionStoreAgentId } from "../../config/sessions.js";
+import { composeSessionSourceAssertion } from "../../config/sessions/session-source-authority.js";
+import { resolveExistingAgentSessionStoreTargetsAsync } from "../../config/sessions/targets-runtime.js";
+import {
+  assertAgentRunLifecycleGenerationCurrent,
+  getAgentEventLifecycleGeneration,
+} from "../../infra/agent-events.js";
 import { normalizeAgentId, parseAgentSessionKey } from "../../routing/session-key.js";
-import { resolveSessionKeyForRun } from "../server-session-key.js";
-import { resolveRequestedSessionAgentId as resolveRequestedGlobalAgentId } from "../session-create-service.js";
+import { chatRef } from "../../sessions/chat-ref.js";
+import { captureSessionTarget } from "../../sessions/session-controller.lifecycle.js";
 import {
-  resolveSessionStoreAgentId,
-  resolveSessionStoreKey,
-  resolveStoredSessionKeyForAgentStore,
-  resolveStoredSessionOwnerAgentId,
-} from "../session-store-key.js";
-import { loadSessionEntry } from "../session-utils.js";
-import { asWorkerInferenceControl } from "../worker-environments/inference-control.js";
-import { resolveWorkerSessionTarget } from "../worker-environments/session-target.js";
-import { setGatewayDedupeEntry } from "./agent-job.js";
-import { chatHandlers } from "./chat.js";
+  getRpcSourceIdentity,
+  getRpcSourceLifecycleGeneration,
+  getRpcSourceStartedAt,
+  getRpcSourceForGateway,
+  listRpcSourceEntries,
+  listRpcSourceEntriesForTarget,
+} from "../../sessions/session-controller.rpc-sources.js";
+import { buildAbortedAgentPayload } from "../agent-turn/agent-dedupe.js";
+import { captureAgentJobSession, setGatewayDedupeEntry } from "../agent-turn/agent-job.js";
+import { waitForChatAbortTerminalPersistence } from "../chat-abort-lifecycle-internal.js";
+import { resolveChatRunOwnerAgentId } from "../chat-run-owner.js";
+import { formatStopRequest } from "../control-plane-audit.js";
+import { resolveSessionForRun } from "../server-session-key.js";
+import {
+  resolveRequestedSessionAgentId as resolveRequestedGlobalAgentId,
+  tryResolveSessionCompatibilityOwnerAgentId,
+} from "../session-request-agent.js";
+import { getSessionRowProjection } from "../session-row-projection-access.js";
+import { captureGatewayScopeMatcher } from "../session-runtime-scope.js";
+import { resolveSessionStoreKey } from "../session-store-key.js";
+import { withGatewaySessionEntry } from "../session-utils-store.js";
+import { getWorkerInferenceSessionControl } from "../worker-environments/inference-control-internal.js";
+import { captureChatAbortAuthority } from "./chat-abort-authorization.js";
+import { descendantAbortError } from "./chat-abort-descendants.js";
+import { handleChatAbortRequestWithLifecycle } from "./chat-abort-handler.js";
+import { abortDormantSubagentSession } from "./chat-abort-runtime.js";
+import { broadcastChatTerminal } from "./chat-broadcast.js";
+import { stopEmbeddedSessionRun } from "./embedded-run-stop.js";
+import { respondError } from "./response.js";
+import { createSessionAbortPersistence } from "./session-abort-persistence.js";
 import { emitSessionsChanged } from "./session-change-event.js";
+import { bindGatewayRequestHandlerMutationAuthority } from "./session-mutation-guards.js";
+import {
+  resolveAbortSessionKey,
+  resolveScopedAbortKey,
+  resolveSessionKeyAgentId,
+  sessionKeyBelongsToAgent,
+} from "./sessions-abort-target.js";
 import { requireSessionKey } from "./sessions-shared.js";
-import type { GatewayRequestContext, GatewayRequestHandlers } from "./types.js";
+import type { GatewayRequestHandlers } from "./types.js";
 import { assertValidParams } from "./validation.js";
 
-export function resolveAbortSessionKey(params: {
-  context: Pick<GatewayRequestContext, "chatAbortControllers">;
-  requestedKey: string;
-  canonicalKey: string;
-  activeRunSessionKey?: string;
-  aliasKeys?: string[];
-}): string {
-  if (params.activeRunSessionKey) {
-    return params.activeRunSessionKey;
-  }
-  const candidates = [params.canonicalKey, params.requestedKey, ...(params.aliasKeys ?? [])];
-  for (const active of params.context.chatAbortControllers.values()) {
-    if (active.controlUiVisible === false) {
-      continue;
-    }
-    for (const candidate of candidates) {
-      if (active.sessionKey === candidate) {
-        return candidate;
-      }
-    }
-  }
-  return params.requestedKey;
-}
-
-function resolveSessionKeyAgentId(
-  sessionKey: string | undefined,
-  cfg: OpenClawConfig,
-): string | undefined {
-  const key = normalizeOptionalString(sessionKey);
-  if (!key) {
-    return undefined;
-  }
-  if (!parseAgentSessionKey(key) && key.toLowerCase().startsWith("agent:")) {
-    return undefined;
-  }
-  const canonicalKey = resolveSessionStoreKey({ cfg, sessionKey: key });
-  return resolveSessionStoreAgentId(cfg, canonicalKey);
-}
-
-function sessionKeyBelongsToAgent(
-  sessionKey: string | undefined,
-  agentId: string,
-  cfg: OpenClawConfig,
-): boolean {
-  const key = normalizeOptionalString(sessionKey);
-  if (cfg.session?.scope === "global" && key?.toLowerCase() === "global") {
-    return true;
-  }
-  const sessionAgentId = resolveSessionKeyAgentId(sessionKey, cfg);
-  return Boolean(sessionAgentId && sessionAgentId === normalizeAgentId(agentId));
-}
-
-function resolveScopedAbortKey(params: {
-  cfg: OpenClawConfig;
-  key: string | undefined;
-  agentId: string | undefined;
-}): string | undefined {
-  const key = normalizeOptionalString(params.key);
-  if (!key) {
-    return undefined;
-  }
-  const requestedAgentId = normalizeOptionalString(params.agentId);
-  if (!requestedAgentId) {
-    return key;
-  }
-  const scopedAgentId = normalizeAgentId(requestedAgentId);
-  const ownerAgentId = resolveStoredSessionOwnerAgentId({
-    cfg: params.cfg,
-    agentId: scopedAgentId,
-    sessionKey: key,
-  });
-  if (ownerAgentId && ownerAgentId !== scopedAgentId) {
-    return undefined;
-  }
-  return resolveStoredSessionKeyForAgentStore({
-    cfg: params.cfg,
-    agentId: scopedAgentId,
-    sessionKey: key,
-  });
+function sessionAbortResult(abortedRunId: string | null, aborted: boolean) {
+  return { ok: true, abortedRunId, status: aborted ? "aborted" : "no-active-run" };
 }
 
 export const sessionAbortHandlers: GatewayRequestHandlers = {
-  "sessions.abort": async ({ req, params, respond, context, client, isWebchatConnect }) => {
+  "sessions.abort": async (options) => {
+    const { params, respond, context, client, sessionMutationAuthorization } = options;
+    const { requester, assertRequesterCurrent, narrow } = captureChatAbortAuthority(options);
     if (!assertValidParams(params, validateSessionsAbortParams, "sessions.abort", respond)) {
       return;
     }
+    context.logGateway.info(formatStopRequest("sessions.abort", client, params));
     const p = params;
     const cfg = context.getRuntimeConfig();
-    const requestedRunId = readStringValue(p.runId);
+    const matchesGateway = captureGatewayScopeMatcher(context.resolveGatewayContext);
+    const scopedSources = () =>
+      listRpcSourceEntries().filter(([, ref]) => matchesGateway(ref.input));
+    const requestedRunId = typeof p.runId === "string" ? p.runId : undefined;
     const requestedKey = normalizeOptionalString(p.key);
     const requestedParamAgentId = normalizeOptionalString(p.agentId);
-    const workerRunSessionId = requestedRunId
-      ? asWorkerInferenceControl(context.workerEnvironmentService)?.resolveInferenceSessionForRunId(
-          requestedRunId,
-        )
+    const workerRunTarget = requestedRunId
+      ? getWorkerInferenceSessionControl(
+          context.workerEnvironmentService,
+        )?.resolveSessionTargetForRunId(requestedRunId)
       : undefined;
-    const workerRunTarget = workerRunSessionId
-      ? resolveWorkerSessionTarget(cfg, workerRunSessionId)
+    const embeddedCandidate = requestedRunId
+      ? resolveActiveEmbeddedRunOwnerByRunId(requestedRunId)
       : undefined;
+    const embeddedRun = embeddedCandidate?.runId === requestedRunId ? embeddedCandidate : undefined;
+    const embeddedRunSessionKey = embeddedRun?.sessionKey;
     const scopedRequestedKey = resolveScopedAbortKey({
       cfg,
       key: requestedKey,
       agentId: requestedParamAgentId,
     });
     if (requestedKey && requestedParamAgentId && !scopedRequestedKey) {
-      respond(
-        false,
-        undefined,
-        errorShape(ErrorCodes.INVALID_REQUEST, "session key agent does not match agentId"),
-      );
+      respondError(respond, ErrorCodes.INVALID_REQUEST, "session key agent does not match agentId");
       return;
     }
     const requestedKeyAgentId = scopedRequestedKey
       ? resolveSessionKeyAgentId(scopedRequestedKey, cfg)
       : undefined;
-    const activeRun = requestedRunId ? context.chatAbortControllers.get(requestedRunId) : undefined;
-    const activeRunSessionKey = activeRun?.sessionKey;
-    const activeRunAgentId = normalizeOptionalString(activeRun?.agentId);
-    const inferredRunAgentId =
+    const inferredSources = requestedRunId
+      ? scopedSources().filter(([runId]) => runId === requestedRunId)
+      : [];
+    const inferredActiveRun = inferredSources.length === 1 ? inferredSources[0]?.[1] : undefined;
+    const inferredActiveRunIdentity = inferredActiveRun && getRpcSourceIdentity(inferredActiveRun);
+    const inferredActiveRunSessionKey = inferredActiveRunIdentity?.sessionKey;
+    const inferredActiveRunAgentId = normalizeOptionalString(inferredActiveRunIdentity?.agentId);
+    let inferredRunAgentId =
       requestedParamAgentId ??
-      (requestedRunId && scopedRequestedKey?.toLowerCase() === "global"
-        ? activeRunAgentId
-        : undefined) ??
+      inferredActiveRunAgentId ??
       requestedKeyAgentId ??
       workerRunTarget?.agentId ??
-      (requestedRunId && !activeRunSessionKey ? resolveDefaultAgentId(cfg) : undefined);
+      resolveSessionKeyAgentId(inferredActiveRunSessionKey, cfg) ??
+      resolveSessionKeyAgentId(embeddedRunSessionKey, cfg);
+    if (requestedRunId && !inferredRunAgentId) {
+      const runOwner = resolveRequestedGlobalAgentId(
+        cfg,
+        scopedRequestedKey ?? inferredActiveRunSessionKey ?? workerRunTarget?.sessionKey ?? "main",
+      );
+      if (!runOwner.ok) {
+        respond(false, undefined, runOwner.error);
+        return;
+      }
+      inferredRunAgentId = runOwner.agentId;
+    }
     const requestedRunAgentId = requestedRunId
       ? inferredRunAgentId
         ? normalizeAgentId(inferredRunAgentId)
         : undefined
       : undefined;
-    const scopedActiveRunSessionKey = activeRunSessionKey
-      ? requestedRunAgentId
-        ? sessionKeyBelongsToAgent(activeRunSessionKey, requestedRunAgentId, cfg)
-          ? activeRunSessionKey
-          : undefined
-        : activeRunSessionKey
-      : undefined;
+    const scopedInferredActiveRunSessionKey =
+      inferredActiveRunSessionKey &&
+      (!requestedRunAgentId ||
+        sessionKeyBelongsToAgent(inferredActiveRunSessionKey, requestedRunAgentId, cfg))
+        ? inferredActiveRunSessionKey
+        : undefined;
     const keyCandidate =
       scopedRequestedKey ??
-      scopedActiveRunSessionKey ??
+      scopedInferredActiveRunSessionKey ??
       (requestedRunId
-        ? resolveSessionKeyForRun(requestedRunId, {
-            agentId: requestedRunAgentId ?? resolveDefaultAgentId(cfg),
-          })
+        ? resolveSessionForRun(requestedRunId, {
+            agentId: requestedRunAgentId,
+            projection: getSessionRowProjection(context),
+          })?.sessionKey
         : undefined) ??
-      workerRunTarget?.sessionKey;
+      workerRunTarget?.sessionKey ??
+      embeddedRunSessionKey;
     if (!keyCandidate && requestedRunId) {
-      respond(true, { ok: true, abortedRunId: null, status: "no-active-run" });
+      respond(true, sessionAbortResult(null, false));
       return;
     }
     const key = requireSessionKey(keyCandidate, respond);
@@ -192,139 +166,422 @@ export const sessionAbortHandlers: GatewayRequestHandlers = {
     const requestedGlobalAgent = resolveRequestedGlobalAgentId(
       cfg,
       key,
-      requestedParamAgentId ?? requestedRunAgentId,
+      requestedParamAgentId ?? (parseAgentSessionKey(key) ? undefined : requestedRunAgentId),
     );
     if (!requestedGlobalAgent.ok) {
       respond(false, undefined, requestedGlobalAgent.error);
       return;
     }
-    const requestedGlobalAgentId = requestedGlobalAgent.agentId;
-    const targetAgentId =
-      requestedGlobalAgentId ??
-      resolveSessionStoreAgentId(cfg, resolveSessionStoreKey({ cfg, sessionKey: key }));
+    const targetAgentId = requestedGlobalAgent.agentId;
     const configuredTarget = isConfiguredSessionStoreAgentId(cfg, targetAgentId);
     const existingTargets = configuredTarget
       ? []
-      : resolveExistingAgentSessionStoreTargetsSync(cfg, targetAgentId);
-    const hasExactActiveRun = requestedRunId
-      ? scopedActiveRunSessionKey === key
-      : [...context.chatAbortControllers.values()].some(
-          (entry) => entry.controlUiVisible !== false && entry.sessionKey === key,
-        );
-    if (!configuredTarget && existingTargets.length === 0 && !hasExactActiveRun) {
-      respond(
-        false,
-        undefined,
-        errorShape(ErrorCodes.INVALID_REQUEST, `agent "${targetAgentId}" not found`),
-      );
-      return;
-    }
-    // An exact live controller is already authoritative. Avoid opening the fallback store when
-    // neither config nor persistence owns it; that edge is the only one that could create state.
-    const canonicalKey =
+      : await resolveExistingAgentSessionStoreTargetsAsync(cfg, targetAgentId);
+    const stableTargetOwner = tryResolveSessionCompatibilityOwnerAgentId(cfg, key);
+    const loadedSession =
       configuredTarget || existingTargets.length > 0
-        ? loadSessionEntry(key, { agentId: requestedGlobalAgentId }).canonicalKey
-        : resolveSessionStoreKey({
+        ? await withGatewaySessionEntry(
+            key,
+            { agentId: targetAgentId },
+            (selected) => selected,
             cfg,
-            sessionKey: key,
-            ...(requestedGlobalAgentId ? { storeAgentId: requestedGlobalAgentId } : {}),
-          });
+          )
+        : undefined;
+    const canonicalKey =
+      loadedSession?.canonicalKey ??
+      resolveSessionStoreKey({
+        cfg,
+        sessionKey: key,
+        storeAgentId: targetAgentId,
+      });
+    const sessionEntry = loadedSession?.entry;
     const requestedKeyAliases =
       requestedKey &&
       requestedKey !== key &&
       (!requestedParamAgentId || sessionKeyBelongsToAgent(requestedKey, requestedParamAgentId, cfg))
         ? [requestedKey]
         : undefined;
+    const inferredTarget = inferredActiveRun?.input.target;
+    const activeRunTarget = loadedSession
+      ? captureSessionTarget({
+          storeScope: loadedSession.storePath,
+          sessionKey: canonicalKey,
+          aliases: [key, ...(requestedKeyAliases ?? [])],
+          agentId: targetAgentId,
+        })
+      : inferredTarget &&
+        captureSessionTarget({
+          storeScope: inferredTarget.storeScope,
+          sessionKey: inferredTarget.sessionKey,
+          agentId: inferredTarget.agentId,
+        });
+    const targetSources = activeRunTarget
+      ? listRpcSourceEntriesForTarget(activeRunTarget).filter(([, ref]) =>
+          matchesGateway(ref.input),
+        )
+      : [];
+    const exactSources = targetSources.filter(([runId]) => runId === requestedRunId);
+    const activeRun = exactSources.length === 1 ? exactSources[0]?.[1] : undefined;
+    const activeRunIdentity = activeRun && getRpcSourceIdentity(activeRun);
+    const activeRunSessionKey = activeRunIdentity?.sessionKey;
+    const activeRunAgentId = normalizeOptionalString(activeRunIdentity?.agentId);
+    const scopedActiveRunSessionKey =
+      activeRunSessionKey &&
+      (!requestedRunAgentId ||
+        sessionKeyBelongsToAgent(activeRunSessionKey, requestedRunAgentId, cfg))
+        ? activeRunSessionKey
+        : undefined;
+    const hasExactActiveRun = requestedRunId
+      ? (scopedActiveRunSessionKey === key &&
+          resolveChatRunOwnerAgentId({
+            agentId: activeRunAgentId,
+            sessionKey: activeRunSessionKey,
+            defaultAgentId: stableTargetOwner,
+          }) === targetAgentId) ||
+        (embeddedRun !== undefined &&
+          resolveSessionKeyAgentId(embeddedRunSessionKey, cfg) === targetAgentId)
+      : scopedSources().some(([, entry]) => {
+          const identity = getRpcSourceIdentity(entry);
+          return (
+            entry.adapter.controlUiVisible !== false &&
+            identity.sessionKey === key &&
+            resolveChatRunOwnerAgentId({
+              agentId: identity.agentId,
+              sessionKey: identity.sessionKey,
+              defaultAgentId: stableTargetOwner,
+            }) === targetAgentId
+          );
+        });
+    if (!configuredTarget && existingTargets.length === 0 && !hasExactActiveRun) {
+      respondError(respond, ErrorCodes.INVALID_REQUEST, `agent "${targetAgentId}" not found`);
+      return;
+    }
+    const admittedTarget = sessionMutationAuthorization?.admittedTarget;
+    if (
+      narrow &&
+      (!admittedTarget?.sessionId.trim() ||
+        admittedTarget.sessionKey !== canonicalKey ||
+        admittedTarget.agentId !== targetAgentId ||
+        sessionEntry?.sessionId !== admittedTarget.sessionId)
+    ) {
+      respondError(respond, ErrorCodes.INVALID_REQUEST, "session target is unavailable");
+      return;
+    }
+    const requiredSessionId = narrow ? admittedTarget?.sessionId : undefined;
+    const embeddedRunMatchesSession = Boolean(
+      embeddedRun &&
+      resolveSessionKeyAgentId(embeddedRun.sessionKey, cfg) === targetAgentId &&
+      (narrow
+        ? embeddedRun.sessionId === requiredSessionId &&
+          (embeddedRun.sessionKey === key || embeddedRun.sessionKey === canonicalKey)
+        : embeddedRun.sessionKey === key ||
+          embeddedRun.sessionKey === canonicalKey ||
+          sessionEntry?.sessionId === embeddedRun.sessionId),
+    );
+    if (embeddedRun && !embeddedRunMatchesSession) {
+      respondError(respond, ErrorCodes.INVALID_REQUEST, "runId does not match session");
+      return;
+    }
     const resolvedAbortSessionKey = resolveAbortSessionKey({
-      context,
+      sources: targetSources,
       requestedKey: key,
-      canonicalKey,
-      activeRunSessionKey: scopedActiveRunSessionKey,
+      activeRunSessionKey: narrow ? undefined : scopedActiveRunSessionKey,
       aliasKeys: requestedKeyAliases,
     });
-    const abortSessionKey =
-      canonicalKey === "global" && requestedGlobalAgentId ? "global" : resolvedAbortSessionKey;
-    const abortAgentId =
-      abortSessionKey === "global" ? (requestedGlobalAgentId ?? activeRunAgentId) : undefined;
-    // Capture run kinds before the abort because abortChatRunById deletes entries
-    // from chatAbortControllers synchronously. We use this snapshot to choose the
-    // correct dedupe namespace: agent-kind runs use "agent:" (their runId equals
-    // their idempotency key), while chat-send runs use "chat:" so the abort
-    // snapshot does not collide with the agent RPC dedupe cache.
-    const preAbortRunKinds = new Map<string, "chat-send" | "agent" | undefined>();
-    if (requestedRunId) {
-      preAbortRunKinds.set(requestedRunId, activeRun?.kind);
-    } else {
-      for (const [rid, entry] of context.chatAbortControllers) {
-        preAbortRunKinds.set(rid, entry.kind);
+    const abortSessionKey = canonicalKey === "global" ? "global" : resolvedAbortSessionKey;
+    const lifecycleGeneration = getAgentEventLifecycleGeneration();
+    const lifecycleRevision = sessionEntry?.lifecycleRevision;
+    const assertAbortCurrent = composeSessionSourceAssertion([
+      assertRequesterCurrent,
+      sessionMutationAuthorization?.assertCurrent,
+      requester.sessionAuthority?.assertCurrent,
+      requester.personalAuthority?.assertCurrent,
+      () => assertAgentRunLifecycleGenerationCurrent(lifecycleGeneration),
+    ]);
+    const persistSessionAbort = createSessionAbortPersistence({
+      sessionKey: canonicalKey,
+      agentId: targetAgentId,
+      lifecycleRevision,
+      lifecycleGeneration,
+      startedAt: sessionEntry?.startedAt,
+    });
+    const stopHookContext = {
+      sessionKey: canonicalKey,
+      sessionEntry,
+      sessionId: sessionEntry?.sessionId,
+      commandSource: "gateway:sessions.abort",
+      senderId: requester.deviceId ?? requester.connId,
+    };
+    if (
+      embeddedRun &&
+      !activeRun &&
+      (!requestedRunId || !getRpcSourceForGateway(requestedRunId, context.resolveGatewayContext))
+    ) {
+      const { aborted, descendants } = await stopEmbeddedSessionRun({
+        embeddedRun,
+        cfg,
+        fallbackSessionKey: canonicalKey,
+        agentId: targetAgentId,
+        lifecycleRevision:
+          sessionEntry?.sessionId === embeddedRun.sessionId ? lifecycleRevision : undefined,
+        assertCurrent: assertAbortCurrent,
+        hookContext: stopHookContext,
+        persist: (owner) => persistSessionAbort(owner),
+      });
+      const error = descendantAbortError(descendants, "Parent run");
+      if (error) {
+        respond(false, undefined, error);
+      } else {
+        respond(true, sessionAbortResult(aborted ? embeddedRun.runId : null, aborted));
       }
+      if (aborted) {
+        emitSessionsChanged(context, {
+          sessionKey: canonicalKey,
+          agentId: targetAgentId,
+          reason: "abort",
+        });
+      }
+      return;
     }
-    let abortedRunId: string | null = null;
-    await expectDefined(
-      chatHandlers["chat.abort"],
-      "chat.abort handler",
-    )({
-      req,
-      params: {
-        sessionKey: abortSessionKey,
-        runId: requestedRunId,
-        ...(abortAgentId ? { agentId: abortAgentId } : {}),
-      },
-      respond: (ok, payload, error, meta) => {
-        if (!ok) {
-          respond(ok, payload, error, meta);
-          return;
-        }
-        const runIds =
-          payload &&
-          typeof payload === "object" &&
-          Array.isArray((payload as { runIds?: unknown[] }).runIds)
-            ? (payload as { runIds: unknown[] }).runIds.filter((value): value is string =>
-                Boolean(normalizeOptionalString(value)),
-              )
-            : [];
-        const firstAbortedRunId = runIds[0] ?? null;
-        abortedRunId = firstAbortedRunId;
-        const workerOnly = Boolean(workerRunSessionId && !activeRun);
-        if (firstAbortedRunId && !workerOnly) {
-          const endedAt = Date.now();
-          const runKind = preAbortRunKinds.get(firstAbortedRunId);
-          const dedupePrefix = runKind === "agent" ? "agent" : "chat";
-          setGatewayDedupeEntry({
-            dedupe: context.dedupe,
-            key: `${dedupePrefix}:${firstAbortedRunId}`,
-            entry: {
-              ts: endedAt,
-              ok: true,
-              payload: {
-                status: "timeout",
-                runId: firstAbortedRunId,
-                ...(abortAgentId ? { agentId: abortAgentId } : {}),
-                stopReason: "rpc",
-                endedAt,
-              },
+    const persistedSessionId = sessionEntry?.sessionId;
+    const abortTarget = loadedSession
+      ? captureSessionTarget({
+          storeScope: loadedSession.storePath,
+          sessionKey: canonicalKey,
+          aliases: [key, abortSessionKey, ...(requestedKeyAliases ?? [])],
+          agentId: targetAgentId,
+          incarnation: persistedSessionId,
+        })
+      : activeRun?.input.target;
+    const preAbortRuns = new Map(
+      abortTarget
+        ? listRpcSourceEntriesForTarget(abortTarget).filter(([, ref]) => matchesGateway(ref.input))
+        : [],
+    );
+    const preAbortDedupe = new Map(context.dedupe);
+    const preAbortSessions = new Map(
+      [...preAbortRuns].map(([runId, entry]) => [
+        runId,
+        captureAgentJobSession({
+          ...getRpcSourceIdentity(entry),
+          lifecycleGeneration: getRpcSourceLifecycleGeneration(entry),
+        }),
+      ]),
+    );
+    let abortedRunIds: string[] = [];
+    let aborted = false;
+    let chatAbortSucceeded = false;
+    let failedResponse: Parameters<typeof respond> | undefined;
+    let responseMeta: Record<string, unknown> | undefined;
+    const capturedSessionEmbeddedRun = persistedSessionId
+      ? resolveActiveEmbeddedRunOwner(persistedSessionId)
+      : undefined;
+    const sessionEmbeddedRun =
+      !narrow ||
+      (capturedSessionEmbeddedRun &&
+        capturedSessionEmbeddedRun.sessionId === requiredSessionId &&
+        (capturedSessionEmbeddedRun.sessionKey === key ||
+          capturedSessionEmbeddedRun.sessionKey === canonicalKey))
+        ? capturedSessionEmbeddedRun
+        : undefined;
+    const yieldedRunId =
+      typeof sessionEntry?.lifecycleRunId === "string" ? sessionEntry.lifecycleRunId : undefined;
+    const nativeYieldedCandidate =
+      !requestedRunId &&
+      yieldedRunId &&
+      !preAbortRuns.has(yieldedRunId) &&
+      sessionEntry?.status === undefined &&
+      Number.isFinite(sessionEntry?.endedAt) &&
+      sessionEntry?.pendingFinalDelivery === undefined &&
+      sessionEntry
+        ? {
+            runId: yieldedRunId,
+            sessionId: sessionEntry.sessionId,
+            startedAtMs: sessionEntry.startedAt,
+          }
+        : undefined;
+    const stoppedYields = new Map<string, { sessionId: string; lifecycleRevision?: string }>();
+    const settleAbortPersistence = async (runIds: readonly string[], stopSucceeded: boolean) => {
+      await Promise.all(
+        runIds.flatMap((runId) => {
+          const entry = preAbortRuns.get(runId);
+          return entry ? [waitForChatAbortTerminalPersistence(entry)] : [];
+        }),
+      );
+      if (aborted && sessionEmbeddedRun && !preAbortRuns.has(sessionEmbeddedRun.runId)) {
+        await persistSessionAbort(sessionEmbeddedRun);
+      }
+      if (
+        stopSucceeded &&
+        !requestedRunId &&
+        persistedSessionId &&
+        (p.clearQueued === true || canonicalKey === "global")
+      ) {
+        assertAbortCurrent();
+        await retireSessionMcpRuntime({
+          sessionId: persistedSessionId,
+          reason: "session-stop",
+        });
+      }
+      if (loadedSession && stoppedYields.size) {
+        const chat = chatRef({
+          agentId: targetAgentId,
+          storePath: loadedSession.storePath,
+          sessionKey: canonicalKey,
+        });
+        for (const [runId, pin] of stoppedYields) {
+          await persistSessionAbort(
+            { runId, sessionId: pin.sessionId },
+            {
+              chat,
+              lifecycleRevision: pin.lifecycleRevision,
+              publish: () =>
+                broadcastChatTerminal({
+                  context,
+                  terminalEntry: undefined,
+                  runId,
+                  sessionKey: chat.sessionKey,
+                  agentId: chat.agentId,
+                  state: "aborted",
+                  stopReason: "rpc",
+                }),
             },
-          });
+          );
         }
+      }
+    };
+    const dormant = captureDormantSubagentStop({
+      sessionKey: canonicalKey,
+      agentId: targetAgentId,
+      runId: requestedRunId,
+    });
+    if (dormant) {
+      const result = await abortDormantSubagentSession(
+        {
+          context,
+          sessionKey: canonicalKey,
+          sessionKeyAliases: [key, ...(requestedKeyAliases ?? [])],
+          agentId: targetAgentId,
+          sessionId: persistedSessionId,
+          requiredSessionId,
+          session: loadedSession ? { ok: true, value: loadedSession } : undefined,
+          defaultAgentId: stableTargetOwner,
+          runId: requestedRunId,
+          stopReason: "rpc",
+          diagnosticReason: p.userInitiated ? "user-stop" : "rpc",
+          requester,
+          stopSource: requestedRunId ? "client-run" : "client-session",
+          hookContext: stopHookContext,
+          assertCurrent: assertAbortCurrent,
+        },
+        dormant,
+      );
+      await settleAbortPersistence(result.ok ? result.value.runIds : [], result.ok);
+      if (!result.ok) {
+        respond(false, undefined, result.error);
+      } else {
         respond(
           true,
-          {
-            ok: true,
-            abortedRunId,
-            status: abortedRunId ? "aborted" : "no-active-run",
-          },
+          sessionAbortResult(result.value.runIds[0] ?? null, result.value.aborted),
           undefined,
-          meta,
+          undefined,
         );
+      }
+      return;
+    }
+    await handleChatAbortRequestWithLifecycle(
+      bindGatewayRequestHandlerMutationAuthority(
+        options,
+        {
+          ...options,
+          params: {
+            sessionKey: abortSessionKey,
+            runId: requestedRunId,
+            agentId: targetAgentId,
+            ...(p.userInitiated ? { userInitiated: true } : {}),
+          },
+          respond: (ok, payload, error, meta) => {
+            if (!ok) {
+              failedResponse = [ok, payload, error, meta];
+              return;
+            }
+            chatAbortSucceeded = true;
+            responseMeta = meta;
+            const result = asOptionalObjectRecord(payload);
+            const runIds = Array.isArray(result?.runIds)
+              ? result.runIds.filter(hasNonEmptyString)
+              : [];
+            const firstAbortedRunId = runIds[0] ?? null;
+            abortedRunIds = runIds;
+            aborted = firstAbortedRunId !== null || result?.aborted === true;
+            const workerOnly = Boolean(workerRunTarget && !activeRun);
+            const embeddedOnly = firstAbortedRunId !== null && !preAbortRuns.has(firstAbortedRunId);
+            if (firstAbortedRunId && !workerOnly && !embeddedOnly) {
+              const endedAt = Date.now();
+              const abortedRun = preAbortRuns.get(firstAbortedRunId);
+              const runKind = abortedRun?.adapter.kind;
+              const dedupePrefix = runKind === "agent" ? "agent" : "chat";
+              const dedupeKey = `${dedupePrefix}:${firstAbortedRunId}`;
+              if (context.dedupe.get(dedupeKey) !== preAbortDedupe.get(dedupeKey)) {
+                return;
+              }
+              setGatewayDedupeEntry({
+                dedupe: context.dedupe,
+                key: dedupeKey,
+                session: preAbortSessions.get(firstAbortedRunId),
+                entry: {
+                  ts: endedAt,
+                  ok: true,
+                  payload:
+                    runKind === "agent" &&
+                    abortedRun &&
+                    getRpcSourceStartedAt(abortedRun) === undefined
+                      ? {
+                          ...buildAbortedAgentPayload(firstAbortedRunId, "rpc", {
+                            agentId: targetAgentId,
+                          }),
+                          endedAt,
+                        }
+                      : {
+                          status: "timeout",
+                          runId: firstAbortedRunId,
+                          agentId: targetAgentId,
+                          stopReason: "rpc",
+                          endedAt,
+                        },
+                },
+              });
+            }
+          },
+        },
+        undefined,
+      ),
+      {
+        ...(!requestedRunId ? { cascadeDescendants: true as const } : {}),
+        ...(!requestedRunId && p.clearQueued !== true ? { keepQueued: true as const } : {}),
+        yieldedRequesterRunId: nativeYieldedCandidate?.runId,
+        hookContext: stopHookContext,
+        onDescendantsCancelled: (result) => {
+          for (const fact of result.cancelledRequesters) {
+            if (fact.agentId === targetAgentId && fact.sessionKey === canonicalKey) {
+              stoppedYields.set(fact.requesterTurnRunId, fact);
+            }
+          }
+        },
       },
-      context,
-      client,
-      isWebchatConnect,
-    });
-    if (abortedRunId) {
+    );
+    await settleAbortPersistence(abortedRunIds, chatAbortSucceeded);
+    if (!chatAbortSucceeded) {
+      if (failedResponse) {
+        respond(...failedResponse);
+      }
+      return;
+    }
+    respond(true, sessionAbortResult(abortedRunIds[0] ?? null, aborted), undefined, responseMeta);
+    if (aborted) {
       emitSessionsChanged(context, {
         sessionKey: canonicalKey,
-        ...(canonicalKey === "global" && abortAgentId ? { agentId: abortAgentId } : {}),
+        agentId: targetAgentId,
         reason: "abort",
       });
     }

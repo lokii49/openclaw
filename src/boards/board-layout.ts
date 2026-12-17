@@ -14,7 +14,8 @@ export const BOARD_SIZE_PRESETS = {
 } as const;
 
 export type BoardSize = keyof typeof BOARD_SIZE_PRESETS;
-export type BoardLayout = Pick<BoardSnapshot, "tabs" | "widgets">;
+export const BOARD_WIDGET_PROPS_MAX_BYTES = 8 * 1024;
+type BoardLayout = Pick<BoardSnapshot, "tabs" | "widgets">;
 type BoardValidationErrorCode = "conflict" | "invalid_operation" | "not_found";
 
 export class BoardValidationError extends Error {
@@ -27,39 +28,6 @@ export class BoardValidationError extends Error {
   }
 }
 
-function cloneTab(tab: BoardTab): BoardTab {
-  return {
-    tabId: tab.tabId,
-    title: tab.title,
-    position: tab.position,
-    chatDock: tab.chatDock,
-  };
-}
-
-function cloneWidget(widget: BoardWidget): BoardWidget {
-  return {
-    name: widget.name,
-    tabId: widget.tabId,
-    ...(widget.title !== undefined ? { title: widget.title } : {}),
-    contentKind: widget.contentKind,
-    sizeW: widget.sizeW,
-    sizeH: widget.sizeH,
-    position: widget.position,
-    grantState: widget.grantState,
-    revision: widget.revision,
-    ...(widget.declaredSummary !== undefined
-      ? { declaredSummary: [...widget.declaredSummary] }
-      : {}),
-  };
-}
-
-function cloneLayout(layout: BoardLayout): BoardLayout {
-  return {
-    tabs: layout.tabs.map(cloneTab),
-    widgets: layout.widgets.map(cloneWidget),
-  };
-}
-
 function clampInteger(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.trunc(value)));
 }
@@ -69,20 +37,22 @@ function comparePosition(a: { position: number }, b: { position: number }): numb
 }
 
 export function normalizeBoardLayout(layout: BoardLayout): BoardLayout {
-  const tabs = layout.tabs.toSorted(comparePosition).map((tab, position) => {
-    const next = cloneTab(tab);
-    next.position = position;
-    return next;
+  return normalizeOwnedBoardLayout(structuredClone(layout));
+}
+
+/* oxlint-disable unicorn/no-array-sort -- Owned layouts and fresh filtered arrays are safe to sort. */
+export function normalizeOwnedBoardLayout(layout: BoardLayout): BoardLayout {
+  const tabs = layout.tabs.sort(comparePosition);
+  tabs.forEach((tab, position) => {
+    tab.position = position;
   });
   const tabPosition = new Map(tabs.map((tab) => [tab.tabId, tab.position]));
-  const widgets = layout.widgets
-    .toSorted((a, b) => {
-      const tabDelta =
-        (tabPosition.get(a.tabId) ?? Number.MAX_SAFE_INTEGER) -
-        (tabPosition.get(b.tabId) ?? Number.MAX_SAFE_INTEGER);
-      return tabDelta || a.position - b.position;
-    })
-    .map(cloneWidget);
+  const widgets = layout.widgets.sort((a, b) => {
+    const tabDelta =
+      (tabPosition.get(a.tabId) ?? Number.MAX_SAFE_INTEGER) -
+      (tabPosition.get(b.tabId) ?? Number.MAX_SAFE_INTEGER);
+    return tabDelta || a.position - b.position;
+  });
   const nextPosition = new Map<string, number>();
   for (const widget of widgets) {
     const position = nextPosition.get(widget.tabId) ?? 0;
@@ -109,7 +79,7 @@ function requireWidget(layout: BoardLayout, name: string): BoardWidget {
 }
 
 function moveTab(layout: BoardLayout, tab: BoardTab, position: number): void {
-  const ordered = layout.tabs.toSorted(comparePosition).filter((candidate) => candidate !== tab);
+  const ordered = layout.tabs.filter((candidate) => candidate !== tab).sort(comparePosition);
   ordered.splice(clampInteger(position, 0, ordered.length), 0, tab);
   ordered.forEach((candidate, index) => {
     candidate.position = index;
@@ -133,7 +103,7 @@ function moveWidget(
   }
   const targetWidgets = layout.widgets
     .filter((candidate) => candidate.tabId === targetTabId && candidate !== widget)
-    .toSorted(comparePosition);
+    .sort(comparePosition);
   let targetPosition = targetWidgets.length;
   if (after !== undefined) {
     if (after === widget.name) {
@@ -195,10 +165,10 @@ function applyBoardOp(layout: BoardLayout, op: BoardOp): void {
       const tab = requireTab(layout, op.tabId);
       const remainingTabs = layout.tabs
         .filter((candidate) => candidate !== tab)
-        .toSorted(comparePosition);
+        .sort(comparePosition);
       const tabWidgets = layout.widgets
         .filter((widget) => widget.tabId === tab.tabId)
-        .toSorted(comparePosition);
+        .sort(comparePosition);
       if (remainingTabs.length === 0 && tabWidgets.length > 0) {
         throw new BoardValidationError(
           "invalid_operation",
@@ -243,6 +213,7 @@ function applyBoardOp(layout: BoardLayout, op: BoardOp): void {
       const widget = requireWidget(layout, op.name);
       widget.sizeW = clampInteger(op.sizeW, 1, 12);
       widget.sizeH = clampInteger(op.sizeH, 1, 20);
+      widget.heightMode = op.heightMode ?? "fixed";
       return;
     }
     case "widget_remove": {
@@ -252,15 +223,17 @@ function applyBoardOp(layout: BoardLayout, op: BoardOp): void {
   }
 }
 
+/* oxlint-enable unicorn/no-array-sort */
+
 export function applyBoardOps(layout: BoardLayout, ops: readonly BoardOp[]): BoardLayout {
-  const next = cloneLayout(layout);
+  const next = structuredClone(layout);
   for (const op of ops) {
     applyBoardOp(next, op);
-    const normalized = normalizeBoardLayout(next);
-    next.tabs = normalized.tabs;
-    next.widgets = normalized.widgets;
+    normalizeOwnedBoardLayout(next);
   }
-  return normalizeBoardLayout(next);
+  return ops.length > 0
+    ? { tabs: next.tabs, widgets: next.widgets }
+    : normalizeOwnedBoardLayout(next);
 }
 
 export function insertBoardWidget(
@@ -268,18 +241,18 @@ export function insertBoardWidget(
   widget: BoardWidget,
   placement: { tabId: string; after?: string; move?: boolean },
 ): BoardLayout {
-  const next = cloneLayout(layout);
-  const existing = next.widgets.find((candidate) => candidate.name === widget.name);
+  const next = structuredClone(layout);
+  const index = next.widgets.findIndex((candidate) => candidate.name === widget.name);
+  const existing = next.widgets[index];
+  const inserted: BoardWidget = { ...structuredClone(widget), tabId: placement.tabId };
   if (existing) {
-    const position = existing.position;
-    Object.assign(existing, widget, { tabId: placement.tabId, position });
-    if (placement.move) {
-      moveWidget(next, existing, placement.tabId, undefined, placement.after);
-    }
+    inserted.position = existing.position;
+    next.widgets[index] = inserted;
   } else {
-    next.widgets.push({ ...widget, tabId: placement.tabId });
-    const inserted = requireWidget(next, widget.name);
+    next.widgets.push(inserted);
+  }
+  if (!existing || placement.move) {
     moveWidget(next, inserted, placement.tabId, undefined, placement.after);
   }
-  return normalizeBoardLayout(next);
+  return normalizeOwnedBoardLayout(next);
 }

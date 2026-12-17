@@ -1,19 +1,26 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import type {
   BoardMcpAppDescriptor,
   BoardOp,
   BoardSnapshot,
-  BoardWidgetContent,
-  BoardWidgetPutParams,
+  BoardWidgetMaterializedPutParams,
+  BoardWidgetDeclared,
+  BoardWidgetGeneratedIdentity,
+  BoardWidgetPutResult,
 } from "../../packages/gateway-protocol/src/index.js";
+import { WIDGET_HTML_MAX_UTF8_BYTES } from "../../packages/gateway-protocol/src/schema/canvas.js";
+import { boardDeclarationIsSubset, normalizeBoardWidgetDeclared } from "./board-capabilities.js";
 import {
-  applyBoardOps,
   BOARD_SIZE_PRESETS,
+  BOARD_WIDGET_PROPS_MAX_BYTES,
   BoardValidationError,
   insertBoardWidget,
   normalizeBoardLayout,
   type BoardSize,
 } from "./board-layout.js";
+import { BOARD_REPORT_WIDGET_KIND, parseBoardReport } from "./board-report.js";
+import { BOARD_WEBSITE_WIDGET_KIND, parseBoardWebsite } from "./board-website.js";
+import { GITHUB_ACTIONS_GRANT_PREFIX } from "./github-actions-capability.js";
 
 type BoardWidgetHtmlDocument = {
   html: string;
@@ -21,91 +28,211 @@ type BoardWidgetHtmlDocument = {
   sha256: string;
   viewGeneration: string;
   grantState: "none" | "pending" | "granted" | "rejected";
+  declared?: BoardWidgetDeclared;
+  resourceOrigins?: string[];
 };
-type BoardWidgetMcpAppDocument = {
+export type BoardWidgetHtmlViewMetadata = Omit<BoardWidgetHtmlDocument, "html">;
+export type BoardWidgetMcpAppDocument = {
   descriptor: BoardMcpAppDescriptor;
   revision: number;
+  instanceId: string;
+  grantState: "none" | "pending" | "granted" | "rejected";
+  declaredTools: string[];
+  interactive: boolean;
 };
 export type BoardWidgetDocument = BoardWidgetHtmlDocument | BoardWidgetMcpAppDocument;
+export type BoardSnapshotWithHtmlViewMetadata = {
+  snapshot: BoardSnapshot;
+  htmlViewMetadata: ReadonlyMap<string, BoardWidgetHtmlViewMetadata>;
+};
+
+export type BoardSessionTarget = { sessionKey: string; agentId?: string };
+
+export type BoardWriteOptions = {
+  assertCurrent?: () => void;
+};
+
+export type BoardWidgetWriteOptions = BoardWriteOptions & {
+  resolveMcpAppInteraction?: () => Promise<boolean>;
+};
 
 export interface BoardStore {
-  getSnapshot(sessionKey: string): BoardSnapshot;
-  applyOps(sessionKey: string, ops: readonly BoardOp[]): BoardSnapshot;
-  putWidget(params: BoardWidgetPutParams): BoardSnapshot;
+  useSnapshot<T>(
+    target: BoardSessionTarget,
+    consume: (snapshot: BoardSnapshot) => T,
+  ): Promise<Awaited<T>>;
+  useWidgetDocument<T>(
+    target: BoardSessionTarget,
+    name: string,
+    consume: (document: BoardWidgetDocument | undefined) => T,
+  ): Promise<Awaited<T>>;
+
+  getSnapshot(target: BoardSessionTarget): Promise<BoardSnapshot>;
+  getSnapshotWithHtmlViewMetadata(
+    target: BoardSessionTarget,
+  ): Promise<BoardSnapshotWithHtmlViewMetadata>;
+  applyOps(
+    target: BoardSessionTarget,
+    ops: readonly BoardOp[],
+    options?: BoardWriteOptions,
+  ): Promise<BoardSnapshot>;
+  putWidget(
+    params: BoardWidgetMaterializedPutParams,
+    options?: BoardWidgetWriteOptions,
+  ): Promise<BoardWidgetPutResult>;
   grant(
-    sessionKey: string,
+    target: BoardSessionTarget,
     name: string,
     decision: "granted" | "rejected",
     revision: number,
-  ): BoardSnapshot;
-  readWidgetHtml(sessionKey: string, name: string): BoardWidgetDocument | undefined;
-  listSessionsWithBoards(): string[];
+    instanceId?: string,
+    options?: BoardWriteOptions,
+  ): Promise<BoardSnapshot>;
+  readWidgetMcpApp(
+    target: BoardSessionTarget,
+    name: string,
+  ): Promise<BoardWidgetMcpAppDocument | undefined>;
 }
-
-type StoredBoard = {
-  snapshot: BoardSnapshot;
-  documents: Map<string, BoardWidgetDocument>;
-};
 
 const BOARD_MAX_WIDGETS = 48;
-const BOARD_MAX_WIDGET_HTML_BYTES = 256 * 1024;
+type BoardWidgetGeneratedIdentityMarker = Pick<BoardWidgetGeneratedIdentity, "source" | "key"> & {
+  kind: "generated";
+};
+export type BoardWidgetNameIdentityMarker =
+  | { kind: "explicit" }
+  | BoardWidgetGeneratedIdentityMarker
+  | { kind: "invalid" };
 
-function emptyBoardSnapshot(sessionKey: string): BoardSnapshot {
-  return { sessionKey, revision: 0, tabs: [], widgets: [] };
-}
-
-export function cloneBoardSnapshot(snapshot: BoardSnapshot): BoardSnapshot {
-  return {
-    sessionKey: snapshot.sessionKey,
-    revision: snapshot.revision,
-    tabs: snapshot.tabs.map((tab) => ({ ...tab })),
-    widgets: snapshot.widgets.map((widget) => ({
-      ...widget,
-      ...(widget.declaredSummary !== undefined
-        ? { declaredSummary: [...widget.declaredSummary] }
-        : {}),
-    })),
-  };
-}
-
-function createBoardWidgetDocument(
-  content: BoardWidgetContent,
-  revision: number,
-  grantState: BoardWidgetHtmlDocument["grantState"],
-): BoardWidgetDocument {
-  if (content.kind === "html") {
-    return {
-      html: content.html,
-      revision,
-      sha256: createHash("sha256").update(content.html).digest("hex"),
-      viewGeneration: randomBytes(16).toString("hex"),
-      grantState,
-    };
-  }
-  return { descriptor: { ...content.descriptor }, revision };
+function cloneBoardSnapshot(snapshot: BoardSnapshot): BoardSnapshot {
+  return structuredClone(snapshot);
 }
 
 export function createBoardDeclaredSummary(
-  declared: BoardWidgetPutParams["declared"],
+  declared: BoardWidgetMaterializedPutParams["declared"],
 ): string[] | undefined {
   const lines = [
     ...(declared?.netOrigins ?? []).map((origin) => `Network access: ${origin}`),
-    ...(declared?.tools ?? []).map((tool) => `Tool access: ${tool}`),
+    ...(declared?.tools ?? []).map((tool) =>
+      tool.startsWith(GITHUB_ACTIONS_GRANT_PREFIX)
+        ? `GitHub Actions metadata: ${tool.slice(GITHUB_ACTIONS_GRANT_PREFIX.length)} (including private repository data accessible to the agent; shared with this widget/session audience)`
+        : `Tool access: ${tool}`,
+    ),
+    ...(declared?.queries ?? []).map((query) => {
+      const selectors = Object.entries(query.params)
+        .map(([key, value]) => `${key}=${JSON.stringify(value)}`)
+        .join("; ");
+      return `GitHub Actions query ${query.name}: ${selectors}; fields=${query.fields.join(", ")} (uses the agent's credentials; shares selected private and future results with session readers)`;
+    }),
   ];
   return lines.length > 0 ? lines : undefined;
 }
 
+export function resolveBoardWidgetPutParams(
+  prior: BoardSnapshot,
+  params: BoardWidgetMaterializedPutParams,
+  nameIdentities: ReadonlyMap<string, BoardWidgetNameIdentityMarker>,
+): BoardWidgetMaterializedPutParams {
+  const generatedIdentity = params.generatedIdentity;
+  if (!generatedIdentity) {
+    return params;
+  }
+  if (generatedIdentity.fallbackName === params.name) {
+    throw new BoardValidationError(
+      "invalid_operation",
+      "generated widget fallback name must differ from its preferred name",
+    );
+  }
+  const existingGenerated = prior.widgets.find((widget) => {
+    const identity = nameIdentities.get(widget.name);
+    return (
+      identity?.kind === "generated" &&
+      identity.source === generatedIdentity.source &&
+      identity.key === generatedIdentity.key
+    );
+  });
+  if (existingGenerated) {
+    return { ...params, name: existingGenerated.name };
+  }
+
+  const preferred = prior.widgets.find((widget) => widget.name === params.name);
+  if (!preferred) {
+    return params;
+  }
+
+  const fallback = prior.widgets.find((widget) => widget.name === generatedIdentity.fallbackName);
+  if (fallback) {
+    throw new BoardValidationError(
+      "conflict",
+      `generated widget fallback name is already in use: ${generatedIdentity.fallbackName}`,
+    );
+  }
+  return { ...params, name: generatedIdentity.fallbackName };
+}
+
+export function normalizeBoardWidgetPutParams(
+  params: BoardWidgetMaterializedPutParams,
+  sessionKey = params.sessionKey,
+): BoardWidgetMaterializedPutParams {
+  const declared = normalizeBoardWidgetDeclared(params.declared);
+  const canonical = { ...params, sessionKey };
+  if (declared) {
+    canonical.declared = declared;
+  } else {
+    delete canonical.declared;
+  }
+  return canonical;
+}
+
+export function createBoardWidgetPutResult(
+  snapshot: BoardSnapshot,
+  resolvedWidgetName: string,
+): BoardWidgetPutResult {
+  return { ...cloneBoardSnapshot(snapshot), resolvedWidgetName };
+}
+
+function validatePluginContent(params: BoardWidgetMaterializedPutParams): void {
+  if (params.content.kind !== "plugin") {
+    return;
+  }
+  if (params.declared !== undefined) {
+    throw new BoardValidationError(
+      "invalid_operation",
+      "trusted plugin widgets do not accept sandbox capability declarations",
+    );
+  }
+  if (params.content.pluginKind === BOARD_REPORT_WIDGET_KIND) {
+    parseBoardReport(params.content.props);
+    return;
+  }
+  const propsBytes = Buffer.byteLength(JSON.stringify(params.content.props ?? {}), "utf8");
+  if (propsBytes > BOARD_WIDGET_PROPS_MAX_BYTES) {
+    throw new BoardValidationError(
+      "invalid_operation",
+      `board plugin widget props exceed ${BOARD_WIDGET_PROPS_MAX_BYTES} UTF-8 bytes`,
+    );
+  }
+  if (params.content.pluginKind === BOARD_WEBSITE_WIDGET_KIND) {
+    parseBoardWebsite(params.content.props);
+  }
+}
+
 export function createBoardWidgetPutSnapshot(
   prior: BoardSnapshot,
-  params: BoardWidgetPutParams,
+  params: BoardWidgetMaterializedPutParams,
+  context: {
+    grantScopeMatches: boolean;
+    grantedSha256?: string;
+    instanceId: string;
+  },
 ): BoardSnapshot {
+  validatePluginContent(params);
   if (
     params.content.kind === "html" &&
-    Buffer.byteLength(params.content.html, "utf8") > BOARD_MAX_WIDGET_HTML_BYTES
+    Buffer.byteLength(params.content.html, "utf8") > WIDGET_HTML_MAX_UTF8_BYTES
   ) {
     throw new BoardValidationError(
       "invalid_operation",
-      `board widget HTML exceeds ${BOARD_MAX_WIDGET_HTML_BYTES} UTF-8 bytes`,
+      `board widget HTML exceeds ${WIDGET_HTML_MAX_UTF8_BYTES} UTF-8 bytes`,
     );
   }
   let layout = normalizeBoardLayout(prior);
@@ -113,6 +240,18 @@ export function createBoardWidgetPutSnapshot(
     layout.tabs.push({ tabId: "main", title: "Main", position: 0, chatDock: "right" });
   }
   const existing = layout.widgets.find((widget) => widget.name === params.name);
+  if (
+    existing &&
+    (existing.contentOwner !== params.content.kind ||
+      (params.content.kind === "plugin" && existing.pluginKind !== params.content.pluginKind))
+  ) {
+    const incomingOwner =
+      params.content.kind === "plugin" ? params.content.pluginKind : params.content.kind;
+    throw new BoardValidationError(
+      "invalid_operation",
+      `board widget ${params.name} contains ${existing.pluginKind ?? existing.contentOwner} content; update it with the same content kind or remove it before replacing it with ${incomingOwner} content`,
+    );
+  }
   if (!existing && layout.widgets.length >= BOARD_MAX_WIDGETS) {
     throw new BoardValidationError(
       "invalid_operation",
@@ -125,12 +264,20 @@ export function createBoardWidgetPutSnapshot(
   }
   const size = BOARD_SIZE_PRESETS[(params.placement?.size ?? "md") as BoardSize];
   const widgetRevision = (existing?.revision ?? 0) + 1;
-  const declaredSummary = createBoardDeclaredSummary(params.declared);
-  // A grant follows new bytes only when every declared capability was already approved.
-  // Any widening must return to pending before the widget can be served.
+  const declared =
+    params.content.kind === "plugin" ? undefined : normalizeBoardWidgetDeclared(params.declared);
+  const declaredSummary = createBoardDeclaredSummary(declared);
+  const contentSha256 =
+    params.content.kind === "html"
+      ? createHash("sha256").update(params.content.html).digest("hex")
+      : undefined;
   const preservesGrant =
+    declared !== undefined &&
+    context.grantScopeMatches &&
+    (params.content.kind !== "mcp-app" || params.content.interactive) &&
     existing?.grantState === "granted" &&
-    (declaredSummary ?? []).every((entry) => existing.declaredSummary?.includes(entry));
+    (params.content.kind === "html" ? contentSha256 === context.grantedSha256 : true) &&
+    boardDeclarationIsSubset(declared, existing.declared);
   layout = insertBoardWidget(
     layout,
     {
@@ -142,22 +289,50 @@ export function createBoardWidgetPutSnapshot(
           ? { title: existing.title }
           : {}),
       contentKind: params.content.kind,
+      contentOwner: params.content.kind,
+      ...(params.presentation !== undefined
+        ? { presentation: params.presentation }
+        : existing?.presentation !== undefined
+          ? { presentation: existing.presentation }
+          : {}),
+      ...(params.heightMode !== undefined
+        ? { heightMode: params.heightMode }
+        : existing?.heightMode !== undefined
+          ? { heightMode: existing.heightMode }
+          : {}),
+      ...(params.content.kind === "plugin"
+        ? {
+            pluginKind: params.content.pluginKind,
+            ...(params.content.props !== undefined ? { props: params.content.props } : {}),
+          }
+        : {}),
       sizeW: params.placement?.size ? size.sizeW : (existing?.sizeW ?? size.sizeW),
       sizeH: params.placement?.size ? size.sizeH : (existing?.sizeH ?? size.sizeH),
       position: existing?.position ?? layout.widgets.length,
-      grantState: preservesGrant ? "granted" : declaredSummary ? "pending" : "none",
+      grantState:
+        params.content.kind === "plugin"
+          ? "none"
+          : preservesGrant
+            ? "granted"
+            : params.content.kind === "mcp-app" && !params.content.interactive
+              ? "none"
+              : declaredSummary || params.content.kind === "mcp-app"
+                ? "pending"
+                : "none",
       revision: widgetRevision,
+      instanceId:
+        params.content.kind === "plugin"
+          ? (existing?.instanceId ?? context.instanceId)
+          : context.instanceId,
       ...(declaredSummary ? { declaredSummary } : {}),
+      ...(declared ? { declared } : {}),
     },
     {
       tabId,
       ...(params.placement?.after ? { after: params.placement.after } : {}),
-      move: params.placement?.tabId !== undefined || params.placement?.after !== undefined,
+      move: tabId !== existing?.tabId || params.placement?.after !== undefined,
     },
   );
-  if (!declaredSummary) {
-    delete layout.widgets.find((widget) => widget.name === params.name)!.declaredSummary;
-  }
   return {
     sessionKey: params.sessionKey,
     revision: prior.revision + 1,
@@ -170,6 +345,7 @@ export function createBoardGrantSnapshot(
   name: string,
   decision: "granted" | "rejected",
   revision: number,
+  instanceId?: string,
 ): BoardSnapshot {
   const widget = current.widgets.find((candidate) => candidate.name === name);
   if (!widget) {
@@ -181,6 +357,9 @@ export function createBoardGrantSnapshot(
       `board widget revision changed: ${name} is revision ${widget.revision}, not ${revision}`,
     );
   }
+  if (widget.instanceId !== undefined && widget.instanceId !== instanceId) {
+    throw new BoardValidationError("conflict", `board widget instance changed: ${name}`);
+  }
   if (widget.grantState !== "pending") {
     throw new BoardValidationError(
       "invalid_operation",
@@ -191,89 +370,4 @@ export function createBoardGrantSnapshot(
   snapshot.widgets.find((candidate) => candidate.name === name)!.grantState = decision;
   snapshot.revision += 1;
   return snapshot;
-}
-
-export class InMemoryBoardStore implements BoardStore {
-  private readonly boards = new Map<string, StoredBoard>();
-
-  getSnapshot(sessionKey: string): BoardSnapshot {
-    return cloneBoardSnapshot(
-      this.boards.get(sessionKey)?.snapshot ?? emptyBoardSnapshot(sessionKey),
-    );
-  }
-
-  applyOps(sessionKey: string, ops: readonly BoardOp[]): BoardSnapshot {
-    const current = this.boards.get(sessionKey);
-    const snapshot = current?.snapshot ?? emptyBoardSnapshot(sessionKey);
-    if (ops.length === 0) {
-      return cloneBoardSnapshot(snapshot);
-    }
-    const layout = applyBoardOps(snapshot, ops);
-    const next: BoardSnapshot = {
-      sessionKey,
-      revision: snapshot.revision + 1,
-      ...layout,
-    };
-    const removedNames = new Set(next.widgets.map((widget) => widget.name));
-    const documents = new Map(
-      [...(current?.documents ?? [])].filter(([name]) => removedNames.has(name)),
-    );
-    if (next.tabs.length === 0 && next.widgets.length === 0) {
-      this.boards.delete(sessionKey);
-    } else {
-      this.boards.set(sessionKey, { snapshot: next, documents });
-    }
-    return cloneBoardSnapshot(next);
-  }
-
-  putWidget(params: BoardWidgetPutParams): BoardSnapshot {
-    const current = this.boards.get(params.sessionKey);
-    const prior = current?.snapshot ?? emptyBoardSnapshot(params.sessionKey);
-    const snapshot = createBoardWidgetPutSnapshot(prior, params);
-    const documents = new Map(current?.documents ?? []);
-    const widgetRevision = snapshot.widgets.find((widget) => widget.name === params.name)!.revision;
-    const widget = snapshot.widgets.find((candidate) => candidate.name === params.name)!;
-    documents.set(
-      params.name,
-      createBoardWidgetDocument(params.content, widgetRevision, widget.grantState),
-    );
-    this.boards.set(params.sessionKey, { snapshot, documents });
-    return cloneBoardSnapshot(snapshot);
-  }
-
-  grant(
-    sessionKey: string,
-    name: string,
-    decision: "granted" | "rejected",
-    revision: number,
-  ): BoardSnapshot {
-    const current = this.boards.get(sessionKey);
-    if (!current) {
-      throw new BoardValidationError("not_found", `board widget not found: ${name}`);
-    }
-    const snapshot = createBoardGrantSnapshot(current.snapshot, name, decision, revision);
-    const document = current.documents.get(name);
-    if (document && "html" in document) {
-      document.grantState = decision;
-    }
-    this.boards.set(sessionKey, { snapshot, documents: current.documents });
-    return cloneBoardSnapshot(snapshot);
-  }
-
-  readWidgetHtml(sessionKey: string, name: string): BoardWidgetDocument | undefined {
-    const document = this.boards.get(sessionKey)?.documents.get(name);
-    if (!document) {
-      return undefined;
-    }
-    return "html" in document
-      ? { ...document }
-      : { descriptor: { ...document.descriptor }, revision: document.revision };
-  }
-
-  listSessionsWithBoards(): string[] {
-    return [...this.boards]
-      .filter(([, board]) => board.snapshot.tabs.length > 0 || board.snapshot.widgets.length > 0)
-      .map(([sessionKey]) => sessionKey)
-      .toSorted();
-  }
 }

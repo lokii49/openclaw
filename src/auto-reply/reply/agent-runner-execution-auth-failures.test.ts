@@ -1,106 +1,72 @@
 import { describe, expect, it } from "vitest";
 import { OAuthRefreshFailureError } from "../../agents/auth-profiles/oauth-refresh-failure.js";
+import { CliCredentialRemovedError } from "../../agents/cli-runner/auth-profile-preparation-error.js";
 import { FailoverError } from "../../agents/failover-error.js";
-import { MissingProviderAuthError } from "../../agents/model-auth.js";
+import { MissingProviderAuthError, ProviderAuthError } from "../../agents/model-auth.js";
 import type { TemplateContext } from "../templating.js";
 import {
   setupAgentRunnerExecutionTestState,
-  getRunAgentTurnWithFallback,
-  createMockTypingSignaler,
+  getExecuteAgentTurnForTest,
+  createRunAgentTurnParams,
+  createCliFollowupRun,
   createFollowupRun,
   createMinimalRunAgentTurnParams,
+  createTestFallbackSummaryError,
 } from "./agent-runner-execution.test-support.js";
 
-const state = setupAgentRunnerExecutionTestState();
+const state = await setupAgentRunnerExecutionTestState();
 
-describe("runAgentTurnWithFallback: authentication failures", () => {
-  it("surfaces gateway reauth guidance for known OAuth refresh failures", async () => {
+const providerLoginPresentation = (command: string) => ({
+  blocks: [
+    {
+      type: "buttons",
+      buttons: [
+        {
+          label: "Sign in",
+          action: { type: "command", command },
+        },
+      ],
+    },
+  ],
+});
+const PROVIDER_LOGIN_PRESENTATION = providerLoginPresentation("/login openai");
+
+describe("executeAgentTurn: authentication failures", () => {
+  it.each([
+    ["direct", "anthropic:pasted", 'Saved account "anthropic:pasted"'],
+    ["group", "anthropic:pasted", "The selected account"],
+    [
+      "direct",
+      "personal:00000000-0000-0000-0000-000000000001:00000000-0000-0000-0000-000000000002",
+      "Selected personal account",
+    ],
+  ])("delivers removed-account recovery in %s channel replies", async (chatType, id, label) => {
+    const error = new CliCredentialRemovedError(id);
     state.runEmbeddedAgentMock.mockRejectedValueOnce(
-      new Error(
-        "OAuth token refresh failed for openai: refresh_token_reused. Please try again or re-authenticate.",
-      ),
+      new Error("private-wrapper", { cause: error }),
     );
-
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      commandBody: "hello",
-      followupRun: createFollowupRun(),
-      sessionCtx: {
-        Provider: "whatsapp",
-        MessageSid: "msg",
-      } as unknown as TemplateContext,
-      opts: {},
-      typingSignals: createMockTypingSignaler(),
-      blockReplyPipeline: null,
-      blockStreamingEnabled: false,
-      resolvedBlockStreamingBreak: "message_end",
-      applyReplyToMode: (payload) => payload,
-      shouldEmitToolResult: () => true,
-      shouldEmitToolOutput: () => false,
-      pendingToolTasks: new Set(),
-      resetSessionAfterRoleOrderingConflict: async () => false,
-      isHeartbeat: false,
-      sessionKey: "main",
-      getActiveSessionEntry: () => undefined,
-      resolvedVerboseLevel: "off",
+    state.isInternalMessageChannelMock.mockReturnValue(false);
+    const params = createMinimalRunAgentTurnParams();
+    params.sessionCtx = {
+      ...params.sessionCtx,
+      Provider: "discord",
+      Surface: "discord",
+      ChatType: chatType,
+    };
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    expect(await executeAgentTurn(params)).toMatchObject({
+      kind: "final",
+      payload: {
+        text: `⚠️ ${label} was removed. Select a connected account or sign in again under Models, then retry. OpenClaw did not submit this turn.`,
+        isError: true,
+      },
     });
-
-    expect(result.kind).toBe("final");
-    if (result.kind === "final") {
-      expect(result.payload.text).toBe(
-        "⚠️ Model login expired on the gateway for openai. Send `/login codex` from a private chat or Web UI session to pair a new Codex login, or re-auth with `openclaw models auth login --provider openai` in a terminal, then try again.",
-      );
+    if (id.startsWith("personal:")) {
+      expect(error.message).not.toContain(id);
     }
   });
 
-  it("surfaces gateway reauth guidance from typed OAuth refresh failures", async () => {
-    state.runEmbeddedAgentMock.mockRejectedValueOnce(
-      new OAuthRefreshFailureError({
-        provider: "openai",
-        profileId: "openai:user@example.com",
-        message: "invalid_grant",
-      }),
-    );
-
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
-
-    expect(result.kind).toBe("final");
-    if (result.kind === "final") {
-      expect(result.payload.text).toBe(
-        "⚠️ Model login expired on the gateway for openai. Send `/login codex` from a private chat or Web UI session to pair a new Codex login, or re-auth with `openclaw models auth login --provider openai --profile-id 'openai:user@example.com'` in a terminal, then try again.",
-      );
-    }
-  });
-
-  it("preserves OAuth profile guidance through failover wrappers", async () => {
-    const refreshError = new OAuthRefreshFailureError({
-      provider: "openai",
-      profileId: "openai:user@example.com",
-      message: "invalid_grant",
-    });
-    state.runEmbeddedAgentMock.mockRejectedValueOnce(
-      new FailoverError("OpenAI OAuth failed", {
-        reason: "auth",
-        provider: "openai",
-        model: "gpt-5.5",
-        profileId: "openai:user@example.com",
-        authProfileFailure: { allInCooldown: false },
-        status: 401,
-        cause: refreshError,
-      }),
-    );
-
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
-
-    expect(result.kind).toBe("final");
-    if (result.kind === "final") {
-      expect(result.payload.text).toContain("--profile-id 'openai:user@example.com'");
-    }
-  });
-
-  it("preserves OAuth profile guidance through fallback summaries", async () => {
+  it("keeps OAuth sign-in recovery through fallback summaries", async () => {
     const refreshError = new OAuthRefreshFailureError({
       provider: "openai",
       profileId: "openai:user@example.com",
@@ -115,9 +81,8 @@ describe("runAgentTurnWithFallback: authentication failures", () => {
       status: 401,
       cause: refreshError,
     });
-    const summaryError = new Error("All models failed", { cause: failoverError });
-    summaryError.name = "FallbackSummaryError";
-    Object.assign(summaryError, {
+    const summaryError = createTestFallbackSummaryError({
+      message: "All models failed",
       attempts: [
         {
           provider: "openai",
@@ -127,15 +92,19 @@ describe("runAgentTurnWithFallback: authentication failures", () => {
         },
       ],
       soonestCooldownExpiry: null,
+      cause: failoverError,
     });
     state.runEmbeddedAgentMock.mockRejectedValueOnce(summaryError);
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const result = await executeAgentTurn(createMinimalRunAgentTurnParams());
 
     expect(result.kind).toBe("final");
     if (result.kind === "final") {
-      expect(result.payload.text).toContain("--profile-id 'openai:user@example.com'");
+      expect(result.payload.text).toBe(
+        "⚠️ Your model provider needs a new login. Send /login openai from a private chat or the OpenClaw app.",
+      );
+      expect(result.payload.presentation).toEqual(PROVIDER_LOGIN_PRESENTATION);
     }
   });
 
@@ -148,8 +117,8 @@ describe("runAgentTurnWithFallback: authentication failures", () => {
       }),
     );
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback(
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const result = await executeAgentTurn(
       createMinimalRunAgentTurnParams({
         sessionCtx: {
           Provider: "whatsapp",
@@ -161,145 +130,114 @@ describe("runAgentTurnWithFallback: authentication failures", () => {
 
     expect(result.kind).toBe("final");
     if (result.kind === "final") {
-      expect(result.payload.text).toContain(
-        "openclaw models auth login --provider openai` in a terminal",
-      );
+      expect(result.payload.text).toContain("Send /login openai");
       expect(result.payload.text).not.toContain("user@example.com");
+      expect(result.payload.presentation).toEqual(PROVIDER_LOGIN_PRESENTATION);
     }
   });
 
-  it("keeps non-OpenAI OAuth refresh failures on provider-specific terminal guidance", async () => {
-    state.runEmbeddedAgentMock.mockRejectedValueOnce(
-      new OAuthRefreshFailureError({
-        provider: "anthropic",
-        message: "invalid_grant",
+  it.each([["xai", "/login xai"]])(
+    "keeps disabled %s OAuth profiles actionable on later turns",
+    async (provider, command) => {
+      state.runEmbeddedAgentMock.mockRejectedValueOnce(
+        new FailoverError("All OpenAI auth profiles are unavailable", {
+          reason: "auth_permanent",
+          provider,
+          model: "fixture-model",
+          authMode: "oauth",
+          authProfileFailure: { allInCooldown: true },
+        }),
+      );
+
+      const executeAgentTurn = await getExecuteAgentTurnForTest();
+      const result = await executeAgentTurn(createMinimalRunAgentTurnParams());
+
+      expect(result.kind).toBe("final");
+      if (result.kind === "final") {
+        expect(result.payload.text).toContain(command);
+        expect(result.payload.presentation).toEqual(providerLoginPresentation(command));
+      }
+    },
+  );
+
+  it.each([
+    {
+      label: "transient OpenAI refresh failures",
+      error: new OAuthRefreshFailureError({
+        provider: "openai",
+        message: "temporary upstream issue",
       }),
-    );
+    },
+  ])("does not offer provider login for $label", async ({ error }) => {
+    state.runEmbeddedAgentMock.mockRejectedValueOnce(error);
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
-
-    expect(result.kind).toBe("final");
-    if (result.kind === "final") {
-      expect(result.payload.text).toBe(
-        "⚠️ Model login expired on the gateway for anthropic. Re-auth with `openclaw models auth login --provider anthropic` in a terminal, then try again.",
-      );
-      expect(result.payload.text).not.toContain("/login codex");
-    }
-  });
-
-  it("surfaces claude-cli re-auth hint over generic provider auth copy for 401 OAuth expiry", async () => {
-    // When the claude subprocess emits a 401 "Failed to authenticate" because
-    // its OAuth token has expired, the error is wrapped as a FailoverError with
-    // reason:"auth" and status:401.  Without the ordering fix, this would be
-    // caught by classifyProviderRequestError before reaching classifyOAuthRefreshFailure,
-    // producing the generic "re-authenticate this provider" copy instead of the
-    // targeted claude-cli re-auth command.
-    state.runEmbeddedAgentMock.mockRejectedValueOnce(
-      new FailoverError(
-        "Provider claude-cli failed: Failed to authenticate. API Error: 401 Invalid authentication credentials",
-        {
-          reason: "auth",
-          provider: "claude-cli",
-          model: "claude-sonnet-4-20250514",
-          status: 401,
-        },
-      ),
-    );
-
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const result = await executeAgentTurn(createMinimalRunAgentTurnParams());
 
     expect(result.kind).toBe("final");
     if (result.kind === "final") {
-      expect(result.payload.text).toBe(
-        "⚠️ Model login expired on the gateway for claude-cli. Re-auth with `claude auth login && openclaw models auth login --provider anthropic --method cli` in a terminal, then try again.",
-      );
+      expect(result.payload.presentation).toBeUndefined();
     }
   });
 
-  it("surfaces claude-cli re-auth hint from structured provider metadata when the message omits claude-cli", async () => {
-    state.runEmbeddedAgentMock.mockRejectedValueOnce(
-      new FailoverError(
-        "Failed to authenticate. API Error: 401 Invalid authentication credentials",
-        {
-          reason: "auth",
-          provider: "claude-cli",
-          model: "claude-sonnet-4-20250514",
-          status: 401,
-        },
-      ),
-    );
-
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
-
-    expect(result.kind).toBe("final");
-    if (result.kind === "final") {
-      expect(result.payload.text).toBe(
-        "⚠️ Model login expired on the gateway for claude-cli. Re-auth with `claude auth login && openclaw models auth login --provider anthropic --method cli` in a terminal, then try again.",
-      );
-    }
-  });
-
-  it("surfaces the claude-cli re-auth hint when the CLI session is logged out", async () => {
-    state.runEmbeddedAgentMock.mockRejectedValueOnce(
-      new FailoverError("Not logged in · Please run /login", {
+  it("surfaces Agent SDK OAuth session expiry in Discord channels", async () => {
+    const error = new FailoverError(
+      "Failed to authenticate: OAuth session expired and could not be refreshed",
+      {
         reason: "auth",
         provider: "claude-cli",
-        model: "claude-sonnet-4-20250514",
+        model: "claude-opus-5",
         status: 401,
+        rawError: "Failed to authenticate: OAuth session expired and could not be refreshed",
+      },
+    );
+    state.runEmbeddedAgentMock.mockRejectedValueOnce(error);
+
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const result = await executeAgentTurn(
+      createMinimalRunAgentTurnParams({
+        sessionCtx: {
+          Provider: "discord",
+          Surface: "discord",
+          ChatType: "channel",
+          MessageSid: "msg",
+        } as unknown as TemplateContext,
       }),
     );
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
-
     expect(result.kind).toBe("final");
     if (result.kind === "final") {
       expect(result.payload.text).toBe(
-        "⚠️ Model login expired on the gateway for claude-cli. Re-auth with `claude auth login && openclaw models auth login --provider anthropic --method cli` in a terminal, then try again.",
+        "⚠️ Your model provider needs a new login. Send /login from a private chat or the OpenClaw app.",
       );
+      expect(result.payload.presentation).toEqual(providerLoginPresentation("/login"));
     }
   });
 
-  it("surfaces direct provider auth guidance for missing API keys", async () => {
-    state.runEmbeddedAgentMock.mockRejectedValueOnce(
-      new Error(
-        'No API key found for provider "openai". You are authenticated with OpenAI Codex OAuth; OpenAI agent model runs use openai/gpt-* through the Codex runtime. Set OPENAI_API_KEY only for direct OpenAI API-key surfaces. | No API key found for provider "openai". You are authenticated with OpenAI Codex OAuth; OpenAI agent model runs use openai/gpt-* through the Codex runtime. Set OPENAI_API_KEY only for direct OpenAI API-key surfaces.',
-      ),
+  it("settles an expired Claude login with a sign-in title and Models action in webchat", async () => {
+    const diagnostic = "Failed to authenticate: OAuth session expired and could not be refreshed";
+    const followupRun = createCliFollowupRun("claude-cli", "claude-sonnet-4-6");
+    followupRun.run.messageProvider = "webchat";
+    state.isInternalMessageChannelMock.mockImplementation((channel) => channel === "webchat");
+    state.runCliAgentMock.mockRejectedValueOnce(
+      new FailoverError(diagnostic, { provider: "claude-cli", reason: "auth", status: 401 }),
     );
-
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      commandBody: "hello",
-      followupRun: createFollowupRun(),
-      sessionCtx: {
-        Provider: "whatsapp",
-        MessageSid: "msg",
-      } as unknown as TemplateContext,
-      opts: {},
-      typingSignals: createMockTypingSignaler(),
-      blockReplyPipeline: null,
-      blockStreamingEnabled: false,
-      resolvedBlockStreamingBreak: "message_end",
-      applyReplyToMode: (payload) => payload,
-      shouldEmitToolResult: () => true,
-      shouldEmitToolOutput: () => false,
-      pendingToolTasks: new Set(),
-      resetSessionAfterRoleOrderingConflict: async () => false,
-      isHeartbeat: false,
-      sessionKey: "main",
-      getActiveSessionEntry: () => undefined,
-      resolvedVerboseLevel: "off",
-    });
-
-    expect(result.kind).toBe("final");
-    if (result.kind === "final") {
-      expect(result.payload.text).toBe(
-        "⚠️ Missing API key for OpenAI on the gateway. Use `openai/gpt-5.6-sol` with the OpenAI OAuth profile, or set `OPENAI_API_KEY` for direct OpenAI API-key runs.",
-      );
-    }
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const result = await executeAgentTurn(createMinimalRunAgentTurnParams({ followupRun }));
+    const title = "Claude needs you to sign in again before it can reply.";
+    expect(result).toMatchObject({ kind: "final", payload: { isError: true, text: title } });
+    const { emitAgentEvent } = await import("../../infra/agent-events.js");
+    expect(emitAgentEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stream: "lifecycle",
+        data: expect.objectContaining({
+          phase: "error",
+          errorNotice: title,
+          summaryAsTitle: true,
+          errorObservation: { provider: "anthropic", failoverReason: "auth" },
+        }),
+      }),
+    );
   });
 
   it("surfaces typed missing API-key auth guidance without parsing the message", async () => {
@@ -310,13 +248,13 @@ describe("runAgentTurnWithFallback: authentication failures", () => {
       }),
     );
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const result = await executeAgentTurn(createMinimalRunAgentTurnParams());
 
     expect(result.kind).toBe("final");
     if (result.kind === "final") {
       expect(result.payload.text).toBe(
-        '⚠️ Missing API key for provider "openai". Run `openclaw doctor --fix` to repair stale OpenAI model/session routes, restart the gateway if doctor asks, then try again. If doctor has nothing to repair or the error persists, re-auth with `openclaw models auth login --provider openai` or run `openclaw configure`.',
+        "⚠️ Couldn't connect to OpenAI. Run `openclaw doctor --fix`, then try again. If it still fails, open Models in the OpenClaw app or run `openclaw configure`.",
       );
     }
   });
@@ -332,129 +270,103 @@ describe("runAgentTurnWithFallback: authentication failures", () => {
       }),
     );
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const result = await executeAgentTurn(createMinimalRunAgentTurnParams());
 
     expect(result.kind).toBe("final");
     if (result.kind === "final") {
-      expect(result.payload.text).toContain("Couldn't sign in to openai.");
-      expect(result.payload.text).toContain("openclaw configure");
-      expect(result.payload.text).toContain("(invalid_grant)");
+      expect(result.payload.text).toContain("Couldn't sign in to OpenAI.");
+      expect(result.payload.text).toContain("Open Models in the OpenClaw app to sign in again");
+      expect(result.payload.text).not.toMatch(/openclaw (configure|models)/u);
+      expect(result.payload.text).not.toContain("invalid_grant");
       expect(result.payload.text).not.toContain("Auth profile failover exhausted");
     }
   });
 
-  it("does not suggest re-authentication for typed format failures", async () => {
+  it("reports a rate-limited saved login without offering to sign in again", async () => {
     state.runEmbeddedAgentMock.mockRejectedValueOnce(
-      new FailoverError("Format failover exhausted for provider openai", {
-        reason: "format",
-        provider: "openai",
+      new FailoverError("Auth profile failover exhausted", {
+        reason: "rate_limit",
+        provider: "claude-cli",
         authProfileFailure: { allInCooldown: true },
-        cause: new Error("messages must alternate roles"),
       }),
     );
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const result = await executeAgentTurn(createMinimalRunAgentTurnParams());
 
     expect(result.kind).toBe("final");
     if (result.kind === "final") {
-      expect(result.payload.text).toContain("Couldn't reach openai");
-      expect(result.payload.text).toContain("messages must alternate roles");
-      expect(result.payload.text).not.toContain("models auth login");
-      expect(result.payload.text).not.toContain("openclaw configure");
+      expect(result.payload.isError).toBe(true);
+      expect(result.payload.text).toBe(
+        "Claude CLI is limiting requests. Wait a moment and try again.",
+      );
+      expect(result.payload.presentation).toBeUndefined();
     }
   });
 
-  it("points stale openai missing-key failures at doctor repair with re-auth fallback", async () => {
+  it("renders bounded recovery when the selected auth profile is unavailable", async () => {
+    state.isInternalMessageChannelMock.mockReturnValue(true);
     state.runEmbeddedAgentMock.mockRejectedValueOnce(
-      new Error('No API key found for provider "openai".'),
+      new FailoverError('Codex app-server auth profile "openai:private" was not found', {
+        reason: "auth",
+        provider: "openai",
+        status: 401,
+        code: "selected_auth_profile_unavailable",
+        authProfileFailure: { allInCooldown: false },
+        cause: new Error("arbitrary plugin detail for openai:private"),
+      }),
     );
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const result = await executeAgentTurn(createMinimalRunAgentTurnParams());
 
     expect(result.kind).toBe("final");
     if (result.kind === "final") {
       expect(result.payload.text).toBe(
-        '⚠️ Missing API key for provider "openai". Run `openclaw doctor --fix` to repair stale OpenAI model/session routes, restart the gateway if doctor asks, then try again. If doctor has nothing to repair or the error persists, re-auth with `openclaw models auth login --provider openai` or run `openclaw configure`.',
+        "This saved login isn't available. Choose another login under Models in the OpenClaw app or run `openclaw configure`.",
       );
+      expect(result.payload.text).not.toContain("openai:private");
+      expect(result.payload.text).not.toContain("arbitrary plugin detail");
+      expect(result.payload.text).not.toContain("/login");
+      expect(result.payload.presentation).toBeUndefined();
     }
   });
 
   it("falls back to a generic provider message for unsafe missing-key provider ids", async () => {
     state.runEmbeddedAgentMock.mockRejectedValueOnce(
-      new Error('No API key found for provider "openai`\nrm -rf /".'),
+      new ProviderAuthError(
+        "missing-provider-auth",
+        "openai`\nrm -rf /",
+        'No API key found for provider "openai`\nrm -rf /".',
+      ),
     );
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      commandBody: "hello",
-      followupRun: createFollowupRun(),
-      sessionCtx: {
-        Provider: "whatsapp",
-        MessageSid: "msg",
-      } as unknown as TemplateContext,
-      opts: {},
-      typingSignals: createMockTypingSignaler(),
-      blockReplyPipeline: null,
-      blockStreamingEnabled: false,
-      resolvedBlockStreamingBreak: "message_end",
-      applyReplyToMode: (payload) => payload,
-      shouldEmitToolResult: () => true,
-      shouldEmitToolOutput: () => false,
-      pendingToolTasks: new Set(),
-      resetSessionAfterRoleOrderingConflict: async () => false,
-      isHeartbeat: false,
-      sessionKey: "main",
-      getActiveSessionEntry: () => undefined,
-      resolvedVerboseLevel: "off",
-    });
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const result = await executeAgentTurn(createRunAgentTurnParams(createFollowupRun()));
 
     expect(result.kind).toBe("final");
     if (result.kind === "final") {
       expect(result.payload.text).toBe(
-        "⚠️ Missing API key for the selected provider on the gateway. Configure provider auth, then try again.",
+        "⚠️ This AI service isn't set up yet. Sign in under Models in the OpenClaw app or run `openclaw configure`.",
       );
     }
   });
 
-  it("falls back to a generic reauth command when the provider in the OAuth error is unsafe", async () => {
+  it("falls back to a bare /login when the provider in the OAuth error is unsafe", async () => {
     state.runEmbeddedAgentMock.mockRejectedValueOnce(
-      new Error(
-        "OAuth token refresh failed for openai`\nrm -rf /: invalid_grant. Please try again or re-authenticate.",
-      ),
+      new OAuthRefreshFailureError({ provider: "openai`\nrm -rf /", message: "invalid_grant" }),
     );
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      commandBody: "hello",
-      followupRun: createFollowupRun(),
-      sessionCtx: {
-        Provider: "whatsapp",
-        MessageSid: "msg",
-      } as unknown as TemplateContext,
-      opts: {},
-      typingSignals: createMockTypingSignaler(),
-      blockReplyPipeline: null,
-      blockStreamingEnabled: false,
-      resolvedBlockStreamingBreak: "message_end",
-      applyReplyToMode: (payload) => payload,
-      shouldEmitToolResult: () => true,
-      shouldEmitToolOutput: () => false,
-      pendingToolTasks: new Set(),
-      resetSessionAfterRoleOrderingConflict: async () => false,
-      isHeartbeat: false,
-      sessionKey: "main",
-      getActiveSessionEntry: () => undefined,
-      resolvedVerboseLevel: "off",
-    });
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const result = await executeAgentTurn(createRunAgentTurnParams(createFollowupRun()));
 
     expect(result.kind).toBe("final");
     if (result.kind === "final") {
       expect(result.payload.text).toBe(
-        "⚠️ Model login expired on the gateway. Re-auth with `openclaw models auth login` in a terminal, then try again.",
+        "⚠️ Your model provider needs a new login. Send /login from a private chat or the OpenClaw app.",
       );
+      expect(result.payload.presentation).toEqual(providerLoginPresentation("/login"));
     }
   });
 });

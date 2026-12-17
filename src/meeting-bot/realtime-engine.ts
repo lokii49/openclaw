@@ -1,29 +1,14 @@
-// Shared meeting bot realtime engines own provider and audio-transport orchestration.
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import type { PluginRuntime, RuntimeLogger } from "../plugins/runtime/types.js";
-import type {
-  RealtimeTranscriptionProviderPlugin,
-  RealtimeVoiceProviderPlugin,
-} from "../plugins/types.js";
-import {
-  getRealtimeTranscriptionProvider,
-  listRealtimeTranscriptionProviders,
-} from "../realtime-transcription/provider-registry.js";
-import type { RealtimeTranscriptionProviderConfig } from "../realtime-transcription/provider-types.js";
-import { resolveConfiguredRealtimeVoiceProvider } from "../talk/provider-resolver.js";
-import type {
-  RealtimeVoiceProviderConfig,
-  RealtimeVoiceTool,
-  RealtimeVoiceToolCallEvent,
-} from "../talk/provider-types.js";
-import {
-  createRealtimeVoiceSessionHarness,
-  type RealtimeVoiceSessionHarness,
-} from "../talk/realtime-session-harness.js";
+import type { RealtimeVoiceProviderPlugin } from "../plugins/types.js";
+import type { RealtimeVoiceAgentConsultToolPolicy } from "../talk/agent-consult-tool.js";
+import { isRealtimeVoiceAudioAudible } from "../talk/audio-energy.js";
+import type { RealtimeVoiceTool, RealtimeVoiceToolCallEvent } from "../talk/provider-types.js";
+import type { RealtimeVoiceSessionHarness } from "../talk/realtime-session-harness.js";
+import { resolveRealtimeVoiceBargeIn } from "../talk/realtime-session-policy.js";
 import type { RealtimeVoiceBridgeSession } from "../talk/session-runtime.js";
 import type { TalkEventInput } from "../talk/talk-events.js";
-import { truncateUtf16Safe } from "../utils.js";
 import {
   resolveMeetingRealtimeAudioFormat,
   type MeetingRealtimeAudioFormat,
@@ -32,9 +17,20 @@ import type {
   MeetingRealtimeAudioTransport,
   MeetingRealtimeAudioTransportHealth,
 } from "./realtime-audio-transport.js";
+import {
+  buildMeetingSpeakExactUserMessage,
+  createMeetingRealtimeHarness,
+  formatMeetingRealtimeVoiceModelLog,
+  meetingOutputBytesPerMs,
+  resolveMeetingRealtimeProvider,
+} from "./realtime-engine-support.js";
+import {
+  createMeetingRealtimeOutputOwner,
+  createMeetingRealtimeOutputQueue,
+} from "./realtime-output-owner.js";
+import { createMeetingRealtimeToolContinuity } from "./realtime-tool-continuity.js";
 
 export type MeetingRuntimePlatform = {
-  /** Adapter-owned identity keeps platform names and log prefixes out of core. */
   displayName: string;
   logScope: string;
   sessionIdPrefix: string;
@@ -44,12 +40,14 @@ export type MeetingRealtimeEngineConfig = {
   chrome: { audioFormat: MeetingRealtimeAudioFormat };
   realtime: {
     strategy: string;
+    agentId?: string;
     provider?: string;
     transcriptionProvider?: string;
     voiceProvider?: string;
     model?: string;
     instructions?: string;
     introMessage?: string;
+    toolPolicy?: RealtimeVoiceAgentConsultToolPolicy;
     providers: Record<string, Record<string, unknown>>;
   };
 };
@@ -59,6 +57,7 @@ export type MeetingAgentConsultParams = {
   requesterSessionKey?: string;
   args: unknown;
   transcript: Array<{ role: "user" | "assistant"; text: string }>;
+  abortSignal?: AbortSignal;
 };
 
 export type MeetingRealtimeToolCallParams = {
@@ -87,192 +86,6 @@ export type MeetingRealtimeAudioEngineHandle = {
   stop: () => Promise<void>;
 };
 
-type ResolvedRealtimeProvider = {
-  provider: RealtimeVoiceProviderPlugin;
-  providerConfig: RealtimeVoiceProviderConfig;
-};
-
-type ResolvedRealtimeTranscriptionProvider = {
-  provider: RealtimeTranscriptionProviderPlugin;
-  providerConfig: RealtimeTranscriptionProviderConfig;
-};
-
-export const MEETING_AGENT_TRANSCRIPT_DEBOUNCE_MS = 900;
-// Playback duration plus a tail blocks live loopback; transcript lookback catches delayed echo.
-export const MEETING_OUTPUT_ECHO_SUPPRESSION_TAIL_MS = 3_000;
-export const MEETING_TRANSCRIPT_ECHO_LOOKBACK_MS = 45_000;
-
-export function meetingOutputBytesPerMs(audioFormat: MeetingRealtimeAudioFormat): number {
-  return audioFormat === "g711-ulaw-8khz" ? 8 : 48;
-}
-
-function resolveMeetingRealtimeProvider(params: {
-  config: MeetingRealtimeEngineConfig;
-  fullConfig: OpenClawConfig;
-  providers?: RealtimeVoiceProviderPlugin[];
-}): ResolvedRealtimeProvider {
-  const providerId = params.config.realtime.voiceProvider ?? params.config.realtime.provider;
-  return resolveConfiguredRealtimeVoiceProvider({
-    configuredProviderId: providerId,
-    providerConfigs: params.config.realtime.providers,
-    cfg: params.fullConfig,
-    providers: params.providers,
-    defaultModel: params.config.realtime.model,
-    noRegisteredProviderMessage: "No configured realtime voice provider registered",
-  });
-}
-
-export function resolveMeetingRealtimeTranscriptionProvider(params: {
-  config: MeetingRealtimeEngineConfig;
-  fullConfig: OpenClawConfig;
-  providers?: RealtimeTranscriptionProviderPlugin[];
-}): ResolvedRealtimeTranscriptionProvider {
-  const providers = params.providers ?? listRealtimeTranscriptionProviders(params.fullConfig);
-  if (providers.length === 0) {
-    throw new Error("No configured realtime transcription provider registered");
-  }
-  const providerId =
-    params.config.realtime.transcriptionProvider ?? params.config.realtime.provider;
-  const configuredProvider = providerId
-    ? (params.providers?.find(
-        (entry) => entry.id === providerId || entry.aliases?.includes(providerId),
-      ) ?? getRealtimeTranscriptionProvider(providerId, params.fullConfig))
-    : undefined;
-  const provider = configuredProvider ?? providers[0];
-  if (!provider) {
-    throw new Error("No configured realtime transcription provider registered");
-  }
-  const rawConfig = providerId
-    ? (params.config.realtime.providers[providerId] ??
-      params.config.realtime.providers[provider.id] ??
-      {})
-    : (params.config.realtime.providers[provider.id] ?? {});
-  const providerConfig = provider.resolveConfig
-    ? provider.resolveConfig({ cfg: params.fullConfig, rawConfig })
-    : rawConfig;
-  if (!provider.isConfigured({ cfg: params.fullConfig, providerConfig })) {
-    throw new Error(`Realtime transcription provider "${provider.id}" is not configured`);
-  }
-  return { provider, providerConfig };
-}
-
-function buildMeetingSpeakExactUserMessage(text: string): string {
-  return [
-    "Speak this exact OpenClaw answer to the meeting, without adding, removing, or rephrasing words.",
-    `Answer: ${JSON.stringify(text)}`,
-  ].join("\n");
-}
-
-function readLogString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-function formatLogValue(value: string | undefined): string {
-  const normalized = value ? truncateUtf16Safe(value.replace(/\s+/g, "_"), 180) : undefined;
-  return normalized || "unknown";
-}
-
-function resolveProviderModelForLog(params: {
-  provider: { defaultModel?: string };
-  providerConfig: RealtimeVoiceProviderConfig | RealtimeTranscriptionProviderConfig;
-  fallbackModel?: string;
-}): string {
-  return (
-    readLogString(params.providerConfig.model) ??
-    readLogString(params.providerConfig.modelId) ??
-    readLogString(params.fallbackModel) ??
-    readLogString(params.provider.defaultModel) ??
-    "provider-default"
-  );
-}
-
-function formatMeetingRealtimeVoiceModelLog(params: {
-  logScope: string;
-  strategy: string;
-  provider: RealtimeVoiceProviderPlugin;
-  providerConfig: RealtimeVoiceProviderConfig;
-  fallbackModel?: string;
-  audioFormat: MeetingRealtimeAudioFormat;
-}): string {
-  return [
-    `${params.logScope} realtime voice bridge starting: strategy=${formatLogValue(params.strategy)}`,
-    `provider=${formatLogValue(params.provider.id)}`,
-    `model=${formatLogValue(
-      resolveProviderModelForLog({
-        provider: params.provider,
-        providerConfig: params.providerConfig,
-        fallbackModel: params.fallbackModel,
-      }),
-    )}`,
-    `audioFormat=${formatLogValue(params.audioFormat)}`,
-  ].join(" ");
-}
-
-export function formatMeetingAgentAudioModelLog(params: {
-  logScope: string;
-  provider: RealtimeTranscriptionProviderPlugin;
-  providerConfig: RealtimeTranscriptionProviderConfig;
-  audioFormat: MeetingRealtimeAudioFormat;
-}): string {
-  return [
-    `${params.logScope} agent audio bridge starting: transcriptionProvider=${formatLogValue(
-      params.provider.id,
-    )}`,
-    `transcriptionModel=${formatLogValue(
-      resolveProviderModelForLog({
-        provider: params.provider,
-        providerConfig: params.providerConfig,
-      }),
-    )}`,
-    "tts=telephony",
-    `audioFormat=${formatLogValue(params.audioFormat)}`,
-  ].join(" ");
-}
-
-type MeetingTtsResultLogFields = {
-  provider?: string;
-  providerModel?: string;
-  providerVoice?: string;
-  outputFormat?: string;
-  sampleRate?: number;
-  fallbackFrom?: string;
-};
-
-export function formatMeetingAgentTtsResultLog(
-  logScope: string,
-  prefix: string,
-  result: MeetingTtsResultLogFields,
-): string {
-  return [
-    `${logScope} ${prefix} TTS: provider=${formatLogValue(result.provider)}`,
-    `model=${formatLogValue(result.providerModel)}`,
-    `voice=${formatLogValue(result.providerVoice)}`,
-    `outputFormat=${formatLogValue(result.outputFormat)}`,
-    `sampleRate=${result.sampleRate ?? "unknown"}`,
-    ...(result.fallbackFrom ? [`fallbackFrom=${formatLogValue(result.fallbackFrom)}`] : []),
-  ].join(" ");
-}
-
-export function formatMeetingTranscriptSummaryLog(
-  logScope: string,
-  prefix: string,
-  text: string,
-): string {
-  return `${logScope} ${prefix}: chars=${text.length}`;
-}
-
-export function normalizeMeetingTtsPromptText(text: string | undefined): string | undefined {
-  const trimmed = text?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  const sayExactly = trimmed.match(/^say exactly:\s*(?<text>.+)$/is)?.groups?.text?.trim();
-  if (sayExactly) {
-    return sayExactly.replace(/^["']|["']$/g, "").trim() || trimmed;
-  }
-  return trimmed;
-}
-
 export async function startMeetingRealtimeEngine(params: {
   config: MeetingRealtimeEngineConfig;
   fullConfig: OpenClawConfig;
@@ -295,30 +108,69 @@ export async function startMeetingRealtimeEngine(params: {
   let bridgeClosed = false;
   let transportStopped = false;
   let transportDisposed = false;
-  // Not const: the synchronous onFatal replay can run stop() (and its bridge?.close())
-  // before createBridge() below executes; a later `const` would throw at that read.
-  let bridge: RealtimeVoiceBridgeSession | undefined = undefined;
+  let bridge: RealtimeVoiceBridgeSession | undefined;
   let realtimeReady = false;
-  let lastClearAt: string | undefined;
-  let clearCount = 0;
+  let outputGenerationActive = false;
+  let continuityResetActive = false;
+  const outputOwner = createMeetingRealtimeOutputOwner();
+  const toolContinuity = createMeetingRealtimeToolContinuity(params.handleToolCall);
   const realtimeLogScope = params.logPrefix ? `${params.logPrefix} realtime` : "realtime";
+  const audioFormat = resolveMeetingRealtimeAudioFormat(params.config.chrome.audioFormat);
+  const outputQueue = createMeetingRealtimeOutputQueue({
+    transport: params.transport,
+    bytesPerMs: meetingOutputBytesPerMs(params.config.chrome.audioFormat),
+    onFailure: (source, error) => {
+      params.logger.warn(
+        `${params.platform.logScope} ${realtimeLogScope} ${source} failed: ${formatErrorMessage(error)}`,
+      );
+      stopAfterFailure(source);
+    },
+    onStall: () => handleOutputBackpressure(),
+  });
 
-  const stop = async () => {
-    stopped = true;
+  const sendInputAudio = (audio: Buffer) => {
+    if (harness.recordInputAudio(audio)) {
+      bridge?.sendAudio(audio);
+    }
+  };
+
+  const stop = async (drainInput = true) => {
+    if (!stopped) {
+      stopped = true;
+      outputOwner.reset();
+      outputQueue.stop();
+      outputGenerationActive = false;
+      toolContinuity.reset("meeting realtime stopped");
+      harness.talkback?.close();
+      harness.forcedConsults.clear();
+    }
     if (stopPromise) {
       await stopPromise;
       return;
     }
     const cleanup = Promise.resolve().then(async () => {
       if (!bridgeClosed) {
-        bridgeClosed = true;
-        harness.close();
+        if (drainInput) {
+          try {
+            const tail = params.transport.drainInput?.();
+            if (tail?.length) {
+              sendInputAudio(tail);
+            }
+          } catch (error) {
+            params.logger.warn(
+              `${params.platform.logScope} ${realtimeLogScope} input drain failed: ${formatErrorMessage(error)}`,
+            );
+          }
+        }
         try {
-          bridge?.close();
+          await bridge?.close();
         } catch (error) {
           params.logger.debug?.(
             `${params.platform.logScope} ${realtimeLogScope}${params.logPrefix ? "" : " voice"} bridge close ignored: ${formatErrorMessage(error)}`,
           );
+        } finally {
+          bridgeClosed = true;
+          harness.close();
         }
       }
       let cleanupError: unknown;
@@ -354,35 +206,62 @@ export async function startMeetingRealtimeEngine(params: {
     }
   };
   const stopAfterFailure = (source: string) => {
-    void stop().catch((error: unknown) => {
+    void stop(false).catch((error: unknown) => {
       params.logger.warn(
         `${params.platform.logScope} ${realtimeLogScope} ${source} cleanup failed: ${formatErrorMessage(error)}`,
       );
     });
   };
-  const clearOutputPlayback = () => {
-    if (stopped) {
+  const invalidateOutputPlayback = (): void => {
+    outputQueue.invalidate();
+    outputGenerationActive = false;
+  };
+  const invalidateAndClearOutputPlayback = (): void => {
+    blockOutput();
+    outputQueue.clear();
+  };
+
+  const blockOutput = (): { blocked: boolean; token: symbol } => {
+    const result = outputOwner.block();
+    invalidateOutputPlayback();
+    return result;
+  };
+
+  const handleOutputBackpressure = () => {
+    const { pendingBytes, pendingFrames } = outputQueue.pending();
+    const block = bridge?.bridge.outputAudioMode === "continuous" ? undefined : blockOutput();
+    if (block && !block.blocked) {
       return;
     }
-    clearCount += 1;
-    lastClearAt = new Date().toISOString();
-    void params.transport.clearOutput().catch((error: unknown) => {
-      params.logger.warn(
-        `${params.platform.logScope} ${params.logPrefix ? `${params.logPrefix} audio clear` : "audio output clear"} failed: ${formatErrorMessage(error)}`,
-      );
-      stopAfterFailure("audio output clear");
+    params.logger.warn(
+      `${params.platform.logScope} ${realtimeLogScope} audio output backpressured: pendingBytes=${pendingBytes} pendingFrames=${pendingFrames}`,
+    );
+    if (!block) {
+      invalidateOutputPlayback();
+    }
+    harness.flushOutput(outputQueue.clear);
+    harness.finishOutputAudio("output-backpressure");
+    if (!block) {
+      return;
+    }
+    queueMicrotask(() => {
+      if (stopped || !outputOwner.isBlockedBy(block.token)) {
+        return;
+      }
+      harness.handleBargeIn({ audioPlaybackActive: true, force: true }, () => {});
     });
   };
-  const writeOutputAudio = (audio: Buffer) => {
-    void params.transport.writeOutput(audio).catch((error: unknown) => {
-      params.logger.warn(
-        `${params.platform.logScope} ${params.logPrefix ? `${params.logPrefix} audio output` : "audio output"} failed: ${formatErrorMessage(error)}`,
-      );
-      stopAfterFailure("audio output");
-    });
-  };
+
   const startHumanBargeInMonitor = () => {
-    if (!params.transport.startBargeInMonitor) {
+    if (
+      !params.transport.startBargeInMonitor ||
+      !resolveRealtimeVoiceBargeIn({
+        configuredBargeIn: undefined,
+        interruptResponseOnInputAudio: undefined,
+        capabilities: resolved.capabilities,
+        outputAudioMode: bridge?.bridge.outputAudioMode,
+      })
+    ) {
       return;
     }
     params.transport.startBargeInMonitor(() => {
@@ -395,12 +274,12 @@ export async function startMeetingRealtimeEngine(params: {
       if (!playbackActive && (lastOutputAudioAt === undefined || now - lastOutputAudioAt > 1_000)) {
         return false;
       }
-      harness.handleBargeIn({ audioPlaybackActive: true }, clearOutputPlayback);
+      harness.handleBargeIn({ audioPlaybackActive: true }, invalidateAndClearOutputPlayback);
       return true;
     });
   };
 
-  const resolved = resolveMeetingRealtimeProvider({
+  const resolved = await resolveMeetingRealtimeProvider({
     config: params.config,
     fullConfig: params.fullConfig,
     providers: params.providers,
@@ -424,16 +303,17 @@ export async function startMeetingRealtimeEngine(params: {
     : { meetingSessionId: params.meetingSessionId };
   const reasonTalkPayload = (reason: string) =>
     params.talkContext ? { bridgeId: params.talkContext.bridgeId, reason } : { reason };
-  // The closures above only run after harness creation; they capture this later `const`.
-  // Annotated because the consult closure references harness inside its own initializer.
-  const harness: RealtimeVoiceSessionHarness = createRealtimeVoiceSessionHarness({
+  const harness = createMeetingRealtimeHarness(params, {
     talk: {
       sessionId:
         params.talkSessionId ??
         `${params.platform.sessionIdPrefix}:${params.meetingSessionId}:command-realtime`,
       mode: "realtime",
       transport: "gateway-relay",
-      brain: strategy === "bidi" ? "direct-tools" : "agent-consult",
+      brain:
+        strategy === "bidi" && !resolved.capabilities?.handlesAgentConsult
+          ? "direct-tools"
+          : "agent-consult",
       provider: resolved.provider.id,
     },
     talkPayloads: {
@@ -444,27 +324,9 @@ export async function startMeetingRealtimeEngine(params: {
       outputAudioDelta: (audio) => ({ byteLength: audio.byteLength }),
       outputAudioDone: reasonTalkPayload,
     },
-    echoSuppression: {
-      bytesPerMs: meetingOutputBytesPerMs(params.config.chrome.audioFormat),
-      tailMs: MEETING_OUTPUT_ECHO_SUPPRESSION_TAIL_MS,
-      transcriptLookbackMs: MEETING_TRANSCRIPT_ECHO_LOOKBACK_MS,
-    },
-    talkback: {
-      debounceMs: MEETING_AGENT_TRANSCRIPT_DEBOUNCE_MS,
-      logger: params.logger,
-      logPrefix: `${params.platform.logScope} ${realtimeLogScope} agent`,
-      responseStyle: "Brief, natural spoken answer for a live meeting.",
-      fallbackText: "I hit an error while checking that. Please try again.",
-      consult: ({ question, responseStyle }) =>
-        params.consultAgent({
-          meetingSessionId: params.meetingSessionId,
-          requesterSessionKey: params.requesterSessionKey,
-          args: { question, responseStyle },
-          transcript: harness.transcript,
-        }),
-      deliver: (text) => {
-        bridge?.sendUserMessage(buildMeetingSpeakExactUserMessage(text));
-      },
+    logPrefix: `${params.platform.logScope} ${realtimeLogScope} agent`,
+    deliver: (text) => {
+      bridge?.sendUserMessage(buildMeetingSpeakExactUserMessage(text));
     },
   });
   harness.emit({
@@ -476,34 +338,93 @@ export async function startMeetingRealtimeEngine(params: {
   params.transport.onFatal(() => {
     stopAfterFailure("audio transport");
   });
-  // onFatal replays a pre-registration failure synchronously; abort before creating a
-  // voice bridge that the already-completed stop() could never close.
   if (stopped) {
     throw new Error(
       `${params.platform.displayName} audio transport failed before realtime provider setup`,
     );
   }
   try {
+    const requireIsolatedInput = () => {
+      if (!params.transport.inputAudioIsolated) {
+        throw new Error(
+          `${params.platform.displayName} native live voice requires isolated meeting audio input. Remove chrome.audioInputCommand to use managed browser capture, which must be available before connecting.`,
+        );
+      }
+    };
+    if (
+      resolved.capabilities?.handlesInputAudioBargeIn === true &&
+      resolved.capabilities.supportsBargeIn === false
+    ) {
+      requireIsolatedInput();
+    }
     bridge = harness.createBridge({
       provider: resolved.provider,
+      capabilities: resolved.capabilities,
       cfg: params.fullConfig,
+      agentId: params.config.realtime.agentId,
       providerConfig: resolved.providerConfig,
-      audioFormat: resolveMeetingRealtimeAudioFormat(params.config.chrome.audioFormat),
+      audioFormat,
       instructions: params.config.realtime.instructions,
       initialGreetingInstructions: params.config.realtime.introMessage,
       autoRespondToAudio: strategy === "bidi",
       triggerGreetingOnReady: false,
       markStrategy: "ack-immediately",
-      tools: strategy === "bidi" ? params.tools : [],
+      tools: strategy === "bidi" && !resolved.capabilities?.handlesAgentConsult ? params.tools : [],
+      ...(resolved.capabilities?.handlesAgentConsult
+        ? {
+            runAgentConsult: (request) => {
+              if (stopped) {
+                throw new Error("Meeting realtime session is closed");
+              }
+              return toolContinuity.runConsult(request, ({ prompt, signal }) => {
+                if (params.config.realtime.toolPolicy === "none") {
+                  throw new Error("Agent delegation is disabled by the meeting tool policy");
+                }
+                return params.consultAgent({
+                  meetingSessionId: params.meetingSessionId,
+                  requesterSessionKey: params.requesterSessionKey,
+                  args: { question: prompt },
+                  transcript: harness.transcript,
+                  abortSignal: signal,
+                });
+              });
+            },
+          }
+        : {}),
       audioSink: {
         isOpen: () => !stopped,
         sendAudio: (audio) => {
+          const responseId = outputOwner.takeNextResponseId();
+          const continuous = bridge?.bridge.outputAudioMode === "continuous";
+          const audible = !continuous || isRealtimeVoiceAudioAudible(audio, audioFormat);
+          if (!audible && !outputQueue.hasUnplayedAudibleAudio()) {
+            if (outputGenerationActive) {
+              outputGenerationActive = false;
+              harness.finishOutputAudio("silence");
+            }
+            return;
+          }
+          if (stopped || (!continuous && !outputOwner.accept(responseId))) {
+            return;
+          }
+          if (!outputQueue.enqueue(audio, audible, !outputGenerationActive)) {
+            handleOutputBackpressure();
+            return;
+          }
+          outputGenerationActive = true;
           harness.outputActivity.markPlaybackStarted();
           harness.recordOutputAudio(audio);
-          writeOutputAudio(audio);
         },
         clearAudio: () => {
-          harness.flushOutput(clearOutputPlayback);
+          const continuous = bridge?.bridge.outputAudioMode === "continuous";
+          if (!continuous && !outputOwner.providerClear()) {
+            return;
+          }
+          if (continuous) {
+            outputOwner.reset();
+          }
+          invalidateOutputPlayback();
+          harness.flushOutput(outputQueue.clear);
           harness.finishOutputAudio("clear");
         },
       },
@@ -532,30 +453,45 @@ export async function startMeetingRealtimeEngine(params: {
             final: true,
           });
         }
-        if (isFinal) {
-          params.logger.info(
-            formatMeetingTranscriptSummaryLog(
-              params.platform.logScope,
-              `${realtimeLogScope} ${role}`,
-              text,
-            ),
-          );
-          if (role === "user" && strategy === "agent") {
-            if (harness.isLikelyAssistantEchoTranscript(text)) {
-              params.logger.info(
-                formatMeetingTranscriptSummaryLog(
-                  params.platform.logScope,
-                  `${realtimeLogScope} ignored assistant echo transcript`,
-                  text,
-                ),
-              );
-              return;
-            }
-            harness.talkback?.enqueue(text);
-          }
+        if (!isFinal) {
+          return;
+        }
+        if (role !== "user" || strategy !== "agent") {
+          return;
+        }
+        if (harness.isLikelyAssistantEchoTranscript(text)) {
+          return;
+        }
+        if (!stopped) {
+          harness.talkback?.enqueue(text);
         }
       },
       onEvent: (event) => {
+        if (event.direction === "server" && event.type === "session.created") {
+          continuityResetActive = false;
+        }
+        if (event.direction === "client" && event.type === "session.continuity.reset") {
+          if (continuityResetActive) {
+            return;
+          }
+          continuityResetActive = true;
+          realtimeReady = false;
+          outputOwner.reset();
+          outputGenerationActive = false;
+          toolContinuity.reset(event.type);
+          const turnId = harness.talk.activeTurnId;
+          invalidateOutputPlayback();
+          harness.flushOutput(outputQueue.clear);
+          harness.finishOutputAudio(event.type);
+          if (turnId) {
+            harness.talk.cancelTurn({
+              turnId,
+              payload: { ...outputTalkPayload, reason: event.type },
+            });
+          }
+          return;
+        }
+        outputOwner.noteEvent(event);
         if (event.type === "input_audio_buffer.speech_started") {
           harness.ensureTurn();
         } else if (event.type === "input_audio_buffer.speech_stopped") {
@@ -569,9 +505,14 @@ export async function startMeetingRealtimeEngine(params: {
             payload: { ...outputTalkPayload, source: event.type },
             final: true,
           });
-        } else if (event.type === "response.done") {
-          harness.finishOutputAudio("response.done");
-          harness.endTurn("response.done");
+        } else if (
+          event.type === "error" &&
+          event.detail === "Cancellation failed: no active response found"
+        ) {
+          if (outputOwner.clearBlocked()) {
+            outputGenerationActive = false;
+            harness.finishOutputAudio(event.type);
+          }
         } else if (event.type === "error") {
           harness.emit({
             type: "session.error",
@@ -581,10 +522,6 @@ export async function startMeetingRealtimeEngine(params: {
         }
         if (
           event.type === "error" ||
-          event.type === "response.done" ||
-          event.type === "input_audio_buffer.speech_started" ||
-          event.type === "input_audio_buffer.speech_stopped" ||
-          event.type === "conversation.item.input_audio_transcription.completed" ||
           event.type === "conversation.item.input_audio_transcription.failed"
         ) {
           const detail = event.detail ? ` ${event.detail}` : "";
@@ -593,24 +530,31 @@ export async function startMeetingRealtimeEngine(params: {
           );
         }
       },
+      onResponseDone: (outcome) => {
+        if (!outputOwner.terminal(outcome.responseId)) {
+          return;
+        }
+        outputGenerationActive = false;
+        if (outcome.status === "failed" || outcome.status === "incomplete") {
+          params.logger.warn(
+            `${params.platform.logScope} ${realtimeLogScope} response ${outcome.status}: ${outcome.message}`,
+          );
+        }
+      },
       onToolCall: (event, session) => {
-        harness.emit({
-          type: "tool.call",
-          turnId: harness.ensureTurn(),
-          itemId: event.itemId,
-          callId: event.callId,
-          payload: { name: event.name, args: event.args },
-        });
-        const turnId = harness.ensureTurn();
-        return params.handleToolCall({
-          strategy,
+        if (stopped) {
+          return Promise.resolve();
+        }
+        return toolContinuity.run({
           session,
-          event,
-          meetingSessionId: params.meetingSessionId,
-          requesterSessionKey: params.requesterSessionKey,
-          transcript: harness.transcript,
-          onTalkEvent: (inputLocal) =>
-            harness.emit({ ...inputLocal, turnId: inputLocal.turnId ?? turnId }),
+          call: {
+            strategy,
+            event,
+            meetingSessionId: params.meetingSessionId,
+            requesterSessionKey: params.requesterSessionKey,
+            transcript: harness.transcript,
+          },
+          harness,
         });
       },
       onError: (error) => {
@@ -622,9 +566,9 @@ export async function startMeetingRealtimeEngine(params: {
         params.logger.warn(
           `${params.platform.logScope} ${realtimeLogScope} voice bridge failed: ${formatErrorMessage(error)}`,
         );
-        stopAfterFailure("voice bridge");
       },
       onClose: (reason) => {
+        outputGenerationActive = false;
         realtimeReady = false;
         harness.finishOutputAudio(reason);
         harness.emit({
@@ -636,25 +580,23 @@ export async function startMeetingRealtimeEngine(params: {
       },
       onReady: () => {
         realtimeReady = true;
+        continuityResetActive = false;
         harness.emit({
           type: "session.ready",
           payload: outputTalkPayload,
         });
       },
     });
+    if (bridge.bridge.outputAudioMode === "continuous") {
+      requireIsolatedInput();
+    }
     startHumanBargeInMonitor();
 
-    // Drain transport input while connect() is pending so the capture pipe never backpressures.
-    // Pre-connect audio is forwarded; the voice bridge owns buffering, matching the previous
-    // local command-pair behavior.
     params.transport.startInput((audio) => {
       if (stopped || audio.byteLength === 0) {
         return;
       }
-      if (!harness.recordInputAudio(audio)) {
-        return;
-      }
-      bridge?.sendAudio(audio);
+      sendInputAudio(audio);
     });
 
     await bridge.connect();
@@ -665,13 +607,13 @@ export async function startMeetingRealtimeEngine(params: {
     }
   } catch (error) {
     try {
-      await stop();
+      await stop(false);
     } catch (cleanupError) {
       params.logger.debug?.(
         `${params.platform.logScope} ${realtimeLogScope} failed-start cleanup ignored: ${formatErrorMessage(cleanupError)}`,
       );
       try {
-        await stop();
+        await stop(false);
       } catch (retryError) {
         params.logger.debug?.(
           `${params.platform.logScope} ${realtimeLogScope} failed-start cleanup retry ignored: ${formatErrorMessage(retryError)}`,
@@ -691,10 +633,12 @@ export async function startMeetingRealtimeEngine(params: {
         providerConnected: bridge?.bridge.isConnected() ?? false,
         realtimeReady,
       }),
+      ...(bridge?.bridge.outputAudioMode === "continuous"
+        ? { audioOutputActive: outputQueue.hasUnplayedAudibleAudio() }
+        : {}),
       ...params.transport.getHealth?.(),
-      lastClearAt,
-      clearCount,
-      bridgeClosed: stopped,
+      ...outputQueue.getHealth(),
+      bridgeClosed,
     }),
     stop,
   };

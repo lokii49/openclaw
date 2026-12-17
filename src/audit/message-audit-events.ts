@@ -1,10 +1,9 @@
-/** Trusted in-process message lifecycle stream for durable audit projection. */
+import { resolveGlobalSet } from "../shared/global-singleton.js";
 import { notifyListeners, registerListener } from "../shared/listeners.js";
 import type { MessageAuditEventInput } from "./audit-event-types.js";
 
 type TrustedMessageAuditEventVariant<Event> = Event extends MessageAuditEventInput
   ? Omit<Event, "sourceId" | "sourceSequence"> & {
-      /** Optional stable producer identity for replay-safe durable projections. */
       sourceId?: string;
     }
   : never;
@@ -13,9 +12,11 @@ export type TrustedMessageAuditEvent = TrustedMessageAuditEventVariant<MessageAu
 
 type MessageAuditListener = (event: TrustedMessageAuditEvent) => void;
 
-const listeners = new Set<MessageAuditListener>();
+const listeners = resolveGlobalSet<MessageAuditListener>(
+  Symbol.for("openclaw.messageAuditListeners"),
+  "close-and-restart",
+);
 
-/** Emit only closed metadata. This stream is intentionally not part of the plugin SDK. */
 export function emitTrustedMessageAuditEvent(event: TrustedMessageAuditEvent): void {
   if (listeners.size === 0) {
     return;
@@ -27,7 +28,6 @@ export function onTrustedMessageAuditEvent(listener: MessageAuditListener): () =
   return registerListener(listeners, listener);
 }
 
-/** Lets hot producers skip attribution work while message audit is disabled. */
 export function hasTrustedMessageAuditListeners(): boolean {
   return listeners.size > 0;
 }

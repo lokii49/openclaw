@@ -1,13 +1,5 @@
-import { definePage } from "@openclaw/uirouter";
-import { html } from "lit";
+import { defineSolidPage } from "../../app-route-types.tsx";
 
-export const page = definePage({
-  id: "memory-import",
-  path: "/memory-import",
-  aliases: ["/settings/memory-import"],
-  component: () =>
-    import("./memory-import-page.ts").then(() => ({
-      header: true,
-      render: () => html`<openclaw-memory-import-page></openclaw-memory-import-page>`,
-    })),
-});
+export const page = defineSolidPage("memory-import", () =>
+  import("./memory-import-page.tsx").then((module) => module.MemoryImportPage),
+);

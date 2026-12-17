@@ -1,4 +1,3 @@
-/** Shared helpers for plugin status tests and installed-index fixture setup. */
 import type { PluginRecord } from "./registry.js";
 export function createPluginRecord(
   overrides: Partial<PluginRecord> & Pick<PluginRecord, "id">,
@@ -35,7 +34,6 @@ export function createPluginRecord(
     webSearchProviderIds: [],
     migrationProviderIds: [],
     contextEngineIds: [],
-    memoryEmbeddingProviderIds: [],
     agentHarnessIds: [],
     cliCommands: [],
     services: [],

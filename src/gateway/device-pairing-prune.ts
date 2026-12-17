@@ -1,8 +1,9 @@
-// Prunes superseded silent device pairings after a fresh silent auto-approval.
 import {
   pruneSupersededSilentPairedDevices,
   type PrunedSupersededPairedDevice,
 } from "../infra/device-pairing.js";
+import { reconcileRevokedDeviceWorker } from "./device-worker-revocation.js";
+import { clearRemovedNodeRuntimeState } from "./node-runtime-state.js";
 import type { GatewayRequestContext } from "./server-methods/types.js";
 
 type PruneContext = Pick<
@@ -11,40 +12,35 @@ type PruneContext = Pick<
   | "hasConnectedClientsForDevice"
   | "invalidateClientsForDevice"
   | "disconnectClientsForDevice"
+  | "workerEnvironmentService"
+  | "workerPlacementDispatchService"
 > & {
-  logGateway: Pick<GatewayRequestContext["logGateway"], "info">;
+  logGateway: Pick<GatewayRequestContext["logGateway"], "info" | "warn">;
+  nodeRegistry: Pick<GatewayRequestContext["nodeRegistry"], "updateSurface">;
 };
 
-/**
- * After a silent auto-approval, retire older silent pairings of the same client
- * cluster. Ephemeral state dirs mint a fresh deviceId per run and every run
- * re-pairs silently, so without this the paired-device list grows without bound
- * (dozens of stale operator/node records per host).
- */
 export async function pruneSupersededSilentPairingsAfterApproval(params: {
   deviceId: string;
+  connectedDeviceIds: readonly string[];
   context: PruneContext;
-  baseDir?: string;
-  nowMs?: number;
 }): Promise<PrunedSupersededPairedDevice[]> {
   const { context } = params;
   const pruned = await pruneSupersededSilentPairedDevices({
     deviceId: params.deviceId,
-    baseDir: params.baseDir,
-    nowMs: params.nowMs,
+    protectedDeviceIds: params.connectedDeviceIds,
     isDeviceConnected: (deviceId) => context.hasConnectedClientsForDevice?.(deviceId) ?? false,
   });
+  for (const entry of pruned) {
+    context.invalidateClientsForDevice?.(entry.deviceId, { reason: "device-pair-removed" });
+  }
   for (const entry of pruned) {
     context.logGateway.info(
       `device pairing pruned superseded silent pairing device=${entry.deviceId} roles=${entry.roles.join(",") || "none"}`,
     );
-    // Invalidate before disconnect so buffered frames from a racing reconnect
-    // fail authorization, mirroring device.pair.remove ordering.
-    context.invalidateClientsForDevice?.(entry.deviceId, { reason: "device-pair-removed" });
-    // The node surface lives on the pruned device record, so dropping the
-    // record retired it too; tell node list consumers. Pruned devices are
-    // offline (connected ones are skipped), so there is no live node session
-    // or queued action state to clear.
+    if (entry.roles.includes("node")) {
+      clearRemovedNodeRuntimeState({ nodeId: entry.deviceId, context });
+    }
+    await reconcileRevokedDeviceWorker(context, entry.deviceId);
     if (entry.roles.includes("node")) {
       context.broadcast(
         "node.pair.resolved",

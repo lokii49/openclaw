@@ -1,3 +1,4 @@
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { RespawnSupervisor } from "../../infra/supervisor-markers.js";
 import "./run.js";
 
@@ -7,31 +8,18 @@ type GatewayRunTestLogger = {
 };
 
 type GatewayRunTestApi = {
+  createConfiguredGatewayHealthProbe(
+    cfg: OpenClawConfig,
+  ): (params: { host: string; port: number }) => Promise<boolean>;
   isGatewayHealthzResponse(statusCode: number | undefined, body: string): boolean;
-  normalizeGatewayHealthProbeHost(host: string): string;
-  probeGatewayHealthz(params: {
-    host: string;
-    port: number;
-    timeoutMs?: number;
-    tlsFingerprint?: string;
-  }): Promise<boolean>;
-  resolveGatewayLockErrorExitCode(
-    err: unknown,
-    supervisor: RespawnSupervisor | null,
-    healthyGatewayConfirmed: boolean,
-  ): number;
-  resolveGatewayStartupFailureExitCode(err: unknown): number;
+  resolveGatewayLockErrorExitCode(err: unknown): number;
   runGatewayLoopWithSupervisedLockRecovery(params: {
-    startLoop: () => Promise<void>;
+    startLoop: (lifecycleDeadlineMs?: number) => Promise<void>;
     supervisor: RespawnSupervisor | null;
     port: number;
     healthHost: string;
     log: GatewayRunTestLogger;
-    now?: () => number;
-    sleep?: (ms: number) => Promise<void>;
     probeHealth?: (params: { host: string; port: number }) => Promise<boolean>;
-    retryMs?: number;
-    timeoutMs?: number;
   }): Promise<void>;
 };
 
@@ -42,22 +30,21 @@ function getTestApi(): GatewayRunTestApi {
 }
 
 export const testing: GatewayRunTestApi = {
+  createConfiguredGatewayHealthProbe(cfg) {
+    return getTestApi().createConfiguredGatewayHealthProbe(cfg);
+  },
   isGatewayHealthzResponse(statusCode, body) {
     return getTestApi().isGatewayHealthzResponse(statusCode, body);
   },
-  normalizeGatewayHealthProbeHost(host) {
-    return getTestApi().normalizeGatewayHealthProbeHost(host);
-  },
-  async probeGatewayHealthz(params) {
-    return await getTestApi().probeGatewayHealthz(params);
-  },
-  resolveGatewayLockErrorExitCode(err, supervisor, healthyGatewayConfirmed) {
-    return getTestApi().resolveGatewayLockErrorExitCode(err, supervisor, healthyGatewayConfirmed);
-  },
-  resolveGatewayStartupFailureExitCode(err) {
-    return getTestApi().resolveGatewayStartupFailureExitCode(err);
+  resolveGatewayLockErrorExitCode(err) {
+    return getTestApi().resolveGatewayLockErrorExitCode(err);
   },
   async runGatewayLoopWithSupervisedLockRecovery(params) {
-    await getTestApi().runGatewayLoopWithSupervisedLockRecovery(params);
+    await getTestApi().runGatewayLoopWithSupervisedLockRecovery({
+      probeHealth: async () => {
+        throw new Error("Unexpected health probe");
+      },
+      ...params,
+    });
   },
 };

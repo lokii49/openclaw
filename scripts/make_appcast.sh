@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -52,7 +52,7 @@ ZIP_NAME=$(basename "$ZIP")
 ZIP_BASE="${ZIP_NAME%.zip}"
 VERSION=${SPARKLE_RELEASE_VERSION:-}
 if [[ -z "$VERSION" ]]; then
-  # Accept legacy calver suffixes like -1 and prerelease forms like -alpha.1 / -beta.1 / .beta.1.
+
   if [[ "$ZIP_NAME" =~ ^OpenClaw-([0-9]+(\.[0-9]+){1,2}([-.][0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?)\.zip$ ]]; then
     VERSION="${BASH_REMATCH[1]}"
   else
@@ -61,13 +61,16 @@ if [[ -z "$VERSION" ]]; then
   fi
 fi
 
-CHANNEL_ARGS=()
+
+APPCAST_ARGS=(--embed-release-notes)
 if [[ "$VERSION" == *-alpha.* || "$VERSION" == *.alpha.* ]]; then
   echo "Alpha releases do not ship via Sparkle: $VERSION" >&2
   exit 1
 fi
 if [[ "$VERSION" == *-beta.* || "$VERSION" == *.beta.* ]]; then
-  CHANNEL_ARGS=(--channel beta)
+  APPCAST_ARGS+=(--channel beta)
+elif [[ "$VERSION" =~ ^[0-9]{4}\.[1-9][0-9]*\.([0-9]+)$ && "${BASH_REMATCH[1]}" -ge 33 ]]; then
+  APPCAST_ARGS+=(--channel extended-stable)
 fi
 
 TMP_DIR="$(mktemp -d)"
@@ -101,12 +104,13 @@ if [[ -z "$GENERATE_APPCAST" ]]; then
   exit 1
 fi
 
+
 "$GENERATE_APPCAST" \
   --ed-key-file "$PRIVATE_KEY_FILE" \
+  -o "$TMP_DIR/appcast.xml" \
   --download-url-prefix "$DOWNLOAD_URL_PREFIX" \
-  --embed-release-notes \
   --link "$FEED_URL" \
-  "${CHANNEL_ARGS[@]}" \
+  "${APPCAST_ARGS[@]}" \
   "$TMP_DIR"
 
 APPCAST_PATH="$TMP_DIR/appcast.xml" APPCAST_VERSION="$VERSION" node <<'NODE'

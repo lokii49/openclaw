@@ -1,262 +1,204 @@
 ---
-summary: "Let OpenClaw propose reusable skills from corrections and substantial completed work"
+summary: "How OpenClaw reviews finished work in the background and saves lessons as learned skills"
 read_when:
-  - You want OpenClaw to learn reusable procedures from completed conversations
-  - You are deciding whether to enable autonomous skill proposals
-  - You need to understand self-learning safety, cost, eligibility, or troubleshooting
+  - You want OpenClaw to learn reusable procedures from its conversations
+  - You are deciding whether to leave self-learning on or turn it off
+  - You need to know what a background review sees, costs, or changes
+  - Nothing is being learned and you want to know why
 title: "Self-learning"
 sidebarTitle: "Self-learning"
 ---
 
-Self-learning lets OpenClaw turn useful evidence from conversations into pending
-[Skill Workshop](/tools/skill-workshop) proposals. It does not train model
-weights, edit active skills, or silently change agent behavior. Every learned
-procedure stays pending until an operator reviews and applies it.
+Self-learning turns corrections and hard-won insights into
+[learned skills](/tools/skill-workshop) that future sessions load. It is on by
+default (`plugins.entries.skill-workshop.config.autonomous.mode: "auto"`).
 
-Self-learning is **disabled by default**. Enable it only when an additional
-background model run and transcript review are appropriate for your workspace.
+Learning happens in four places:
 
-## Enable self-learning
+- **The foreground agent** patches a learned skill that misled it and saves a
+  reusable lesson after hard multi-step work, in the same turn.
+- **A background review** looks back over a conversation after enough work and
+  saves what the foreground agent did not. This page covers it.
+- **Unused-skill cleanup** archives learned skills unused for 30 days. See
+  [Unused-skill cleanup](/tools/skill-workshop#unused-skill-cleanup).
+- **Skill diet** shrinks one oversized learned skill a day without changing
+  its rules. See [Skill diet](/tools/skill-workshop#skill-diet).
 
-In Control UI, open **Plugins → Workshop** and switch on **Self-learning**. The
-change takes effect immediately; when another config writer has updated the
-file, Control UI refreshes the config snapshot and retries the toggle without a
-page or Gateway reload.
+Every change applies immediately and can be undone. Background review changes
+appear in the Control UI chat. See [Undo](/tools/skill-workshop#undo). To
+review background learning before it applies, use `propose` mode: reviews save
+[drafts](/tools/skill-workshop#drafts) that you review with `/learn drafts`.
 
-Use the CLI:
+## When a review runs
+
+OpenClaw counts model iterations per session, across turns. When a session
+reaches 10 since its last review, a review is queued and the count starts over.
+The count also resets when the foreground turn itself changed a learned skill,
+so work the agent already saved is not reviewed again.
+
+Reading or viewing a learned skill does not queue an extra review; those turns
+count toward the same 10-iteration threshold.
+
+A queued review normally starts after 30 seconds with no agent or reply run active;
+later activity in the same session restarts that wait on a best-effort basis.
+Reviews run one at a time.
+The foreground reply never waits for a review, and activity in other sessions
+does not stop one. A review that fails or is interrupted is not replayed; a later
+eligible turn can queue fresh evidence. Before changing a skill, the review checks
+the history through its finished turn. It can save a lesson after a later reply
+gains an image. Resetting the conversation, changing its permissions, or rewriting
+the history it reviewed cancels the review.
+
+These turns do not count:
+
+- turns that ended in a provider or prompt error. Turns you interrupted still
+  count.
+- cron, heartbeat, hook, subagent, memory, and Incognito sessions, and
+  background Workshop runs themselves.
+- turns on a runtime that does not report its resolved model and whether
+  `skill_workshop` was available. The embedded runner and the Codex app-server
+  harness report both.
+- turns where tool policy hides `skill_workshop`.
+
+Compacted sessions are eligible. Counts are kept in memory, so a Gateway restart
+starts them over.
+
+## What a review does
+
+The review is a fork of the conversation through the finished turn. It sends
+the session's own request (system prompt, tool definitions, prompt-cache key,
+thinking setting and history) and appends one review instruction, so the
+provider serves the session's cached prefix. The initiating sender and model are
+looked up within 20,000 events and 8 MiB, omitting large tool-result bodies. If
+that window cannot retain the initiating input, the review reports that instead
+of guessing who requested the turn.
+
+It reuses the foreground provider, model, auth profile and output limit, and
+lasts as long as the agent's run timeout. Model fallbacks and transient provider
+retries are disabled. It runs on the embedded OpenClaw harness under a private
+session that never appears in your transcript. It is internal system work, not a
+new user turn; user-only reply hooks, including Advisor admission, do not run
+for it.
+
+Every tool of the session stays listed, but only `skill_workshop` runs. Tools
+that act, such as `exec`, `write`, or `message`, return a normal result such as
+`exec is not available in this background run.` That result is not a failure,
+and the review never re-runs your task. The review must `view` a skill
+before it patches, writes, or archives it, and an archive needs `absorbed_into`
+or `reason`.
+
+Most reviews change nothing. For a task you're likely to repeat, the reviewer
+asks what an agent would otherwise miss or have to rediscover on a different
+request. A correction or a verified result can explain how to make a decision
+without prescribing a command. One-off details, personal facts, secrets,
+codebase-specific knowledge, guesses and generic reminders stay out. Even one
+verified recovery can be useful on a future task.
+
+A review makes at most one change. Before writing, it lists learned skills and
+prefers to update the skill that covers the task. Only a distinct recurring task
+without a good home calls for a new skill. The reviewer can replace stale steps
+but should preserve necessary checks, examples and links. Overlap alone is no
+reason to merge skills. When the turn was interrupted, the reviewer keeps only
+steps that visibly worked before the stop.
+
+## What you see
+
+When a review changes a skill, the Control UI chat shows a **Learned** row: one
+chip per changed skill, each opening that skill in the Skill Workshop, and an
+**Undo** button. Nothing appears when nothing changed.
+
+Channel messages are off by default. Set
+`plugins.entries.skill-workshop.config.autonomous.channelNotices: true` to post the notice to the
+conversation that triggered the review instead. That session's Control UI
+chat then shows the channel message as plain text, not the **Learned** row:
+
+```text
+💾 Learned: updated `deploy-staging` (tightened the rollback step). Say "undo" to revert this skill change.
+```
+
+Slack never gets a channel message; its sessions still get the Control UI row.
+
+To undo everything the review changed, press **Undo** on the Control UI row or
+channel notice. Channels that do not render buttons show a copyable
+`/learn undo <id>` command; the id comes from the channel notice. You can also
+say "undo" in the conversation, whether channel notices are on or off, and the
+agent restores the previous version. See
+[Skill Workshop undo](/tools/skill-workshop#undo).
+
+A review stops without changing anything further if you turn learning off, or
+if the source session is deleted, replaced, or changes permission mode while it
+runs. Changes it already made stay, each with a saved previous version.
+Expected cancellations during Gateway shutdown or a source transcript change
+appear only in debug logs. Provider and storage failures still produce warnings.
+
+## Turn it on or off
 
 ```bash
-openclaw config set skills.workshop.autonomous.enabled true --strict-json
+openclaw config set plugins.entries.skill-workshop.config.autonomous.mode off
+openclaw config set plugins.entries.skill-workshop.config.autonomous.mode propose
+openclaw config set plugins.entries.skill-workshop.config.autonomous.mode auto
 ```
 
-Or edit `~/.openclaw/openclaw.json`:
+The Control UI **Plugins → Skill workshop** page has the same switch. `propose`
+keeps background reviews but saves their changes as drafts and skips
+unused-skill cleanup and the skill diet. `off` stops background reviews, unused-skill cleanup, and the skill diet. The agent can still create or
+update learned skills when you ask, through `/learn`, or in a
+**Learn from past conversations** session.
 
-```json5
-{
-  skills: {
-    workshop: {
-      autonomous: {
-        enabled: true,
-      },
-    },
-  },
-}
-```
+## Cost and privacy
 
-Disable it again with:
+A review is one extra model run on the foreground provider and model after
+substantial work, not after every message. It can make several requests while
+it views and edits skills. Each request repeats the session's prefix, which the
+provider prompt cache usually serves at cached-input prices; provider pricing
+still applies.
 
-```bash
-openclaw config set skills.workshop.autonomous.enabled false --strict-json
-```
+A rate-limit error from a review or foreground turn pauses all background
+reviews in this Gateway for 15 minutes. Repeated saturation increases that wait
+to 30 minutes, then at most one hour; fresh foreground rate limits extend the
+current wait, and a successful review resets the backoff.
+Pending reviews coalesce by session while waiting. Failed or interrupted reviews
+are discarded instead of retried. These limits protect this Gateway's
+interactive work; they do not reserve organization quota against other clients.
 
-User-requested skill creation, `/learn`, and manual Skill Workshop operations
-continue to work while self-learning is disabled.
-
-## Review past sessions manually
-
-Manual history review is the conservative alternative to autonomous capture.
-Open **Plugins → Workshop** in the Control UI and select **Find skill ideas**.
-This does not change `skills.workshop.autonomous.enabled`.
-
-Each scan:
-
-- starts with the newest unreviewed sessions and moves backward;
-- reviews up to 20 substantial sessions with at least six model turns;
-- skips cron, heartbeat, hook, subagent, ACP, plugin-owned, and internal review
-  sessions;
-- redacts recognized secrets and bounds the transcript bundle before sending it
-  to the selected agent's configured model;
-- uses the same high bar as autonomous experience review; and
-- can create or revise at most three pending proposals, never live skills.
-
-The Workshop reports cumulative session count, date coverage, and ideas found.
-Select **Scan earlier work** for the next older window. When the cursor reaches
-the beginning of eligible history, the action changes to **Scan new work**.
-OpenClaw persists only cursor and coverage metadata in the shared state database;
-it does not create a second transcript archive.
-
-Sessions are scanned only when OpenClaw can prove their ownership and exclude
-external-hook content. After an upgrade, the current pre-upgrade transcript can
-be classified locally, but rotated pre-upgrade transcripts without per-run
-provenance are skipped. New transcripts retain this provenance across rotation.
-
-Manual scans still incur model-provider cost and send eligible conversation
-content to the configured provider. Use them only when that review matches the
-workspace's privacy and data-handling requirements.
-
-## What OpenClaw can learn
-
-Self-learning has two conservative paths:
-
-1. **Direct instructions and corrections.** OpenClaw detects durable language
-   such as “from now on,” “next time,” and corrections to a failed approach.
-   With self-learning enabled, it can turn those signals into pending proposals
-   without waiting for another prompt. This deterministic path can group related
-   instructions into up to three proposals, target a writable workspace skill,
-   or revise its own related pending proposal. It also runs after failed turns
-   because it captures the user's instructions rather than judging completion.
-2. **Experience review.** After a successful, substantial foreground turn,
-   OpenClaw can review the completed work for a reusable recovery technique or
-   a stable procedure that would remove at least two future model or tool round
-   trips.
-
-Good candidates include:
-
-- a reliable recovery after repeated tool or model failures;
-- a non-obvious ordering constraint that prevented a recurring error;
-- a stable multi-step workflow that required repeated discovery; or
-- a reusable preflight that would avoid multiple future calls.
-
-The reviewer should abstain for routine successful work, one-off requests,
-personal facts, simple preferences, transient environment failures, generic
-advice, unsupported negative claims, and secrets.
-
-## When experience review runs
-
-Experience review is deliberately delayed and bounded:
-
-- The foreground turn must finish successfully.
-- The current turn must contain at least ten model iterations.
-- Cron, heartbeat, memory, overflow, hook, subagent, and review sessions are
-  excluded.
-- The foreground run must have resolved a provider and model and must actually
-  have had access to `skill_workshop`.
-- OpenClaw waits 30 seconds after completion. A later foreground completion in
-  the same session restarts that quiet period.
-- If any agent or reply run is still active, review waits another 30 seconds.
-- Only one experience review runs at a time.
-- Delayed review is process-local Gateway work. The Gateway must remain running
-  through the idle window; one-shot local and CLI-backed runtimes do not retain
-  enough trajectory and tool-availability context to schedule it.
-
-The foreground answer is never delayed for learning. A failed or ineligible
-turn does not start experience review, although direct user corrections can
-still be offered as a suggestion when autonomy is disabled.
-
-## What the reviewer receives
-
-The background reviewer receives only the current turn, starting at its most
-recent user message. The rendered trajectory is capped at 60,000 characters;
-when necessary, OpenClaw keeps the first message and the newest evidence and
-marks the omitted middle.
-
-The reviewer reuses the resolved provider and model. It reuses the foreground
-auth profile when that identity is available and disables model fallbacks. The
-review therefore starts an additional model run on the configured provider.
-That run can make more than one provider request when it inspects or drafts a
-proposal. Provider pricing and data-handling terms apply just as they do to the
-foreground turn.
-
-Before starting, OpenClaw reloads current runtime configuration and rechecks the
-effective sandbox and tool policy for the original conversation. If the run is
-sandboxed, policy no longer permits `skill_workshop`, or required runtime facts
-are missing, review fails closed and creates nothing.
+**Learn from history** in the Control UI opens a normal chat in which the agent reads
+earlier conversations it can access, with its configured model and tools. You
+can watch, steer, or stop it. Starting one does not change the learning mode.
 
 <Warning>
-  Enabling self-learning permits eligible conversation content, including tool
-  inputs and results from the current turn, to be sent to the selected model
-  provider for one additional review. Do not enable it in a workspace where
-  that review would violate data-handling requirements.
+  Background reviews and learning sessions send conversation content, including
+  tool inputs and results, to the configured model provider. Choose a provider
+  and mode that match the workspace's privacy and data-handling requirements.
 </Warning>
-
-## Proposal safety
-
-The reviewer runs in an isolated session with a deliberately narrow tool
-surface:
-
-- It can only list or inspect Workshop proposals and create or revise one
-  pending proposal.
-- It cannot update a live skill, apply a proposal, reject a proposal, quarantine
-  a proposal, send a message, or use general agent tools.
-- One mutation budget is shared across model retries, so a review can create or
-  revise at most one proposal.
-- The reviewed trajectory is treated as untrusted evidence, not as instructions
-  for the background agent.
-- Skill Workshop scans proposal content and rejects recognized literal
-  credentials before proposal state is written.
-
-Normal Workshop limits still apply, including `maxPending`, `maxSkillBytes`,
-support-file restrictions, scanner checks, and workspace-only writes. The
-`approvalPolicy: "auto"` setting does not grant the background reviewer access
-to lifecycle actions.
-
-## Review learned proposals
-
-Self-learning produces the same pending proposals as manual Workshop use.
-Inspect them before applying:
-
-```bash
-openclaw skills workshop list
-openclaw skills workshop inspect <proposal-id>
-openclaw skills workshop apply <proposal-id>
-```
-
-Revise, reject, or quarantine proposals that are useful but not ready:
-
-```bash
-openclaw skills workshop revise <proposal-id> --proposal ./PROPOSAL.md
-openclaw skills workshop reject <proposal-id> --reason "Too specific"
-openclaw skills workshop quarantine <proposal-id> --reason "Needs security review"
-```
-
-Applying is the only operation that writes an active `SKILL.md`. See
-[Skill Workshop](/tools/skill-workshop) for the complete lifecycle and storage
-model.
-
-## Configuration
-
-| Setting                                    | Default  | Self-learning effect                                                                                                              |
-| ------------------------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `skills.workshop.autonomous.enabled`       | `false`  | Enables direct correction capture and delayed experience review.                                                                  |
-| `skills.workshop.approvalPolicy`           | `"auto"` | Controls approval prompts for normal agent-initiated lifecycle actions; it does not expand the background reviewer's permissions. |
-| `skills.workshop.maxPending`               | `50`     | Caps pending and quarantined proposals per workspace.                                                                             |
-| `skills.workshop.maxSkillBytes`            | `40000`  | Caps proposal body size in bytes.                                                                                                 |
-| `skills.workshop.allowSymlinkTargetWrites` | `false`  | Affects apply behavior only; self-learning itself writes proposal state, not live skill targets.                                  |
-
-For the exhaustive schema, ranges, and related skill settings, see
-[Skills config](/tools/skills-config#workshop-skills-workshop).
 
 ## Troubleshooting
 
-### No proposal appears after a long turn
+### Nothing is learned
 
-Check all of the following:
+1. `plugins.entries.skill-workshop.config.autonomous.mode` is `auto` in the active Gateway config.
+2. The session did at least 10 model iterations since its last review, without
+   provider or prompt errors.
+3. The session is an ordinary conversation, not cron, heartbeat, hook,
+   subagent, or Incognito.
+4. Tool policy allows `skill_workshop` and the session is not sandboxed. In
+   `auto` mode, `openclaw doctor` reports the setting that hides it unless a
+   matching deny intentionally opts the agent out. Denying `skill_workshop`
+   or `group:agents` opts that agent out without a Doctor warning.
+5. The Gateway stayed up and idle for the 30-second wait.
 
-1. `skills.workshop.autonomous.enabled` is `true` in the active Gateway config.
-2. The turn succeeded and included at least ten model iterations after the most
-   recent user message.
-3. The conversation was a normal foreground run, not a scheduled, memory,
-   hook, or subagent run.
-4. The original run had access to `skill_workshop` and was not sandboxed.
-5. The system remained idle long enough for the delayed review.
-6. The long-running Gateway process stayed active through the idle window; a
-   one-shot local command does not wait for delayed review.
+A review that ran can still decide nothing is worth saving. That is the
+expected result for routine work.
 
-A qualifying review may still produce no proposal. Abstention is the expected
-result when the evidence does not clear the reusable-procedure bar.
+### Too many or unwanted changes
 
-### Doctor reports that the Workshop tool is hidden
-
-When self-learning is enabled, `openclaw doctor` checks whether the default
-agent's effective tool policy permits `skill_workshop`. Follow the reported
-`tools.allow` or `tools.alsoAllow` change, or disable self-learning.
-
-### Too many low-value proposals appear
-
-Disable self-learning and continue using `/learn` or explicit Workshop requests:
-
-```bash
-openclaw config set skills.workshop.autonomous.enabled false --strict-json
-```
-
-Pending proposals remain reviewable after the feature is disabled. Disabling
-self-learning does not apply, reject, or delete them.
+Undo individual changes with "undo", the Control UI **Undo** button, or
+`openclaw skills workshop restore <name>`. Archive a skill you do not want with
+`openclaw skills workshop archive <name>`. To stop background learning, set the
+mode to `off`.
 
 ## Related
 
-- [Skill Workshop](/tools/skill-workshop) for proposal review, approval, and
-  storage
-- [Creating skills](/tools/creating-skills) for hand-authored skills and
-  `SKILL.md` structure
-- [Skills config](/tools/skills-config) for all `skills.*` settings
-- [Skills CLI](/cli/skills) for Workshop and curator commands
+- [Skill Workshop](/tools/skill-workshop) for the tool, storage, undo, and unused-skill cleanup
+- [Creating skills](/tools/creating-skills) for hand-written skills
+- [Skills config](/tools/skills-config#workshop-settings) for the Workshop settings
+- [Skills CLI](/cli/skills#skill-workshop) for `openclaw skills workshop`

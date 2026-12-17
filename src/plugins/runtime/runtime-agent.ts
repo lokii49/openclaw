@@ -1,116 +1,119 @@
-// Runtime agent helpers resolve agent-scoped directories and config for plugin execution.
-import { isDeepStrictEqual } from "node:util";
-import { resolveAgentDir, resolveAgentWorkspaceDir } from "../../agents/agent-scope.js";
-import { DEFAULT_MODEL, DEFAULT_PROVIDER } from "../../agents/defaults.js";
-import { resolveEmbeddedCliBackendDispatchEligibility } from "../../agents/embedded-agent-runner/cli-backend-dispatch-eligibility.js";
-import { resolveAgentIdentity } from "../../agents/identity.js";
+import { randomUUID } from "node:crypto";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import {
-  buildConfiguredModelCatalog,
-  resolveThinkingDefault,
-} from "../../agents/model-selection.js";
+  resolveAgentDir,
+  resolveAgentWorkspaceDir,
+  resolveSessionAgentIds,
+} from "../../agents/agent-scope.js";
+import { DEFAULT_PROVIDER } from "../../agents/defaults.js";
+import {
+  resolveEmbeddedCliBackendDispatchEligibility,
+  resolveEmbeddedCliBackendDispatchEligibilityAsync,
+} from "../../agents/embedded-agent-runner/cli-backend-dispatch-eligibility.js";
+import { resolveAgentIdentity } from "../../agents/identity.js";
+import { resolveThinkingDefault } from "../../agents/model-selection.js";
+import { buildThinkingCatalog } from "../../agents/model-thinking-default-core.js";
 import {
   concretizeAgentRuntime,
   resolveEffectiveAgentRuntime,
 } from "../../agents/thinking-runtime.js";
 import { resolveAgentTimeoutMs } from "../../agents/timeout.js";
-import { ensureAgentWorkspace } from "../../agents/workspace.js";
 import { normalizeThinkLevel, resolveThinkingProfile } from "../../auto-reply/thinking.js";
 import { getRuntimeConfig } from "../../config/config.js";
-import { resolveSessionWorkStartError } from "../../config/sessions/lifecycle.js";
-import { resolveStorePath } from "../../config/sessions/paths.js";
+import * as session from "../../config/sessions/lifecycle.js";
+import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
 import {
-  deleteSessionEntryLifecycle,
-  listSessionEntries as listAccessorSessionEntries,
-  loadSessionEntry,
-  patchSessionEntry as patchAccessorSessionEntry,
-  replaceSessionEntry,
-  rollbackAgentHarnessSessionEntryLifecycle,
-  rollbackPluginOwnedSessionEntryLifecycle,
-  type SessionAccessScope,
-  updateSessionEntry,
+  listSessionEntriesCore as listAccessorSessionEntries,
+  listSessionEntriesReadOnly as listAccessorSessionEntriesReadOnly,
+  loadSessionEntryReadOnly,
 } from "../../config/sessions/session-accessor.js";
-import { normalizeResolvedMaintenanceConfigInput } from "../../config/sessions/store-maintenance.js";
-import type { ResolvedSessionMaintenanceConfigInput } from "../../config/sessions/store.js";
+import { captureMemoryExactSessionReader } from "../../config/sessions/session-accessor.memory-exact-read.js";
+import { retainPreparedSessionEntryPredicate } from "../../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
+import { withSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
 import {
-  beginSessionWorkAdmission,
-  isSessionWorkAdmissionActive,
-  runExclusiveSessionLifecycleMutation,
-} from "../../sessions/session-lifecycle-admission.js";
+  mintMessageActionTurnCapability,
+  revokeMessageActionTurnCapability,
+} from "../../gateway/message-action-turn-capability.js";
+import {
+  getSessionEntryAsync,
+  getSessionEntryByIdAsync,
+  toSessionAccessScope,
+} from "../../plugin-sdk/session-store-runtime-internal.js";
+import {
+  listSessionEntriesAsync,
+  listSessionEntriesByKeyAsync,
+  withSessionEntriesAsync,
+  patchSessionEntry,
+  prepareSessionEntryPatch,
+  updateSessionStoreEntry,
+  upsertSessionEntry,
+} from "../../plugin-sdk/session-store-runtime.js";
+import {
+  GatewayDrainingError,
+  captureGatewayRootWorkAdmissionContinuationScope,
+  runWithGatewayDetachedWorkContinuation,
+  tryBeginGatewayIndependentRootWorkAdmission,
+} from "../../process/gateway-work-admission.js";
+import {
+  beginSessionEffect,
+  captureSessionTarget,
+} from "../../sessions/session-controller.lifecycle.js";
 import { createLazyRuntimeMethod, createLazyRuntimeModule } from "../../shared/lazy-runtime.js";
-import { resolveRuntimeThinkingCatalog } from "./runtime-agent-thinking.js";
+import { warnPluginSdkDeprecation } from "../sdk-deprecation.js";
+import { getPluginRuntimeGatewayRequestScope } from "./gateway-request-scope.js";
+import { resolveAgentCatalogCreateTarget } from "./runtime-agent-session-catalog.js";
+import { createRuntimeSessionEntry } from "./runtime-agent-session-create.js";
+import { ensurePluginAgentWorkspace } from "./runtime-agent-workspace.js";
 import { defineCachedValue } from "./runtime-cache.js";
+import { createRuntimeConfig } from "./runtime-config.js";
 import type { PluginRuntime } from "./types.js";
 
-type RuntimeSessionStoreReadParams = {
-  agentId?: string;
-  env?: NodeJS.ProcessEnv;
-  hydrateSkillPromptRefs?: boolean;
-  sessionKey: string;
-  readConsistency?: "latest";
-  storePath?: string;
-};
-
-type RuntimeSessionStoreListParams = Partial<Omit<RuntimeSessionStoreReadParams, "sessionKey">>;
-
-type RuntimeSessionStoreEntrySummary = {
-  sessionKey: string;
-  entry: SessionEntry;
-};
-
-type RuntimeSessionStoreEntryUpdateParams = {
-  storePath: string;
-  sessionKey: string;
-  update: (
-    entry: SessionEntry,
-  ) => Promise<Partial<SessionEntry> | null> | Partial<SessionEntry> | null;
-  skipMaintenance?: boolean;
-  takeCacheOwnership?: boolean;
-  requireWriteSuccess?: boolean;
-};
-
-type RuntimeSessionStoreEntryPatchParams = RuntimeSessionStoreReadParams & {
-  fallbackEntry?: SessionEntry;
-  maintenanceConfig?: ResolvedSessionMaintenanceConfigInput;
-  preserveActivity?: boolean;
-  replaceEntry?: boolean;
-  update: (
-    entry: SessionEntry,
-    context: { existingEntry?: SessionEntry },
-  ) => Promise<Partial<SessionEntry> | null> | Partial<SessionEntry> | null;
-};
-
-type RuntimeUpsertSessionEntryParams = RuntimeSessionStoreReadParams & {
-  entry: SessionEntry;
-};
+type RuntimeSession = PluginRuntime["agent"]["session"];
+type RuntimeSessionStoreReadParams = Parameters<RuntimeSession["getSessionEntry"]>[0];
 
 const loadEmbeddedAgentRuntime = createLazyRuntimeModule(
   () => import("./runtime-embedded-agent.runtime.js"),
 );
-
-function toSessionAccessScope(params: RuntimeSessionStoreReadParams): SessionAccessScope {
-  // Keep plugin runtime parameters aligned with the public SDK wrapper while
-  // avoiding direct exposure of internal accessor-only options.
-  return {
-    sessionKey: params.sessionKey,
-    ...(params.agentId !== undefined ? { agentId: params.agentId } : {}),
-    ...(params.env !== undefined ? { env: params.env } : {}),
-    ...(params.hydrateSkillPromptRefs !== undefined
-      ? { hydrateSkillPromptRefs: params.hydrateSkillPromptRefs }
-      : {}),
-    ...(params.readConsistency !== undefined ? { readConsistency: params.readConsistency } : {}),
-    ...(params.storePath !== undefined ? { storePath: params.storePath } : {}),
-  };
-}
+const loadToolAvailabilityRuntime = createLazyRuntimeModule(
+  () => import("../../agents/tool-availability-explanation.js"),
+);
+const loadAgentCommandRuntime = createLazyRuntimeModule(async () => {
+  const [command, identity, readIngressSenderAdmission] = await Promise.all([
+    import("../../agents/agent-command.js"),
+    import("../../agents/agent-command-execution-identity.js"),
+    import("../../gateway/operator-admission.js").then(
+      (admission) => admission.readIngressSenderAdmission,
+    ),
+  ]);
+  return { command, identity, readIngressSenderAdmission };
+});
 
 function getSessionEntry(params: RuntimeSessionStoreReadParams): SessionEntry | undefined {
-  return loadSessionEntry(toSessionAccessScope(params));
+  warnPluginSdkDeprecation({
+    family: "session-store",
+    method: "runtime.agent.session.getSessionEntry",
+    replacement: "runtime.agent.session.getSessionEntryAsync",
+  });
+  return loadSessionEntryReadOnly(toSessionAccessScope(params));
 }
 
-function listSessionEntries(
-  params: RuntimeSessionStoreListParams = {},
-): RuntimeSessionStoreEntrySummary[] {
-  return listAccessorSessionEntries({
+const listSessionEntries: RuntimeSession["listSessionEntries"] = (params = {}) => {
+  warnPluginSdkDeprecation({
+    family: "session-store",
+    method: "runtime.agent.session.listSessionEntries",
+    replacement: "runtime.agent.session.listSessionEntriesAsync",
+  });
+  const listEntries = params.readOnly
+    ? listAccessorSessionEntriesReadOnly
+    : listAccessorSessionEntries;
+  return listEntries({
+    projection: params.projection,
+    ...(params.sessionKeys !== undefined ? { sessionKeys: params.sessionKeys } : {}),
+    ...(params.includeParticipants !== undefined
+      ? { includeParticipants: params.includeParticipants }
+      : {}),
+    ...(params.captureSource ? { captureSource: params.captureSource } : {}),
     ...(params.agentId !== undefined ? { agentId: params.agentId } : {}),
     ...(params.env !== undefined ? { env: params.env } : {}),
     ...(params.hydrateSkillPromptRefs !== undefined
@@ -118,345 +121,161 @@ function listSessionEntries(
       : {}),
     ...(params.storePath !== undefined ? { storePath: params.storePath } : {}),
   });
-}
-
-async function patchSessionEntry(
-  params: RuntimeSessionStoreEntryPatchParams,
-): Promise<SessionEntry | null> {
-  return await patchAccessorSessionEntry(toSessionAccessScope(params), params.update, {
-    fallbackEntry: params.fallbackEntry,
-    maintenanceConfig:
-      params.maintenanceConfig !== undefined
-        ? normalizeResolvedMaintenanceConfigInput(params.maintenanceConfig)
-        : undefined,
-    preserveActivity: params.preserveActivity,
-    replaceEntry: params.replaceEntry,
-  });
-}
-
-async function updateSessionStoreEntry(
-  params: RuntimeSessionStoreEntryUpdateParams,
-): Promise<SessionEntry | null> {
-  // Maintainer note: keep the legacy object-parameter API here, but route
-  // mutations through the session accessor boundary.
-  return await updateSessionEntry(
-    {
-      sessionKey: params.sessionKey,
-      storePath: params.storePath,
-    },
-    params.update,
-    {
-      skipMaintenance: params.skipMaintenance,
-      takeCacheOwnership: params.takeCacheOwnership,
-      requireWriteSuccess: params.requireWriteSuccess,
-    },
-  );
-}
-
-async function upsertSessionEntry(params: RuntimeUpsertSessionEntryParams): Promise<void> {
-  // Maintainer note: this compatibility helper has full-entry replacement
-  // semantics, so removed fields must not survive as merge leftovers.
-  await replaceSessionEntry(toSessionAccessScope(params), params.entry);
-}
-
-async function createSessionEntry(
-  params: Parameters<PluginRuntime["agent"]["session"]["createSessionEntry"]>[0],
-): Promise<Awaited<ReturnType<PluginRuntime["agent"]["session"]["createSessionEntry"]>>> {
-  // Session creation stays behind the canonical Gateway lifecycle boundary while
-  // keeping that heavier runtime out of plugin discovery and cold startup.
-  const [{ createGatewaySession }, { resolveGatewaySessionStoreTarget }] = await Promise.all([
-    import("../../gateway/session-create-service.js"),
-    import("../../gateway/session-utils.js"),
-  ]);
-  type CreatedContext = Parameters<
-    NonNullable<Parameters<typeof createGatewaySession>[0]["afterCreate"]>
-  >[0];
-  const target = resolveGatewaySessionStoreTarget({
-    cfg: params.cfg,
-    key: params.key,
-    ...(params.agentId !== undefined ? { agentId: params.agentId } : {}),
-  });
-  const cliInitial = "cliBackendId" in params.initialEntry ? params.initialEntry : undefined;
-  const harnessInitial = "agentHarnessId" in params.initialEntry ? params.initialEntry : undefined;
-  const identities = new Set([target.canonicalKey, ...target.storeKeys]);
-  return await runExclusiveSessionLifecycleMutation({
-    scope: target.storePath,
-    identities,
-    prepare: async () => {
-      // Activate the mutation fence before checking admission state. New work
-      // then queues, while pre-existing work makes creation fail without interruption.
-      if (isSessionWorkAdmissionActive(target.storePath, identities)) {
-        throw new Error(`Session "${target.canonicalKey}" is still active; retry creation later.`);
-      }
-    },
-    run: async () => {
-      const afterCreate = params.afterCreate;
-      let callbackContext: CreatedContext | undefined;
-      let finalEntryPatch: { pluginExtensions: SessionEntry["pluginExtensions"] } | undefined;
-      let rollbackExpectedEntry: SessionEntry | undefined;
-      const runAfterCreate = async (context: CreatedContext): Promise<void> => {
-        callbackContext = context;
-        rollbackExpectedEntry = structuredClone(context.entry);
-        if (!afterCreate) {
-          return;
-        }
-        const finalPatch = await afterCreate({
-          key: context.key,
-          agentId: context.agentId,
-          sessionId: context.entry.sessionId,
-          entry: structuredClone(context.entry),
-        });
-        if (finalPatch === undefined) {
-          return;
-        }
-        const patchKeys = Object.keys(finalPatch);
-        if (patchKeys.length !== 1 || patchKeys[0] !== "pluginExtensions") {
-          throw new Error("session creation final patch may only contain pluginExtensions");
-        }
-        finalEntryPatch = {
-          pluginExtensions: structuredClone(finalPatch.pluginExtensions),
-        };
-      };
-      try {
-        const matchingEntry =
-          params.recoverMatchingInitialEntry === true
-            ? getSessionEntry({
-                sessionKey: target.canonicalKey,
-                storePath: target.storePath,
-                readConsistency: "latest",
-              })
-            : undefined;
-        let recovered = false;
-        let created: { key: string; agentId: string; entry: SessionEntry };
-        if (matchingEntry) {
-          const expectedSpawnedCwd = params.spawnedCwd?.trim() || undefined;
-          const expectedExecNode = params.execNode?.trim() || undefined;
-          const expectedExecCwd = params.execCwd?.trim() || undefined;
-          const initialEntryMatches =
-            matchingEntry.initializationPending === true &&
-            matchingEntry.agentHarnessId === harnessInitial?.agentHarnessId &&
-            matchingEntry.pluginOwnerId === cliInitial?.pluginOwnerId &&
-            matchingEntry.modelSelectionLocked === params.initialEntry.modelSelectionLocked &&
-            (!cliInitial ||
-              (matchingEntry.providerOverride === cliInitial.cliBackendId &&
-                matchingEntry.modelOverride === cliInitial.model &&
-                isDeepStrictEqual(
-                  matchingEntry.cliSessionBindings?.[cliInitial.cliBackendId],
-                  cliInitial.cliSessionBinding,
-                ))) &&
-            matchingEntry.spawnedCwd === expectedSpawnedCwd &&
-            matchingEntry.execNode === expectedExecNode &&
-            matchingEntry.execCwd === expectedExecCwd &&
-            isDeepStrictEqual(matchingEntry.pluginExtensions, params.initialEntry.pluginExtensions);
-          if (!initialEntryMatches) {
-            throw new Error(
-              `Session "${target.canonicalKey}" does not match its trusted recovery state.`,
-            );
-          }
-          if (!afterCreate) {
-            throw new Error("session creation recovery requires an initializer");
-          }
-          recovered = true;
-          created = {
-            key: target.canonicalKey,
-            agentId: target.agentId,
-            entry: matchingEntry,
-          };
-          await runAfterCreate({
-            ...created,
-            storePath: target.storePath,
-          });
-        } else {
-          const result = await createGatewaySession({
-            cfg: params.cfg,
-            key: params.key,
-            ...(params.agentId !== undefined ? { agentId: params.agentId } : {}),
-            ...(params.label !== undefined ? { label: params.label } : {}),
-            ...(params.spawnedCwd !== undefined ? { spawnedCwd: params.spawnedCwd } : {}),
-            ...(params.execNode !== undefined ? { execNode: params.execNode } : {}),
-            ...(params.execCwd !== undefined ? { execCwd: params.execCwd } : {}),
-            initialEntry: {
-              ...(harnessInitial ? { agentHarnessId: harnessInitial.agentHarnessId } : {}),
-              ...(cliInitial
-                ? {
-                    pluginOwnerId: cliInitial.pluginOwnerId,
-                    providerOverride: cliInitial.cliBackendId,
-                    modelOverride: cliInitial.model,
-                    cliSessionBindings: {
-                      [cliInitial.cliBackendId]: cliInitial.cliSessionBinding,
-                    },
-                  }
-                : {}),
-              ...(params.initialEntry.modelSelectionLocked === true
-                ? { modelSelectionLocked: true }
-                : {}),
-              ...(params.initialEntry.pluginExtensions
-                ? { pluginExtensions: params.initialEntry.pluginExtensions }
-                : {}),
-              ...(afterCreate ? { initializationPending: true } : {}),
-            },
-            ...(harnessInitial ? { authorizedAgentHarnessId: harnessInitial.agentHarnessId } : {}),
-            ...(cliInitial?.pluginOwnerId ? { authorizedPluginId: cliInitial.pluginOwnerId } : {}),
-            commandSource: "plugin-runtime",
-            ...(afterCreate ? { afterCreate: runAfterCreate } : {}),
-          });
-          if (!result.ok) {
-            throw new Error(result.error.message);
-          }
-          created = result;
-        }
-        if (recovered && !finalEntryPatch) {
-          throw new Error("session creation recovery requires a final patch");
-        }
-        let finalEntry = created.entry;
-        if (afterCreate) {
-          const patch: Partial<SessionEntry> = {
-            ...finalEntryPatch,
-            initializationPending: undefined,
-          };
-          const expectedEntry = rollbackExpectedEntry;
-          if (!callbackContext || !expectedEntry) {
-            throw new Error("session creation final patch is missing its created entry");
-          }
-          const createdContext = callbackContext;
-          const finalized = await patchAccessorSessionEntry(
-            {
-              sessionKey: createdContext.key,
-              storePath: createdContext.storePath,
-            },
-            (currentEntry) => {
-              if (JSON.stringify(currentEntry) !== JSON.stringify(expectedEntry)) {
-                throw new Error(
-                  `created session ${createdContext.key} changed before finalization`,
-                );
-              }
-              return patch;
-            },
-            {
-              preserveActivity: true,
-              requireWriteSuccess: true,
-            },
-          );
-          if (!finalized) {
-            throw new Error(
-              `created session ${createdContext.key} disappeared before finalization`,
-            );
-          }
-          finalEntry = finalized;
-          // Any failure after persistence must compare rollback against the
-          // finalized snapshot, not the now-stale initializing entry.
-          rollbackExpectedEntry = structuredClone(finalized);
-        }
-        return {
-          key: created.key,
-          agentId: created.agentId,
-          sessionId: finalEntry.sessionId,
-          entry: finalEntry,
-        };
-      } catch (error) {
-        if (!callbackContext) {
-          throw error;
-        }
-        try {
-          // Delete only the untouched row created for this callback. A concurrent
-          // claimant changes the snapshot and must survive failed initialization.
-          const expectedEntry = rollbackExpectedEntry ?? callbackContext.entry;
-          const rollbackParams = {
-            agentId: callbackContext.agentId,
-            archiveTranscript: true,
-            expectedEntry,
-            expectedSessionId: callbackContext.entry.sessionId,
-            expectedUpdatedAt: expectedEntry.updatedAt,
-            storePath: callbackContext.storePath,
-            target: {
-              canonicalKey: callbackContext.key,
-              storeKeys: [callbackContext.key],
-            },
-          };
-          // Locked rows require owner-specific rollback capabilities. Unlocked
-          // initializers stay on the ordinary guarded lifecycle deletion path.
-          const rolledBack =
-            expectedEntry.modelSelectionLocked === true
-              ? expectedEntry.agentHarnessId
-                ? await rollbackAgentHarnessSessionEntryLifecycle(rollbackParams)
-                : await rollbackPluginOwnedSessionEntryLifecycle({
-                    ...rollbackParams,
-                    expectedPluginOwnerId: cliInitial?.pluginOwnerId ?? "",
-                  })
-              : await deleteSessionEntryLifecycle(rollbackParams);
-          if (!rolledBack.deleted) {
-            throw new Error(`created session ${callbackContext.key} changed before rollback`, {
-              cause: error,
-            });
-          }
-        } catch (rollbackError) {
-          const aggregateError = new AggregateError(
-            [error, rollbackError],
-            `Session initialization failed and guarded rollback did not complete for ${callbackContext.key}.`,
-            { cause: rollbackError },
-          );
-          throw aggregateError;
-        }
-        throw error;
-      }
-    },
-  });
-}
+};
 
 async function runWithSessionWorkAdmission<T>(
-  params: { storePath: string; sessionKey: string; signal?: AbortSignal },
+  input: { storePath: string; sessionKey: string; signal?: AbortSignal },
   run: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
-  const initialEntry = getSessionEntry({
-    storePath: params.storePath,
-    sessionKey: params.sessionKey,
-    readConsistency: "latest",
-  });
-  const lifecycleAbortController = new AbortController();
-  const admission = await beginSessionWorkAdmission({
-    scope: params.storePath,
-    identities: [params.sessionKey, initialEntry?.sessionId],
-    signal: params.signal,
-    onInterrupt: () =>
-      lifecycleAbortController.abort(
-        new Error("Agent work interrupted by a session lifecycle change."),
-      ),
-    assertAllowed: () => {
-      const currentEntry = getSessionEntry({
+  const params = { ...input };
+  const { withSessionTurn } = await import("../../sessions/session-controller.admission.js");
+  const memory = captureMemoryExactSessionReader(params, () => params.signal?.throwIfAborted());
+  if (memory) {
+    return admit(memory.read(params.sessionKey, "list"), () =>
+      memory.read(params.sessionKey, "list"),
+    );
+  }
+  return runAdmittedWork();
+
+  async function runAdmittedWork(): Promise<T> {
+    return withSessionEntryReadOnlyInWorker(
+      {
         storePath: params.storePath,
         sessionKey: params.sessionKey,
         readConsistency: "latest",
-      });
-      const changed = initialEntry
-        ? !currentEntry || currentEntry.sessionId !== initialEntry.sessionId
-        : Boolean(currentEntry);
-      if (changed) {
-        throw new Error(`Session "${params.sessionKey}" changed while starting work. Retry.`);
-      }
-      const archivedSessionError = resolveSessionWorkStartError(params.sessionKey, currentEntry);
-      if (archivedSessionError) {
-        throw new Error(archivedSessionError);
-      }
-    },
-  });
+      },
+      () => params.signal?.throwIfAborted(),
+      async (read, owner) => {
+        if (!read.ok) {
+          throw read.error;
+        }
+        const initialEntry = read.value;
+        const retained = owner.source?.databaseIdentity
+          ? retainPreparedSessionEntryPredicate({
+              databaseIdentity: `file:${owner.source.databaseIdentity}`,
+              sessionKey: owner.scope?.sessionKey ?? params.sessionKey,
+              entry: initialEntry,
+              matches: (before, after) =>
+                before?.sessionId === after?.sessionId &&
+                before?.lifecycleRevision === after?.lifecycleRevision,
+            })
+          : undefined;
+        try {
+          return await admit(initialEntry, () => {
+            owner.assertCurrent();
+            const current = retained?.readCurrent();
+            if (retained && !current) {
+              throw session.createSessionWorkStartChangedError(params.sessionKey);
+            }
+            return current ? current.entry : initialEntry;
+          });
+        } finally {
+          retained?.release();
+        }
+      },
+    );
+  }
 
-  try {
-    const signal = params.signal
-      ? AbortSignal.any([params.signal, lifecycleAbortController.signal])
-      : lifecycleAbortController.signal;
-    return await admission.run(async () => await run(signal));
-  } finally {
-    admission.release();
+  async function admit(
+    initialEntry: SessionEntry | undefined,
+    readCurrentEntry: () => SessionEntry | undefined,
+  ): Promise<T> {
+    const agentId = resolveSessionAgentIds({
+      config: getRuntimeConfig(),
+      sessionKey: params.sessionKey,
+    }).sessionAgentId;
+    const target = captureSessionTarget({
+      storeScope: params.storePath,
+      sessionKey: params.sessionKey,
+      incarnation: initialEntry?.sessionId,
+      agentId,
+    });
+    return await withSessionTurn(
+      {
+        target,
+        sessionKey: params.sessionKey,
+        sessionId: initialEntry?.sessionId,
+        agentId,
+        abortSignal: params.signal,
+      },
+      async (operation, turnSignal) => {
+        const interruption = new AbortController();
+        const signal = AbortSignal.any([turnSignal, interruption.signal]);
+        const effect = await beginSessionEffect({
+          producer: "plugin-agent",
+          target,
+          operation,
+          agentId,
+          signal,
+          onInterrupt: (reason) =>
+            interruption.abort(
+              reason ?? new Error("Agent work interrupted by a session lifecycle change."),
+            ),
+          assertAllowed: () => {
+            const currentEntry = readCurrentEntry();
+            if (memory) {
+              const changed = initialEntry
+                ? !currentEntry || currentEntry.sessionId !== initialEntry.sessionId
+                : Boolean(currentEntry);
+              if (changed) {
+                throw session.createSessionWorkStartChangedError(params.sessionKey);
+              }
+            }
+            const startError = session.resolveSessionWorkStartError(
+              params.sessionKey,
+              currentEntry,
+            );
+            if (startError) {
+              throw new Error(startError);
+            }
+          },
+        });
+        try {
+          return await effect.run(async () => await run(signal));
+        } finally {
+          effect.release();
+        }
+      },
+    );
   }
 }
 
-/** Creates the plugin runtime agent facade with lazy embedded-agent/session helpers. */
-export function createRuntimeAgent(): PluginRuntime["agent"] {
+function bindDiscordVoiceRead(
+  opts: Parameters<PluginRuntime["agent"]["runCommandFromIngress"]>[0],
+) {
+  const { accountId, agentId, runContext, sessionId, sessionKey } = opts;
+  const room = normalizeOptionalString(runContext?.channelContext?.chat?.voiceChannelId);
+  const senderId = runContext?.senderId;
+  if (!room || !senderId || !accountId || !agentId || !sessionKey) {
+    return undefined;
+  }
+  const runId = opts.runId ?? randomUUID();
+  const token = mintMessageActionTurnCapability({
+    agentId,
+    runId,
+    sessionKey,
+    sessionId,
+    channelReadSource: {
+      requesterAccountId: accountId,
+      requesterSenderId: senderId,
+      toolContext: { currentChannelProvider: "discord", currentChannelId: room },
+    },
+  });
+  return {
+    command: { runId, messageActionTurnCapability: token },
+    [Symbol.dispose]: () => revokeMessageActionTurnCapability(token),
+  };
+}
+
+export function createRuntimeAgent(
+  config: PluginRuntime["config"] = createRuntimeConfig(),
+): PluginRuntime["agent"] {
   const agentRuntime = {
-    defaults: { model: DEFAULT_MODEL, provider: DEFAULT_PROVIDER },
+    defaults: { model: "gpt-6-astra", provider: DEFAULT_PROVIDER },
     resolveAgentDir,
     resolveAgentWorkspaceDir,
     resolveAgentIdentity,
+    resolveSessionCatalogCreateTarget: resolveAgentCatalogCreateTarget,
     resolveThinkingDefault,
     normalizeThinkingLevel: normalizeThinkLevel,
     resolveThinkingPolicy: (params) => {
@@ -470,12 +289,17 @@ export function createRuntimeAgent(): PluginRuntime["agent"] {
               modelId: params.model,
             })
           : undefined;
+      const catalog =
+        params.catalog ??
+        buildThinkingCatalog({
+          cfg: getRuntimeConfig(),
+          provider: params.provider,
+          model: params.model,
+        });
       const profile = resolveThinkingProfile({
         ...params,
         agentRuntime: effectiveRuntime,
-        catalog: resolveRuntimeThinkingCatalog(params, () =>
-          buildConfiguredModelCatalog({ cfg: getRuntimeConfig() }),
-        ),
+        catalog: params.catalog ?? (catalog.length > 0 ? catalog : undefined),
       });
       const policy: Omit<
         ReturnType<PluginRuntime["agent"]["resolveThinkingPolicy"]>,
@@ -487,26 +311,125 @@ export function createRuntimeAgent(): PluginRuntime["agent"] {
     },
     resolveAgentTimeoutMs,
     resolveCliBackendDispatchEligibility: resolveEmbeddedCliBackendDispatchEligibility,
-    ensureAgentWorkspace,
-  } satisfies Omit<PluginRuntime["agent"], "runEmbeddedAgent" | "runEmbeddedPiAgent" | "session"> &
-    Partial<Pick<PluginRuntime["agent"], "runEmbeddedAgent" | "runEmbeddedPiAgent" | "session">>;
+    resolveCliBackendDispatchEligibilityAsync: resolveEmbeddedCliBackendDispatchEligibilityAsync,
+    ensureAgentWorkspace: ensurePluginAgentWorkspace,
+  } satisfies Omit<
+    PluginRuntime["agent"],
+    "runCommandFromIngress" | "runEmbeddedAgent" | "session" | "explainToolAvailability"
+  > &
+    Partial<
+      Pick<
+        PluginRuntime["agent"],
+        "runCommandFromIngress" | "runEmbeddedAgent" | "session" | "explainToolAvailability"
+      >
+    >;
 
+  defineCachedValue(agentRuntime, "runCommandFromIngress", () =>
+    createLazyRuntimeMethod(
+      loadAgentCommandRuntime,
+      ({ command, identity, readIngressSenderAdmission }) =>
+        async (
+          opts: Parameters<PluginRuntime["agent"]["runCommandFromIngress"]>[0],
+          runtime: Parameters<PluginRuntime["agent"]["runCommandFromIngress"]>[1],
+        ) => {
+          const channelTurn = opts.messageChannel !== undefined;
+          const { pluginId, pluginOrigin, pluginTrustedOfficialInstall } =
+            getPluginRuntimeGatewayRequestScope() ?? {};
+          const voice =
+            pluginId === "discord" &&
+            opts.messageChannel === "discord" &&
+            opts.messageProvider === "discord-voice" &&
+            opts.deliver === false;
+          if (channelTurn && opts.senderIsOwner === true) {
+            warnPluginSdkDeprecation({
+              family: "ingress-owner-claim",
+              method: "runCommandFromIngress({ senderIsOwner })",
+              replacement: "runContext.senderId",
+              pluginId,
+              compatibility: "The host ignores the claim and decides owner from the sender.",
+            });
+          }
+          return await runWithGatewayDetachedWorkContinuation(
+            async () => {
+              const cfg = channelTurn ? config.current({ clone: true }) : undefined;
+              using read =
+                voice && (pluginOrigin === "bundled" || pluginTrustedOfficialInstall)
+                  ? bindDiscordVoiceRead(opts)
+                  : undefined;
+              const result = await command.agentCommandFromGatewayIngress(
+                {
+                  ...identity.sanitizePublicAgentCommandIngressOpts(opts),
+                  ...read?.command,
+                  senderIsOwner: cfg
+                    ? readIngressSenderAdmission(cfg, {
+                        ...opts,
+                        senderId: opts.runContext?.senderId,
+                      }).grant.owner
+                    : opts.senderIsOwner === true,
+                  toolBindings: opts.toolBindings,
+                },
+                runtime,
+                undefined,
+              );
+              if (cfg && voice) {
+                const { resolveDiscordVoiceReply } = await import("./discord-voice-reply.js");
+                return resolveDiscordVoiceReply(result, cfg, opts.accountId);
+              }
+              return result;
+            },
+            `plugin:${pluginId ?? "unknown"}:run-command-from-ingress`,
+            opts.abortSignal,
+          );
+        },
+    ),
+  );
   defineCachedValue(agentRuntime, "runEmbeddedAgent", () =>
-    createLazyRuntimeMethod(loadEmbeddedAgentRuntime, (runtime) => runtime.runEmbeddedAgent),
+    createLazyRuntimeMethod(loadEmbeddedAgentRuntime, (runtime) => runtime.runPluginEmbeddedAgent),
   );
-  defineCachedValue(
-    agentRuntime,
-    "runEmbeddedPiAgent",
-    () => (agentRuntime as PluginRuntime["agent"]).runEmbeddedAgent,
+  defineCachedValue(agentRuntime, "explainToolAvailability", () =>
+    createLazyRuntimeMethod(
+      loadToolAvailabilityRuntime,
+      (runtime) =>
+        async (params: Parameters<PluginRuntime["agent"]["explainToolAvailability"]>[0]) =>
+          await runtime.explainToolAvailability({
+            ...params,
+            config: config.current({ clone: true }),
+          }),
+    ),
   );
-  defineCachedValue(agentRuntime, "session", () => ({
-    resolveStorePath,
-    createSessionEntry,
+  defineCachedValue(agentRuntime, "session", (): RuntimeSession => ({
+    resolveStorePath: resolveSessionStorePathCore,
+    createSessionEntry: createRuntimeSessionEntry,
     getSessionEntry,
+    getSessionEntryAsync,
+    getSessionEntryByIdAsync,
     listSessionEntries,
+    listSessionEntriesAsync,
+    listSessionEntriesByKeyAsync,
+    withSessionEntriesAsync,
+    createSessionEntryListReader: async (
+      params: Parameters<RuntimeSession["createSessionEntryListReader"]>[0],
+    ) =>
+      (
+        await import("../../config/sessions/session-entry-read-runtime.js")
+      ).createSessionEntryListReader(params),
     patchSessionEntry,
+    prepareSessionEntryPatch,
     upsertSessionEntry,
-    runWithWorkAdmission: runWithSessionWorkAdmission,
+    runWithWorkAdmission: async (params, run) => {
+      const admission =
+        captureGatewayRootWorkAdmissionContinuationScope() ??
+        tryBeginGatewayIndependentRootWorkAdmission(
+          `plugin:${getPluginRuntimeGatewayRequestScope()?.pluginId ?? "unknown"}:session-work`,
+          { detachedWork: true },
+        );
+      if (!admission) {
+        throw new GatewayDrainingError();
+      }
+      return admission
+        .run(() => runWithSessionWorkAdmission(params, run))
+        .finally(admission.release);
+    },
     updateSessionStoreEntry,
   }));
 

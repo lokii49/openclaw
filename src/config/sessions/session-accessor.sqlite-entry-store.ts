@@ -1,380 +1,222 @@
 import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
-import type { Selectable } from "kysely";
 import {
   executeSqliteQuerySync,
   executeSqliteQueryTakeFirstSync,
 } from "../../infra/kysely-sync.js";
-import type { DB as OpenClawAgentKyselyDatabase } from "../../state/openclaw-agent-db.generated.js";
+import {
+  retireSqliteDatabaseWriteScopes,
+  sqliteSessionIdWriteScope,
+  withoutSqliteDatabaseWriteScope,
+  withSqliteDatabaseWriteScope,
+} from "../../infra/sqlite-database-admission.js";
+import { resolveAgentIdFromSessionKey } from "../../routing/session-key.js";
 import type { OpenClawAgentDatabase } from "../../state/openclaw-agent-db.js";
+import { deferTrajectoryLogRemoval } from "../../trajectory/runtime-log.js";
+import { isInternalSessionEffectsKey } from "./internal-session-key.js";
+import { conversationPublication } from "./session-accessor.sqlite-conversation-publication.js";
+import { commitSqliteSessionDeletion } from "./session-accessor.sqlite-deletion.js";
+import { publishSessionEntryCacheInvalidation } from "./session-accessor.sqlite-entry-cache.js";
+import { clearSqliteSessionEntryPreservingWindows } from "./session-accessor.sqlite-entry-clear.js";
+import type { SqliteLifecycleTargetSnapshot } from "./session-accessor.sqlite-entry-equality.js";
+import { readExactSessionEntryRow } from "./session-accessor.sqlite-entry-read.js";
 import {
-  linkSessionConversation,
-  prepareSessionConversation,
-  upsertConversationIdentity,
-} from "./session-accessor.sqlite-conversation.js";
-import { normalizeSqliteNumber } from "./session-accessor.sqlite-normalize.js";
-import { resolveSessionEntryProvenanceRow } from "./session-accessor.sqlite-provenance.js";
-import {
-  cloneSessionEntry,
-  getSessionKysely,
-  normalizeSqliteSessionKey,
-} from "./session-accessor.sqlite-scope.js";
-import {
-  bindSqliteSessionRoot,
-  normalizeSqliteSessionEntryTimestamp,
-} from "./session-accessor.sqlite-session-row.js";
-import {
-  normalizeSqliteStatus,
-  parseSqliteSessionEntryJson as parseSessionEntryRow,
-} from "./session-accessor.sqlite-status.js";
-import {
-  readTranscriptMutationStateInTransaction,
-  writeSessionRoute,
-} from "./session-accessor.sqlite-transcript-state.js";
-import {
-  foldedSessionKeyAliasCandidates,
-  normalizeStoreSessionKey,
-  resolveSessionEntryCandidates,
-} from "./store-entry.js";
-import type { SessionEntry } from "./types.js";
+  copySessionNodeArtifactsForRepair,
+  deleteSessionDeliveryArtifacts,
+  deleteSessionNodeArtifacts,
+} from "./session-accessor.sqlite-node-artifacts.js";
+import { readSessionReferenceOwners } from "./session-accessor.sqlite-references.js";
+import { getSessionKysely } from "./session-accessor.sqlite-scope.js";
+import { parseSessionEntryJson as parseSessionEntryRow } from "./session-accessor.sqlite-status.js";
+import type { SessionEntryWritePostimages } from "./session-entry-write-postimage.js";
+import type { InternalSessionEntry as SessionEntry } from "./types.js";
 
-// Canonical owner for session_entries row selection, alias snapshots, and writes.
+export {
+  writeSessionEntry,
+  writeArchivedSessionEntries,
+} from "./session-accessor.sqlite-entry-write.js";
+export {
+  parseReadableSqliteSessionEntryRow,
+  readExactSessionEntryRow,
+  readExactSessionEntryRowValidated,
+  readSessionEntryRow,
+  type ResolvedSessionEntryRow,
+} from "./session-accessor.sqlite-entry-read.js";
+export {
+  readSessionEntryCount,
+  readSessionEntryStore,
+} from "./session-accessor.sqlite-entry-inventory.js";
+export {
+  normalizeLifecycleTarget,
+  readLifecycleTargetSnapshot,
+  readSessionIdentitySnapshot,
+  readSessionEntrySelectionSnapshot,
+  resolveLifecyclePrimaryEntry,
+} from "./session-accessor.sqlite-entry-snapshot.js";
 
-type OpenClawAgentDatabaseReader = Pick<OpenClawAgentDatabase, "db">;
-
-type SessionEntryRow = Selectable<OpenClawAgentKyselyDatabase["session_entries"]>;
-export type ResolvedSessionEntryRow = {
-  entry: SessionEntry;
-  legacyKeys: string[];
-  row: SessionEntryRow;
-};
-type SqliteSessionEntrySelectionSnapshot = {
-  selected: ResolvedSessionEntryRow | undefined;
-  selectedRows: Array<{ entry: SessionEntry; sessionKey: string }>;
-};
-type SqliteLifecycleTargetSnapshot = {
-  primary: { entry: SessionEntry; key: string } | undefined;
-  rows: Array<{ entry: SessionEntry; sessionKey: string }>;
-};
-
-class SqliteSessionMutationConflictError extends Error {
-  constructor(operationLabel: string) {
-    super(`SQLite session state changed while preparing ${operationLabel}`);
-    this.name = "SqliteSessionMutationConflictError";
-  }
-}
-
-export function readSqliteSessionIdentitySnapshot(
-  database: OpenClawAgentDatabase,
-  sessionKeys: Iterable<string>,
-): Map<string, SessionEntry> {
-  const snapshot = new Map<string, SessionEntry>();
-  for (const sessionKey of uniqueStrings([...sessionKeys].map((key) => key.trim()))) {
-    const row = readExactSessionEntryRow(database, sessionKey);
-    if (row) {
-      snapshot.set(sessionKey, cloneSessionEntry(row.entry));
-    }
-  }
-  return snapshot;
-}
-
-export function createSqliteSessionIdentitySnapshot(
-  rows: readonly { entry: SessionEntry; sessionKey: string }[],
-): Map<string, SessionEntry> {
-  return new Map(rows.map((row) => [row.sessionKey, cloneSessionEntry(row.entry)]));
-}
-
-export function readSessionEntryRow(
-  database: OpenClawAgentDatabaseReader,
-  sessionKey: string,
-): ResolvedSessionEntryRow | undefined {
-  const db = getSessionKysely(database.db);
-  const lookupKeys = collectSessionEntryLookupKeys(database, sessionKey);
-  if (lookupKeys.length === 0) {
-    return undefined;
-  }
-  const rows = executeSqliteQuerySync(
-    database.db,
-    db
-      .selectFrom("session_entries")
-      .selectAll()
-      .where("session_key", "in", lookupKeys)
-      .orderBy("session_key", "asc"),
-  ).rows;
-  const entries = new Map<string, ResolvedSessionEntryRow>();
-  for (const row of rows) {
-    const entry = parseSessionEntryRow(row);
-    if (!entry) {
-      continue;
-    }
-    entries.set(row.session_key, { entry, legacyKeys: [], row });
-  }
-  const resolved = resolveSessionEntryCandidates({
-    entries: [...entries].map(([candidateKey, value]) => ({
-      entry: value.entry,
-      sessionKey: candidateKey,
-    })),
-    sessionKey,
-  });
-  if (!resolved.existing) {
-    return undefined;
-  }
-  const selected = entries.get(resolved.existing.sessionKey);
-  return selected ? { ...selected, legacyKeys: resolved.legacyKeys } : undefined;
-}
-
-// Async updaters prepare against this complete selection. Capturing alias rows
-// prevents the commit phase from deleting a concurrently changed legacy key.
-export function readSqliteSessionEntrySelectionSnapshot(
+export function deleteSessionEntryRows(
   database: OpenClawAgentDatabase,
   sessionKey: string,
-  exact: boolean,
-): SqliteSessionEntrySelectionSnapshot {
-  const selected = exact
-    ? readExactSessionEntryRow(database, sessionKey)
-    : readSessionEntryRow(database, sessionKey);
-  const selectedKeys = collectSessionEntryLookupKeys(database, sessionKey).toSorted();
-  return {
-    selected,
-    selectedRows: selectedKeys.flatMap((candidateKey) => {
-      const row = readExactSessionEntryRow(database, candidateKey);
-      return row ? [{ entry: cloneSessionEntry(row.entry), sessionKey: candidateKey }] : [];
-    }),
-  };
-}
-
-export function assertSqliteSessionEntrySelectionUnchanged(
-  expected: SqliteSessionEntrySelectionSnapshot,
-  current: SqliteSessionEntrySelectionSnapshot,
-  operationLabel: string,
-): void {
-  const selectedMatches =
-    expected.selected?.row.session_key === current.selected?.row.session_key &&
-    sqliteSessionEntriesEqual(expected.selected?.entry, current.selected?.entry);
-  if (
-    !selectedMatches ||
-    !sqliteSessionSnapshotRowsEqual(expected.selectedRows, current.selectedRows)
-  ) {
-    throw new SqliteSessionMutationConflictError(operationLabel);
+  options: {
+    deleteOwnedWindows?: boolean;
+    deliveryCleanupKeys?: readonly string[];
+    validatedEntry?: SessionEntry;
+    postimages?: SessionEntryWritePostimages;
+    preparedReferenceOwners?: () => Map<string, string> | undefined;
+  } = {},
+): boolean {
+  const previousEntry =
+    options.validatedEntry ?? readExactSessionEntryRow(database, sessionKey)?.entry;
+  if (previousEntry) {
+    commitSqliteSessionDeletion(sessionKey, previousEntry);
   }
-}
-
-export function collectSessionEntryLookupKeys(
-  database: OpenClawAgentDatabaseReader,
-  sessionKey: string,
-): string[] {
-  const trimmedKey = sessionKey.trim();
-  if (!trimmedKey) {
-    return [];
-  }
-  const normalizedKey = normalizeStoreSessionKey(trimmedKey);
-  const lookupKeys = new Set([
-    trimmedKey,
-    normalizedKey,
-    ...foldedSessionKeyAliasCandidates(normalizedKey),
-  ]);
   const db = getSessionKysely(database.db);
-  const rows = executeSqliteQuerySync(
+  const windows = executeSqliteQuerySync(
     database.db,
-    db.selectFrom("session_entries").select("session_key").orderBy("session_key", "asc"),
+    db.selectFrom("session_windows").select("session_id").where("session_key", "=", sessionKey),
   ).rows;
-  for (const row of rows) {
-    if (normalizeStoreSessionKey(row.session_key) === normalizedKey) {
-      lookupKeys.add(row.session_key);
-    }
-  }
-  return [...lookupKeys].filter(Boolean);
-}
-
-export function readExactSessionEntryRow(
-  database: OpenClawAgentDatabaseReader,
-  sessionKey: string,
-): ResolvedSessionEntryRow | undefined {
-  const db = getSessionKysely(database.db);
-  const row = executeSqliteQueryTakeFirstSync(
-    database.db,
-    db.selectFrom("session_entries").selectAll().where("session_key", "=", sessionKey),
+  const survivingOwners =
+    options.preparedReferenceOwners?.() ??
+    readSessionReferenceOwners(
+      database,
+      new Set([sessionKey]),
+      windows.map((window) => window.session_id),
+    );
+  const survivingNodes = new Map(
+    [...new Set(survivingOwners.values())].map((key) => [
+      key,
+      executeSqliteQueryTakeFirstSync(
+        database.db,
+        db
+          .selectFrom("session_nodes")
+          .select(["current_session_id", "entry_json", "session_key", "entry_valid", "updated_at"])
+          .where("session_key", "=", key),
+      ),
+    ]),
   );
-  if (!row) {
-    return undefined;
-  }
-  const entry = parseSessionEntryRow(row);
-  return entry ? { entry, legacyKeys: [], row } : undefined;
-}
-
-export function readSqliteSessionEntryStore(
-  database: OpenClawAgentDatabase,
-): Record<string, SessionEntry> {
-  const db = getSessionKysely(database.db);
-  const rows = executeSqliteQuerySync(
-    database.db,
-    db.selectFrom("session_entries").select(["session_key", "entry_json"]).orderBy("session_key"),
-  ).rows;
-  const store: Record<string, SessionEntry> = {};
-  for (const row of rows) {
-    const entry = parseSessionEntryRow(row);
-    if (entry) {
-      store[row.session_key] = entry;
+  const ownedSessionIds: string[] = [];
+  let transcriptInventoryUnchanged = options.deleteOwnedWindows !== true;
+  for (const window of windows) {
+    const survivingKey = survivingOwners.get(window.session_id);
+    const survivingNode = survivingKey ? survivingNodes.get(survivingKey) : undefined;
+    if (survivingNode) {
+      transcriptInventoryUnchanged &&=
+        resolveAgentIdFromSessionKey(sessionKey, database.agentId) ===
+          resolveAgentIdFromSessionKey(survivingNode.session_key, database.agentId) &&
+        isInternalSessionEffectsKey(sessionKey) ===
+          isInternalSessionEffectsKey(survivingNode.session_key);
+      withSqliteDatabaseWriteScope(
+        database.db,
+        [sessionKey, survivingNode.session_key, sqliteSessionIdWriteScope(window.session_id)],
+        () =>
+          executeSqliteQuerySync(
+            database.db,
+            db
+              .updateTable("session_windows")
+              .set({ session_key: survivingNode.session_key })
+              .where("session_id", "=", window.session_id),
+          ),
+      );
+      conversationPublication.stageRows(database, {
+        nodes: [
+          {
+            ...survivingNode,
+            entry_session_id: parseSessionEntryRow(survivingNode)?.sessionId ?? null,
+          },
+        ],
+        rehomes: [
+          { kind: "rehome", sessionId: window.session_id, sessionKey: survivingNode.session_key },
+        ],
+      });
+      for (const postimage of options.postimages?.values() ?? []) {
+        if (postimage.window.session_id === window.session_id) {
+          postimage.window = { ...postimage.window, session_key: survivingNode.session_key };
+        }
+      }
+    } else {
+      ownedSessionIds.push(window.session_id);
     }
   }
-  return store;
-}
-
-export function readSqliteSessionEntryCount(database: OpenClawAgentDatabase): number {
-  const db = getSessionKysely(database.db);
-  const row = executeSqliteQueryTakeFirstSync(
+  const remainingWindow = options.deleteOwnedWindows
+    ? undefined
+    : executeSqliteQueryTakeFirstSync(
+        database.db,
+        db
+          .selectFrom("session_windows")
+          .select(["session_id", "updated_at"])
+          .where("session_key", "=", sessionKey)
+          .orderBy("updated_at", "desc")
+          .orderBy("session_id", "asc")
+          .limit(1),
+      );
+  withSqliteDatabaseWriteScope(
     database.db,
-    db.selectFrom("session_entries").select((eb) => eb.fn.countAll<number>().as("entry_count")),
+    [sessionKey, ...windows.map((window) => sqliteSessionIdWriteScope(window.session_id))],
+    () => {
+      if (options.deleteOwnedWindows) {
+        deleteSessionDeliveryArtifacts(database, sessionKey, options.deliveryCleanupKeys);
+      }
+      if (options.deleteOwnedWindows || remainingWindow) {
+        deleteSessionNodeArtifacts(database, sessionKey);
+      }
+      if (remainingWindow) {
+        clearSqliteSessionEntryPreservingWindows(database, {
+          sessionId: remainingWindow.session_id,
+          sessionKey,
+          updatedAt: remainingWindow.updated_at,
+        });
+      } else {
+        executeSqliteQuerySync(
+          database.db,
+          db.deleteFrom("session_nodes").where("session_key", "=", sessionKey),
+        );
+        for (const id of ownedSessionIds) {
+          deferTrajectoryLogRemoval(database, id);
+        }
+        conversationPublication.stageRows(database, {
+          removedNodes: [sessionKey],
+          removedWindows: ownedSessionIds,
+        });
+        retireSqliteDatabaseWriteScopes(database.db, [
+          sessionKey,
+          ...ownedSessionIds.map(sqliteSessionIdWriteScope),
+        ]);
+      }
+    },
   );
-  const count = row?.entry_count;
-  return count === undefined || count === null ? 0 : normalizeSqliteNumber(count);
+  options.postimages?.delete(sessionKey);
+  publishSessionEntryCacheInvalidation(database, { sessionKey, facts: { kind: "removed" } });
+  return transcriptInventoryUnchanged;
 }
 
-/** Lists persisted session keys without materializing their entry payloads. */
-export function readSqliteSessionEntryKeys(database: OpenClawAgentDatabaseReader): string[] {
-  const db = getSessionKysely(database.db);
-  return executeSqliteQuerySync(
-    database.db,
-    db.selectFrom("session_entries").select("session_key").orderBy("session_key", "asc"),
-  ).rows.map((row) => row.session_key);
-}
-
-export function resolveSqliteLifecyclePrimaryEntry(
+export function deleteLifecycleTargetRows(
   database: OpenClawAgentDatabase,
   target: { canonicalKey: string; storeKeys: string[] },
-): { key: string; entry: SessionEntry } | undefined {
-  let freshest: { key: string; entry: SessionEntry } | undefined;
-  for (const key of target.storeKeys) {
-    const row = readExactSessionEntryRow(database, key.trim());
-    if (!row) {
-      continue;
-    }
-    if (!freshest || (row.entry.updatedAt ?? 0) > (freshest.entry.updatedAt ?? 0)) {
-      freshest = { key, entry: row.entry };
-    }
-  }
-  return freshest ?? undefined;
-}
-
-export function readSqliteLifecycleTargetSnapshot(
-  database: OpenClawAgentDatabase,
-  target: { canonicalKey: string; storeKeys: string[] },
-): SqliteLifecycleTargetSnapshot {
-  const normalized = normalizeSqliteLifecycleTarget(target);
-  return {
-    primary: resolveSqliteLifecyclePrimaryEntry(database, normalized),
-    rows: normalized.storeKeys.flatMap((sessionKey) => {
-      const row = readExactSessionEntryRow(database, sessionKey);
-      return row ? [{ entry: cloneSessionEntry(row.entry), sessionKey }] : [];
-    }),
-  };
-}
-
-export function assertSqliteLifecycleTargetSnapshotUnchanged(
-  expected: SqliteLifecycleTargetSnapshot,
-  current: SqliteLifecycleTargetSnapshot,
-  operationLabel: string,
-): void {
-  const primaryMatches =
-    expected.primary?.key === current.primary?.key &&
-    sqliteSessionEntriesEqual(expected.primary?.entry, current.primary?.entry);
-  if (!primaryMatches || !sqliteSessionSnapshotRowsEqual(expected.rows, current.rows)) {
-    throw new SqliteSessionMutationConflictError(operationLabel);
-  }
-}
-
-export function normalizeSqliteLifecycleTarget(target: {
-  canonicalKey: string;
-  storeKeys: string[];
-}): {
-  canonicalKey: string;
-  storeKeys: string[];
-} {
-  const canonicalKey = normalizeSqliteSessionKey(target.canonicalKey);
-  return {
-    canonicalKey,
-    storeKeys: uniqueStrings([canonicalKey, ...target.storeKeys.map(normalizeSqliteSessionKey)]),
-  };
-}
-
-export function deleteSqliteSessionEntryRows(
-  database: OpenClawAgentDatabase,
-  sessionKey: string,
-): void {
-  const db = getSessionKysely(database.db);
-  executeSqliteQuerySync(
-    database.db,
-    db.deleteFrom("session_routes").where("session_key", "=", sessionKey),
-  );
-  executeSqliteQuerySync(
-    database.db,
-    db.deleteFrom("session_entries").where("session_key", "=", sessionKey),
-  );
-}
-
-export function deleteSqliteLifecycleTargetRows(
-  database: OpenClawAgentDatabase,
-  target: { canonicalKey: string; storeKeys: string[] },
-): void {
+  snapshot: SqliteLifecycleTargetSnapshot,
+  preparedReferenceOwners?: (sessionKey: string) => Map<string, string> | undefined,
+): boolean {
+  let transcriptInventoryUnchanged = true;
   for (const sessionKey of uniqueStrings([target.canonicalKey, ...target.storeKeys])) {
     const trimmed = sessionKey.trim();
     if (trimmed) {
-      deleteSqliteSessionEntryRows(database, trimmed);
+      const unchanged = deleteSessionEntryRows(database, trimmed, {
+        preparedReferenceOwners: () => preparedReferenceOwners?.(trimmed),
+        validatedEntry: snapshot.find((row) => row.sessionKey === trimmed)?.entry,
+      });
+      transcriptInventoryUnchanged &&= unchanged;
     }
   }
-}
-
-export function sqliteSessionEntriesEqual(
-  left: SessionEntry | undefined,
-  right: SessionEntry | undefined,
-): boolean {
-  if (!left || !right) {
-    return left === right;
-  }
-  return JSON.stringify(left) === JSON.stringify(right);
-}
-
-function sqliteSessionSnapshotRowsEqual(
-  left: Array<{ entry: SessionEntry; sessionKey: string }>,
-  right: Array<{ entry: SessionEntry; sessionKey: string }>,
-): boolean {
-  return (
-    left.length === right.length &&
-    left.every(
-      (row, index) =>
-        row.sessionKey === right[index]?.sessionKey &&
-        sqliteSessionEntriesEqual(row.entry, right[index]?.entry),
-    )
-  );
-}
-
-function sqliteLifecycleTargetMatchesExpectedEntry(
-  database: OpenClawAgentDatabase,
-  target: { canonicalKey: string; storeKeys: string[] },
-  expectedEntry: SessionEntry | undefined,
-): boolean {
-  const current = resolveSqliteLifecyclePrimaryEntry(database, target)?.entry;
-  if (!current || !expectedEntry) {
-    return current === expectedEntry;
-  }
-  return sqliteSessionEntriesEqual(current, expectedEntry);
-}
-
-export function assertSqliteLifecycleTargetUnchanged(
-  database: OpenClawAgentDatabase,
-  target: { canonicalKey: string; storeKeys: string[] },
-  expectedEntry: SessionEntry | undefined,
-  operation: "deleted" | "reset",
-): void {
-  if (sqliteLifecycleTargetMatchesExpectedEntry(database, target, expectedEntry)) {
-    return;
-  }
-  throw new Error(`SQLite session entry changed before ${operation} lifecycle mutation`);
+  return transcriptInventoryUnchanged;
 }
 
 export function deleteLegacySessionEntryRows(
   database: OpenClawAgentDatabase,
   legacyKeys: string[],
   sessionKey: string,
+  options: {
+    rehomeMembers?: boolean;
+    validatedEntries?: ReadonlyMap<string, SessionEntry>;
+    postimages?: SessionEntryWritePostimages;
+  } = {},
 ): void {
   if (legacyKeys.length === 0) {
     return;
@@ -384,119 +226,63 @@ export function deleteLegacySessionEntryRows(
     if (legacyKey === sessionKey) {
       continue;
     }
-    executeSqliteQuerySync(
-      database.db,
-      db.deleteFrom("session_routes").where("session_key", "=", legacyKey),
-    );
-    executeSqliteQuerySync(
-      database.db,
-      db.deleteFrom("session_entries").where("session_key", "=", legacyKey),
-    );
-  }
-}
-
-export function writeSessionEntry(
-  database: OpenClawAgentDatabase,
-  sessionKey: string,
-  entry: SessionEntry,
-): void {
-  const db = getSessionKysely(database.db);
-  const normalizedEntry = normalizeSqliteSessionEntryTimestamp(entry);
-  const updatedAt = normalizedEntry.updatedAt;
-  const previousEntry = readExactSessionEntryRow(database, sessionKey)?.entry;
-  // Registry writes snapshot the current transcript watermark so recovery can
-  // distinguish same-millisecond transcript writes before and after this row.
-  const transcriptObservedAt =
-    readTranscriptMutationStateInTransaction(database, normalizedEntry.sessionId).updatedAt ??
-    updatedAt;
-  const boundSessionRoot = bindSqliteSessionRoot({
-    entry: normalizedEntry,
-    sessionKey,
-    updatedAt,
-  });
-  const conversation = prepareSessionConversation({
-    entry: normalizedEntry,
-    sessionScope: boundSessionRoot.session_scope,
-  });
-  if (conversation) {
-    upsertConversationIdentity(database, conversation.identity, updatedAt);
-  }
-  const boundSessionRow = {
-    ...boundSessionRoot,
-    primary_conversation_id:
-      conversation?.role === "primary" ? conversation.identity.conversationRef : null,
-    transcript_observed_at: transcriptObservedAt,
-  };
-  const sessionRow = resolveSessionEntryProvenanceRow({
-    boundSessionRow,
-    database,
-    entry: normalizedEntry,
-    previousEntry,
-  });
-  executeSqliteQuerySync(
-    database.db,
-    db
-      .insertInto("sessions")
-      .values(sessionRow)
-      .onConflict((conflict) =>
-        conflict.column("session_id").doUpdateSet({
-          session_key: sessionKey,
-          session_scope: sessionRow.session_scope,
-          transcript_observed_at: transcriptObservedAt,
-          session_entry_provenance: sessionRow.session_entry_provenance,
-          acp_owned: sessionRow.acp_owned,
-          plugin_owner_id: sessionRow.plugin_owner_id,
-          hook_external_content_source: sessionRow.hook_external_content_source,
-          updated_at: updatedAt,
-          started_at: sessionRow.started_at,
-          ended_at: sessionRow.ended_at,
-          status: sessionRow.status,
-          chat_type: sessionRow.chat_type,
-          channel: sessionRow.channel,
-          account_id: sessionRow.account_id,
-          primary_conversation_id: sessionRow.primary_conversation_id,
-          model_provider: sessionRow.model_provider,
-          model: sessionRow.model,
-          agent_harness_id: sessionRow.agent_harness_id,
-          parent_session_key: sessionRow.parent_session_key,
-          spawned_by: sessionRow.spawned_by,
-          display_name: sessionRow.display_name,
-        }),
-      ),
-  );
-  if (conversation) {
-    linkSessionConversation({
-      database,
-      sessionId: sessionRow.session_id,
-      conversation,
-      updatedAt,
+    const previousEntry =
+      options.validatedEntries?.get(legacyKey) ??
+      readExactSessionEntryRow(database, legacyKey)?.entry;
+    if (previousEntry) {
+      commitSqliteSessionDeletion(legacyKey, previousEntry);
+    }
+    rehomeSessionWindows(database, sessionKey, [legacyKey], options.postimages);
+    copySessionNodeArtifactsForRepair(database, database, [legacyKey], sessionKey, {
+      includeMembers: options.rehomeMembers,
+      postimages: options.postimages,
     });
-  }
-  writeSessionRoute(database, {
-    sessionId: sessionRow.session_id,
-    sessionKey,
-    updatedAt,
-  });
-  executeSqliteQuerySync(
-    database.db,
-    db
-      .insertInto("session_entries")
-      .values({
-        session_key: sessionKey,
-        session_id: normalizedEntry.sessionId,
-        entry_json: JSON.stringify(normalizedEntry),
-        updated_at: updatedAt,
-        status: normalizeSqliteStatus(normalizedEntry.status),
-      })
-      .onConflict((conflict) =>
-        conflict.column("session_key").doUpdateSet({
-          session_id: normalizedEntry.sessionId,
-          entry_json: JSON.stringify(normalizedEntry),
-          updated_at: updatedAt,
-          status: normalizeSqliteStatus(normalizedEntry.status),
-        }),
+    withSqliteDatabaseWriteScope(database.db, [legacyKey], () =>
+      executeSqliteQuerySync(
+        database.db,
+        db.deleteFrom("session_nodes").where("session_key", "=", legacyKey),
       ),
-  );
+    );
+    retireSqliteDatabaseWriteScopes(database.db, [legacyKey]);
+    conversationPublication.stageRows(database, { removedNodes: [legacyKey] });
+    options.postimages?.delete(legacyKey);
+    const canonicalPostimage = options.postimages?.get(sessionKey);
+    if (canonicalPostimage) {
+      canonicalPostimage.changed = true;
+    }
+    publishSessionEntryCacheInvalidation(database, { sessionKey: legacyKey });
+  }
+  publishSessionEntryCacheInvalidation(database, { sessionKey });
 }
 
-/** Resolves the parent fork decision using SQLite transcript rows when totals are stale. */
+export function rehomeSessionWindows(
+  database: OpenClawAgentDatabase,
+  canonicalKey: string,
+  previousKeys: Iterable<string>,
+  postimages?: SessionEntryWritePostimages,
+): void {
+  const legacyKeys = uniqueStrings([...previousKeys].map((key) => key.trim())).filter(
+    (key) => key && key !== canonicalKey,
+  );
+  if (legacyKeys.length === 0) {
+    return;
+  }
+  const db = getSessionKysely(database.db);
+  withoutSqliteDatabaseWriteScope(database.db, () =>
+    executeSqliteQuerySync(
+      database.db,
+      db
+        .updateTable("session_windows")
+        .set({ session_key: canonicalKey })
+        .where("session_key", "in", legacyKeys),
+    ),
+  );
+  conversationPublication.stageRows(database, {
+    rehomes: [{ kind: "rehome", sessionKey: canonicalKey, previousKeys: legacyKeys }],
+  });
+  for (const postimage of postimages?.values() ?? []) {
+    if (legacyKeys.includes(postimage.window.session_key)) {
+      postimage.window = { ...postimage.window, session_key: canonicalKey };
+    }
+  }
+}

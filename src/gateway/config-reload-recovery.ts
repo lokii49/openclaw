@@ -1,4 +1,9 @@
-import type { GatewayReloadPlan } from "./config-reload-plan.js";
+import { isDeepStrictEqual } from "node:util";
+import { collectConfiguredModelRefs } from "@openclaw/model-catalog-core/configured-model-refs";
+import { resolveChannelConfigActivationFacts } from "../config/channel-config-activation.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { diffConfigPaths } from "./config-diff.js";
+import { isPluginInstallTimestampPath, type GatewayReloadPlan } from "./config-reload-plan.js";
 
 export function shouldRefreshContextWindowCache(plan: GatewayReloadPlan): boolean {
   return (
@@ -9,18 +14,114 @@ export function shouldRefreshContextWindowCache(plan: GatewayReloadPlan): boolea
         path.startsWith("models.") ||
         path === "agents" ||
         path === "agents.defaults" ||
-        path === "agents.list" ||
-        path.startsWith("agents.list.") ||
+        path === "agents.entries" ||
+        path.startsWith("agents.entries.") ||
         path === "agents.defaults.workspace" ||
         path.startsWith("agents.defaults.workspace."),
     )
   );
 }
 
+export function doesReloadAffectPluginCapabilities(
+  plan: GatewayReloadPlan,
+  previousConfig: OpenClawConfig,
+  nextConfig: OpenClawConfig,
+): boolean {
+  return (
+    plan.reloadPlugins ||
+    !isDeepStrictEqual(
+      resolveChannelConfigActivationFacts(previousConfig),
+      resolveChannelConfigActivationFacts(nextConfig),
+    )
+  );
+}
+
+export function doesReloadAffectProviderAuth(
+  plan: GatewayReloadPlan,
+  previousConfig: OpenClawConfig,
+  nextConfig: OpenClawConfig,
+): boolean {
+  return (
+    doesReloadAffectPluginCapabilities(plan, previousConfig, nextConfig) ||
+    resolveModelRuntimeReloadPaths(plan, previousConfig, nextConfig).some(
+      isProviderAuthRelevantReloadPath,
+    ) ||
+    !isDeepStrictEqual(
+      collectConfiguredModelRefs(previousConfig),
+      collectConfiguredModelRefs(nextConfig),
+    )
+  );
+}
+
+export function resolveModelRuntimeReloadPaths(
+  plan: GatewayReloadPlan,
+  previousConfig: OpenClawConfig,
+  nextConfig: OpenClawConfig,
+): string[] {
+  const noopTimestamps = new Set(plan.noopPaths.filter(isPluginInstallTimestampPath));
+  return [...plan.changedPaths, ...diffConfigPaths(previousConfig, nextConfig)].filter(
+    (path) => !noopTimestamps.has(path),
+  );
+}
+
+const PROVIDER_AUTH_RELEVANT_CONFIG_ROOTS = new Set([
+  "auth",
+  "env",
+  "models",
+  "plugins",
+  "secrets",
+]);
+const PROVIDER_AUTH_RELEVANT_AGENT_SUBFIELDS = new Set([
+  "agentDir",
+  "agentRuntime",
+  "default",
+  "id",
+  "imageModel",
+  "mediaModels",
+  "model",
+  "models",
+  "modelPolicy",
+  "pdfModel",
+  "runtime",
+  "utilityModel",
+  "voiceModel",
+  "workspace",
+]);
+
+function isAuthRelevantAgentSubfield(field: string | undefined, next: string | undefined): boolean {
+  if (field === undefined) {
+    return true;
+  }
+  if (PROVIDER_AUTH_RELEVANT_AGENT_SUBFIELDS.has(field)) {
+    return true;
+  }
+  return field === "subagents" && (next === undefined || next === "model");
+}
+
+export function isProviderAuthRelevantReloadPath(path: string): boolean {
+  const segments = path.split(".");
+  const [head = "", second, third, fourth] = segments;
+  if (PROVIDER_AUTH_RELEVANT_CONFIG_ROOTS.has(head)) {
+    return true;
+  }
+  if (head !== "agents") {
+    return false;
+  }
+  if (second === undefined || second === "list") {
+    return true;
+  }
+  if (second === "defaults") {
+    return isAuthRelevantAgentSubfield(third, segments[3]);
+  }
+  if (second === "entries") {
+    return isAuthRelevantAgentSubfield(fourth, segments[4]);
+  }
+  return false;
+}
+
 export function reloadPlanNeedsRecovery(plan: GatewayReloadPlan): boolean {
   return (
     plan.restartCron ||
-    plan.restartHealthMonitor ||
     plan.restartGmailWatcher ||
     plan.reloadPlugins ||
     plan.restartChannels.size > 0 ||

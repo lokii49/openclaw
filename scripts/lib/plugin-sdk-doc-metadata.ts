@@ -1,4 +1,3 @@
-// Plugin Sdk Doc Metadata script supports OpenClaw repository automation.
 export type PluginSdkDocCategory =
   | "channel"
   | "core"
@@ -12,17 +11,19 @@ type PluginSdkDocMetadata = {
 };
 
 export const pluginSdkDocMetadata = {
-  index: {
-    category: "legacy",
+  "gateway-ingress": {
+    category: "core",
+  },
+  "database-engine-runtime": { category: "runtime" },
+  "database-engine-worker-runtime": { category: "runtime" },
+  "control-ui-link-reader": {
+    category: "core",
   },
   core: {
     category: "core",
   },
   health: {
     category: "core",
-  },
-  sandbox: {
-    category: "runtime",
   },
   "approval-runtime": {
     category: "runtime",
@@ -39,13 +40,7 @@ export const pluginSdkDocMetadata = {
   "approval-gateway-runtime": {
     category: "runtime",
   },
-  "approval-reference-runtime": {
-    category: "runtime",
-  },
   "approval-native-runtime": {
-    category: "runtime",
-  },
-  "approval-reaction-runtime": {
     category: "runtime",
   },
   "approval-reply-runtime": {
@@ -54,19 +49,10 @@ export const pluginSdkDocMetadata = {
   "plugin-entry": {
     category: "core",
   },
-  "access-groups": {
-    category: "channel",
-  },
   "channel-actions": {
     category: "channel",
   },
   "channel-config-schema": {
-    category: "channel",
-  },
-  "channel-config-schema-legacy": {
-    category: "channel",
-  },
-  "chat-channel-ids": {
     category: "channel",
   },
   "channel-contract": {
@@ -78,23 +64,17 @@ export const pluginSdkDocMetadata = {
   "channel-ingress-runtime": {
     category: "channel",
   },
-  "channel-reply-pipeline": {
+  "channel-outbound": {
     category: "channel",
   },
   "channel-setup": {
     category: "channel",
   },
-  "command-auth": {
-    category: "channel",
-  },
-  zalouser: {
+  "channel-dm-policy": {
     category: "channel",
   },
   "command-status": {
     category: "channel",
-  },
-  "command-status-runtime": {
-    category: "runtime",
   },
   "secret-input": {
     category: "channel",
@@ -102,40 +82,25 @@ export const pluginSdkDocMetadata = {
   "webhook-ingress": {
     category: "channel",
   },
-  "provider-onboard": {
-    category: "provider",
-  },
-  "provider-oauth-runtime": {
-    category: "provider",
-  },
-  "message-tool-delivery-hints": {
-    category: "runtime",
-  },
-  "tool-results": {
-    category: "utilities",
-  },
   "widget-html": {
     category: "utilities",
   },
-  "provider-selection-runtime": {
-    category: "provider",
-  },
-  "provider-catalog-live-runtime": {
-    category: "provider",
-  },
-  "provider-model-types": {
-    category: "provider",
-  },
   "runtime-store": {
+    category: "runtime",
+  },
+  "plugin-command-runtime": {
+    category: "runtime",
+  },
+  "context-engine-transcript-runtime": {
     category: "runtime",
   },
   "session-store-runtime": {
     category: "runtime",
   },
-  "session-transcript-runtime": {
+  "conversation-binding-inspection-runtime": {
     category: "runtime",
   },
-  "sqlite-runtime": {
+  "agent-scope-runtime": {
     category: "runtime",
   },
   "agent-runtime": {
@@ -144,25 +109,19 @@ export const pluginSdkDocMetadata = {
   "agent-harness-runtime": {
     category: "runtime",
   },
-  "speech-core": {
-    category: "provider",
+  "agent-workspace-runtime": {
+    category: "runtime",
   },
   "speech-settings": {
     category: "provider",
-  },
-  "realtime-voice": {
-    category: "provider",
-  },
-  "tts-runtime": {
-    category: "runtime",
-  },
-  "inline-image-data-url-runtime": {
-    category: "runtime",
   },
   "allow-from": {
     category: "utilities",
   },
   "reply-payload": {
+    category: "utilities",
+  },
+  "media-local-roots": {
     category: "utilities",
   },
 } as const satisfies Record<string, PluginSdkDocMetadata>;

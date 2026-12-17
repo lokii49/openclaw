@@ -1,284 +1,266 @@
-// Gateway cron lazy loader.
-// Defers scheduler startup until cron is touched by runtime or API handlers.
-import type { CliDeps } from "../cli/deps.types.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { resolveCronJobsStorePath } from "../cron/store.js";
-import { createLazyPromiseLoader } from "../shared/lazy-runtime.js";
-import type { GatewayCronServiceContract } from "./server-cron-contract.js";
-import type { GatewayCronState } from "./server-cron.js";
+import { tryResolveAmbientOwnerAgentId } from "../agents/agent-scope-config.js";
+import { DEFAULT_CRON_ENABLED } from "../config/cron-limits.js";
+import { readRuntimeConfig } from "../config/runtime-snapshot.js";
+import {
+  getGatewayServiceInstallation,
+  withGatewayServiceInstallation,
+} from "../infra/gateway-service-installation-context.js";
+import { captureSqliteReadOnlyWorkerScope } from "../infra/sqlite-readonly-worker-context.js";
+import { getSpawnBroker, runWithSpawnBroker } from "../process/spawn-broker/context.js";
+import { createLazyPromiseLoader, createLazyRuntimeMethodBinder } from "../shared/lazy-runtime.js";
+import { measureGatewayCloseStep } from "./restart-trace.js";
+import type {
+  GatewayCronServiceContract,
+  GatewayCronExitWatcherHandoff,
+  GatewayCronState,
+} from "./server-cron-contract.js";
+import type { buildGatewayCronService } from "./server-cron.js";
+import { expectSessionAutomationSource } from "./session-automation-index.js";
 
-type LazyGatewayCronParams = {
-  cfg: OpenClawConfig;
-  deps: CliDeps;
-  broadcast: (event: string, payload: unknown, opts?: { dropIfSlow?: boolean }) => void;
-  env?: NodeJS.ProcessEnv;
-};
-
-type LoadedGatewayCronState = {
-  state: GatewayCronState;
-  phase: "idle" | "starting" | "started" | "stopped";
-  startPromise: Promise<void> | null;
-  startGeneration: number | null;
-  schedulingPaused: boolean;
-  underlyingStartInFlight: boolean;
-  underlyingStarted: boolean;
-};
-
-/** Creates a cron state proxy that imports the real cron service on first use. */
-export function createLazyGatewayCronState(params: LazyGatewayCronParams): GatewayCronState {
+export function createLazyGatewayCronState(
+  params: Parameters<typeof buildGatewayCronService>[0],
+): GatewayCronState {
+  const spawnBroker = getSpawnBroker();
+  const installationContext = { installation: getGatewayServiceInstallation() };
+  const runWithReadOnlyWorkers = captureSqliteReadOnlyWorkerScope();
   const env = params.env ?? process.env;
-  const storePath = resolveCronJobsStorePath(params.cfg.cron?.store, env);
-  const cronEnabled = env.OPENCLAW_SKIP_CRON !== "1" && params.cfg.cron?.enabled !== false;
-  let loaded: LoadedGatewayCronState | null = null;
+  const storePath = params.storePath;
+  const cronEnabled =
+    env.OPENCLAW_SKIP_CRON !== "1" && (params.cfg.cron?.enabled ?? DEFAULT_CRON_ENABLED);
+  if (cronEnabled) {
+    expectSessionAutomationSource();
+  }
+  let loaded: GatewayCronState | null = null;
   let stopped = false;
+  let closed = false;
   let lifecycleGeneration = 0;
+  let exitWatcherHandoff: GatewayCronExitWatcherHandoff | undefined;
+  let exitWatcherHandoffStop: Promise<void> | undefined;
   let schedulingPaused = false;
-  const schedulingResumeWaiters = new Set<() => void>();
-  const releaseSchedulingResumeWaiters = () => {
-    const waiters = Array.from(schedulingResumeWaiters);
-    schedulingResumeWaiters.clear();
-    for (const resolve of waiters) {
-      resolve();
+  const assertOpen = () => {
+    if (closed) {
+      throw new Error("Cron service is closed");
     }
-  };
-  const waitForSchedulingResume = async () => {
-    if (!schedulingPaused) {
-      return;
-    }
-    await new Promise<void>((resolve) => {
-      schedulingResumeWaiters.add(resolve);
-    });
   };
   const cronStateLoader = createLazyPromiseLoader(
     () =>
       import("./server-cron.js").then(({ buildGatewayCronService }) => {
-        loaded = {
-          state: buildGatewayCronService(params),
-          phase: "idle",
-          startPromise: null,
-          startGeneration: null,
-          schedulingPaused: false,
-          underlyingStartInFlight: false,
-          underlyingStarted: false,
-        };
+        assertOpen();
+        loaded = runWithSpawnBroker(spawnBroker, () =>
+          runWithReadOnlyWorkers(() =>
+            withGatewayServiceInstallation(installationContext, () =>
+              buildGatewayCronService(params),
+            ),
+          ),
+        );
         if (schedulingPaused) {
-          loaded.state.cron.pauseScheduling();
-          loaded.schedulingPaused = true;
+          loaded.cron.pauseScheduling();
         }
         return loaded;
       }),
     { cacheRejections: true },
   );
 
-  const load = async (): Promise<LoadedGatewayCronState> => {
+  const load = async (): Promise<GatewayCronState> => {
+    assertOpen();
     if (loaded) {
       return loaded;
     }
-    // Share the same import promise across concurrent API calls so only one
-    // scheduler instance is built for a Gateway process.
     return await cronStateLoader.load();
+  };
+  const runWithInstallation = <T>(run: () => T): T =>
+    withGatewayServiceInstallation(installationContext, run);
+  const bindOwnedCron = (loadState: () => Promise<GatewayCronState>) => {
+    const bind = createLazyRuntimeMethodBinder(loadState);
+    return <TArgs extends unknown[], TResult>(
+      select: (state: GatewayCronState) => (...args: TArgs) => TResult,
+    ) => {
+      const method = bind(select);
+      return (...args: TArgs) => runWithInstallation(() => method(...args));
+    };
+  };
+  const bindCron = bindOwnedCron(load);
+  const bindStartedCron = bindOwnedCron(async () => {
+    const resolved = await load();
+    if (!stopped) {
+      await cron.start();
+    }
+    return resolved;
+  });
+
+  const stopResolvedCron = async (resolved: GatewayCronState): Promise<void> =>
+    runWithInstallation(async () => {
+      if (exitWatcherHandoff) {
+        await (exitWatcherHandoffStop ??= exitWatcherHandoff.stopOwner());
+      } else if (resolved.cron.stopAndDrain) {
+        await resolved.cron.stopAndDrain();
+      } else {
+        resolved.cron.stop();
+        await resolved.stopStreamWatchers();
+      }
+    });
+
+  const stopLoadedCronAndDrain = async (handoff?: GatewayCronExitWatcherHandoff): Promise<void> => {
+    closed = true;
+    stopped = true;
+    lifecycleGeneration += 1;
+    exitWatcherHandoff ??= handoff;
+    const resolved = loaded;
+    if (resolved) {
+      await measureGatewayCloseStep("restart.close.cron-owner", () => stopResolvedCron(resolved));
+    }
   };
 
   const cron: GatewayCronServiceContract = {
     async start() {
       stopped = false;
-      const generation = lifecycleGeneration;
-      const startCancelled = () => stopped || generation !== lifecycleGeneration;
       const resolved = await load();
-      const hasStarted = () => resolved.phase === "started";
-      if (startCancelled()) {
-        return;
-      }
-      if (hasStarted()) {
-        return;
-      }
-      if (resolved.startPromise) {
-        const pendingGeneration = resolved.startGeneration;
-        try {
-          await resolved.startPromise;
-        } catch (err) {
-          if (pendingGeneration === generation) {
-            throw err;
-          }
-        }
-        if (startCancelled() || hasStarted()) {
-          return;
-        }
-        if (pendingGeneration !== generation) {
-          await cron.start();
-          return;
-        }
-      }
-      resolved.phase = "starting";
-      resolved.startGeneration = generation;
-      const startPromise = (async () => {
-        await waitForSchedulingResume();
-        if (startCancelled()) {
-          resolved.phase = "stopped";
-          return;
-        }
-        if (resolved.schedulingPaused) {
-          resolved.state.cron.resumeScheduling();
-          resolved.schedulingPaused = false;
-        }
-        resolved.underlyingStartInFlight = true;
-        try {
-          await resolved.state.cron.start();
-          resolved.underlyingStarted = true;
-        } catch (err) {
-          resolved.underlyingStarted = false;
-          resolved.phase = startCancelled() ? "stopped" : "idle";
-          throw err;
-        } finally {
-          resolved.underlyingStartInFlight = false;
-        }
-        if (startCancelled()) {
-          resolved.phase = "stopped";
-          resolved.underlyingStarted = false;
-          resolved.state.cron.stop();
-          resolved.state.stopExitWatchers?.();
-          return;
-        }
-        if (schedulingPaused) {
-          resolved.state.cron.pauseScheduling();
-          resolved.schedulingPaused = true;
-        }
-        // Arm on-exit watchers for jobs loaded from the store at startup (no
-        // change event fires for already-persisted jobs).
-        try {
-          if (resolved.state.cronEnabled) {
-            await resolved.state.reconcileExitWatchers?.();
-          }
-        } catch (err) {
-          resolved.phase = startCancelled() ? "stopped" : "started";
-          throw err;
-        }
-        if (startCancelled()) {
-          resolved.phase = "stopped";
-          resolved.underlyingStarted = false;
-          resolved.state.cron.stop();
-          resolved.state.stopExitWatchers?.();
-          return;
-        }
-        resolved.phase = "started";
-      })();
-      resolved.startPromise = startPromise;
-      try {
-        await startPromise;
-      } finally {
-        if (resolved.startPromise === startPromise) {
-          resolved.startPromise = null;
-          resolved.startGeneration = null;
-        }
+      if (!stopped) {
+        await runWithInstallation(() => resolved.cron.start());
       }
     },
     stop() {
       stopped = true;
       lifecycleGeneration += 1;
-      releaseSchedulingResumeWaiters();
       if (loaded) {
-        loaded.phase = "stopped";
-        loaded.underlyingStarted = false;
-        loaded.state.cron.stop();
-        loaded.state.stopExitWatchers?.();
+        runWithInstallation(() => loaded?.cron.stop());
         return;
       }
       const loading = cronStateLoader.peek();
       if (loading) {
-        // Stop may happen while the dynamic import is still in flight; attach a
-        // cleanup continuation instead of forcing cron to load synchronously.
         void loading
           .then((resolved) => {
             if (!stopped) {
               return;
             }
-            resolved.phase = "stopped";
-            resolved.underlyingStarted = false;
-            resolved.state.cron.stop();
-            resolved.state.stopExitWatchers?.();
+            runWithInstallation(() => resolved.cron.stop());
           })
           .catch(() => {});
       }
     },
+    async stopAndDrain() {
+      await stopLoadedCronAndDrain();
+    },
     pauseScheduling() {
       schedulingPaused = true;
       if (loaded) {
-        loaded.state.cron.pauseScheduling();
-        loaded.schedulingPaused = true;
+        runWithInstallation(() => loaded?.cron.pauseScheduling());
       }
     },
     resumeScheduling() {
       schedulingPaused = false;
-      releaseSchedulingResumeWaiters();
-      if (
-        loaded &&
-        loaded.schedulingPaused &&
-        (loaded.underlyingStarted || loaded.underlyingStartInFlight)
-      ) {
-        loaded.state.cron.resumeScheduling();
-        loaded.schedulingPaused = false;
-      }
+      runWithInstallation(() => loaded?.cron.resumeScheduling());
     },
     getSuspensionBlockerCount() {
-      const loadedBlockers = loaded?.state.cron.getSuspensionBlockerCount?.() ?? 0;
-      return loaded?.phase === "starting" ? Math.max(1, loadedBlockers) : loadedBlockers;
+      return loaded?.cron.getSuspensionBlockerCount?.() ?? 0;
     },
-    async status() {
-      return await (await load()).state.cron.status();
+    status: bindCron((state) => state.cron.status.bind(state.cron)),
+    list: bindCron((state) => state.cron.list.bind(state.cron)),
+    listPage: bindCron((state) => state.cron.listPage.bind(state.cron)),
+    add: bindCron((state) => state.cron.add.bind(state.cron)),
+    update: bindCron((state) => state.cron.update.bind(state.cron)),
+    updateWithPrecondition: bindCron((state) => state.cron.updateWithPrecondition.bind(state.cron)),
+    remove: bindCron((state) => state.cron.remove.bind(state.cron)),
+    removeStaleJobFamily: bindCron((state) => state.cron.removeStaleJobFamily.bind(state.cron)),
+    async removeAgentJobsTransactional(agentId, commit) {
+      const current = await load();
+      return await runWithInstallation(() =>
+        current.cron.removeAgentJobsTransactional(agentId, commit),
+      );
     },
-    async list(opts) {
-      return await (await load()).state.cron.list(opts);
-    },
-    async listPage(opts) {
-      return await (await load()).state.cron.listPage(opts);
-    },
-    async add(input, opts) {
-      return await (await load()).state.cron.add(input, opts);
-    },
-    async update(id, patch) {
-      return await (await load()).state.cron.update(id, patch);
-    },
-    async updateWithPrecondition(id, patch, precondition) {
-      return await (await load()).state.cron.updateWithPrecondition(id, patch, precondition);
-    },
-    async remove(id) {
-      return await (await load()).state.cron.remove(id);
-    },
-    async run(id, mode, opts) {
-      return await (await load()).state.cron.run(id, mode, opts);
-    },
-    async enqueueRun(id, mode) {
-      return await (await load()).state.cron.enqueueRun(id, mode);
+    quiesceJobs: bindCron((state) => state.cron.quiesceJobs.bind(state.cron)),
+    run: bindStartedCron((state) => state.cron.run.bind(state.cron)),
+    enqueueRun: bindStartedCron((state) => state.cron.enqueueRun.bind(state.cron)),
+    waitForManualRun: bindCron((state) => state.cron.waitForManualRun.bind(state.cron)),
+    readEventSources: bindCron((state) => state.cron.readEventSources.bind(state.cron)),
+    runEvent: bindCron((state) => state.cron.runEvent.bind(state.cron)),
+    getStoreKey() {
+      const storeKey = loaded?.cron.getStoreKey?.();
+      if (!storeKey) {
+        throw new Error("Cron store is not prepared; read cron jobs first");
+      }
+      return storeKey;
     },
     getJob(id) {
-      if (!loaded) {
-        return undefined;
-      }
-      return loaded.state.cron.getJob(id);
+      return loaded?.cron.getJob(id);
     },
-    async readJob(id) {
-      return await (await load()).state.cron.readJob(id);
+    acceptsScriptPayload(job, script) {
+      return loaded?.cron.acceptsScriptPayload(job, script) ?? false;
     },
-    getDefaultAgentId() {
-      if (!loaded) {
-        return undefined;
-      }
-      return loaded.state.cron.getDefaultAgentId();
+    getLoadedJobs() {
+      return loaded?.cron.getLoadedJobs();
     },
-    wake(opts) {
-      if (!loaded) {
-        // A wake should kick off lazy loading but cannot claim success before
-        // cron exists and knows whether the target job is wakeable.
-        void load();
+    readJob: bindCron((state) => state.cron.readJob.bind(state.cron)),
+    recordReview: bindCron((state) => state.cron.recordReview.bind(state.cron)),
+    async readScratch(id, options) {
+      options?.assertCurrent?.();
+      const current = await load();
+      options?.assertCurrent?.();
+      return await runWithInstallation(() => current.cron.readScratch(id, options));
+    },
+    writeScratch: bindCron((state) => state.cron.writeScratch.bind(state.cron)),
+    getDefaultAgentId: () => tryResolveAmbientOwnerAgentId(readRuntimeConfig()),
+    async prepareWake() {
+      await load();
+    },
+    async wake(opts) {
+      if (closed) {
         return { ok: false };
       }
-      return loaded.state.cron.wake(opts);
+      if (!loaded) {
+        void load().catch(() => {});
+        return { ok: false };
+      }
+      const current = loaded;
+      return runWithInstallation(() => current.cron.wake(opts));
     },
   };
 
   return {
     cron,
+    get readHeartbeatSummary() {
+      return loaded?.readHeartbeatSummary;
+    },
+    deferHookWake: async (opts) => {
+      const generation = lifecycleGeneration;
+      const commitGuard = () => {
+        opts.commitGuard();
+        if (stopped || lifecycleGeneration !== generation) {
+          throw new Error("Scheduled Hook wake owner changed; retry the request");
+        }
+      };
+      commitGuard();
+      const current = await load();
+      commitGuard();
+      const defer = current.deferHookWake;
+      if (!defer) {
+        throw new Error("Scheduled Hook wake admission is unavailable; restart the Gateway");
+      }
+      return await runWithInstallation(() => defer({ ...opts, commitGuard }));
+    },
     storePath,
     cronEnabled,
+    prepareExitWatcherHandoff: async (): Promise<GatewayCronExitWatcherHandoff | undefined> => {
+      if (closed) {
+        return undefined;
+      }
+      const loading = cronStateLoader.peek();
+      const resolved = loaded ?? (loading ? await loading : null);
+      const handoff = await runWithInstallation(() => resolved?.prepareExitWatcherHandoff?.());
+      if (!handoff) {
+        return undefined;
+      }
+      return {
+        ...handoff,
+        stopOwner: async () => {
+          await stopLoadedCronAndDrain(handoff);
+        },
+      };
+    },
+    reconcileExitWatchers: bindCron((state) => state.reconcileExitWatchers.bind(state)),
+    reconcileStreamWatchers: bindCron((state) => state.reconcileStreamWatchers.bind(state)),
+    async stopStreamWatchers() {
+      await runWithInstallation(() => loaded?.stopStreamWatchers());
+    },
   };
 }

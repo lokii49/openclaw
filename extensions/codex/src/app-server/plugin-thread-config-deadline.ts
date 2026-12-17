@@ -1,6 +1,10 @@
-/** Enforces one bounded startup budget across Codex plugin config discovery. */
+import {
+  AgentHarnessPreflightError,
+  type EmbeddedRunAttemptParams,
+} from "openclaw/plugin-sdk/agent-harness-runtime";
 import {
   defaultCodexAppInventoryCache,
+  resolveCodexPluginThreadAppCacheKey,
   type CodexAppInventoryCache,
 } from "./app-inventory-cache.js";
 import type { CodexAppServerClient } from "./client.js";
@@ -10,7 +14,11 @@ import {
   type ResolvedCodexPluginsPolicy,
 } from "./config.js";
 import { disableCodexPluginThreadConfig } from "./dynamic-tool-build.js";
-import { resolveRecoverableCodexPluginConfigKeys } from "./plugin-inventory.js";
+import {
+  createCodexAppInventoryRequest,
+  resolveRecoverableCodexPluginConfigKeys,
+  type CodexPluginRuntimeRequest,
+} from "./plugin-inventory.js";
 import {
   defaultCodexPluginMetadataCache,
   type CodexPluginMetadataCache,
@@ -18,11 +26,17 @@ import {
 import {
   buildCodexPluginThreadConfig,
   buildCodexPluginThreadConfigTimeoutFallback,
-  shouldBuildCodexPluginThreadConfig,
+  buildCodexPluginThreadConfigInputFingerprint,
   type CodexPluginThreadConfig,
 } from "./plugin-thread-config.js";
+import {
+  buildScheduledCodexAppAuthorityInputFingerprint,
+  intersectCodexPluginThreadConfigWithScheduledAuthority,
+  readCurrentCodexScheduledAppPolicy,
+} from "./scheduled-app-authority.js";
+import { withAbortableTimeout } from "./timeout.js";
 
-const CODEX_PLUGIN_THREAD_CONFIG_MAX_TIMEOUT_MS = 5_000;
+const CODEX_PLUGIN_THREAD_CONFIG_MAX_TIMEOUT_MS = 60_000;
 const CODEX_PLUGIN_THREAD_CONFIG_TIMEOUT_DIVISOR = 4;
 const CODEX_PLUGIN_THREAD_CONFIG_MIN_TIMEOUT_MS = 100;
 
@@ -34,11 +48,17 @@ type CodexPluginThreadConfigDeadlineRequest = (
 
 type BuildCodexPluginThreadConfigWithinDeadlineParams = Omit<
   Parameters<typeof buildCodexPluginThreadConfig>[0],
-  "request"
+  "request" | "policy"
 > & {
+  policy: ResolvedCodexPluginsPolicy;
   requestTimeoutMs: number;
   signal: AbortSignal;
   request: CodexPluginThreadConfigDeadlineRequest;
+  failClosedOnTimeout?: boolean;
+  transform?: (
+    config: CodexPluginThreadConfig,
+    request: CodexPluginRuntimeRequest,
+  ) => Promise<CodexPluginThreadConfig>;
 };
 
 class CodexPluginThreadConfigDeadlineError extends Error {
@@ -48,23 +68,25 @@ class CodexPluginThreadConfigDeadlineError extends Error {
   }
 }
 
-/** Resolves the plugin policy state reused throughout app-server startup. */
 export function resolveCodexPluginThreadConfigStartupPolicy(params: {
   pluginConfig: CodexPluginConfig;
   nativeToolSurfaceEnabled: boolean;
+  hostedAppsSupported?: boolean;
+  scheduledRuntimeAuthority?: EmbeddedRunAttemptParams["scheduledRuntimeAuthority"];
 }) {
+  const pluginThreadConfigPluginConfig =
+    params.hostedAppsSupported !== false &&
+    (params.nativeToolSurfaceEnabled || params.scheduledRuntimeAuthority)
+      ? params.pluginConfig
+      : disableCodexPluginThreadConfig(params.pluginConfig);
+  const policy = resolveCodexPluginsPolicy(pluginThreadConfigPluginConfig);
   const pluginThreadConfigRequired =
-    !params.nativeToolSurfaceEnabled || shouldBuildCodexPluginThreadConfig(params.pluginConfig);
-  // Restricted runs still need a config so thread/start carries an explicit
-  // apps._default denial patch without app/list discovery.
-  const pluginThreadConfigPluginConfig = params.nativeToolSurfaceEnabled
-    ? params.pluginConfig
-    : disableCodexPluginThreadConfig(params.pluginConfig);
-  const resolvedPluginPolicy = pluginThreadConfigRequired
-    ? resolveCodexPluginsPolicy(pluginThreadConfigPluginConfig)
-    : undefined;
+    params.hostedAppsSupported === false ||
+    Boolean(params.scheduledRuntimeAuthority) ||
+    !params.nativeToolSurfaceEnabled ||
+    policy.configured;
+  const resolvedPluginPolicy = pluginThreadConfigRequired ? policy : undefined;
   return {
-    pluginThreadConfigRequired,
     pluginThreadConfigPluginConfig,
     resolvedPluginPolicy,
     enabledPluginConfigKeys: resolvedPluginPolicy
@@ -76,147 +98,158 @@ export function resolveCodexPluginThreadConfigStartupPolicy(params: {
   };
 }
 
-/** Builds plugin config without allowing sequential RPC timeouts to consume the turn. */
 async function buildCodexPluginThreadConfigWithinDeadline(
   params: BuildCodexPluginThreadConfigWithinDeadlineParams,
 ): Promise<CodexPluginThreadConfig> {
-  const { requestTimeoutMs, signal, request, ...buildParams } = params;
+  const { requestTimeoutMs, signal, request, failClosedOnTimeout, transform, ...buildParams } =
+    params;
+  signal.throwIfAborted();
   const timeoutMs = resolveCodexPluginThreadConfigTimeoutMs(requestTimeoutMs);
-  // One deadline owns the whole config build; every RPC gets only the remaining
-  // budget so discovery cannot consume one full request timeout per call.
-  const deadlineMs = Date.now() + timeoutMs;
-  try {
-    return await waitForCodexPluginThreadConfigBuild({
-      signal,
-      timeoutMs,
-      build: () =>
-        buildCodexPluginThreadConfig({
-          ...buildParams,
-          request: (method, requestParams) => {
-            const remainingTimeoutMs = deadlineMs - Date.now();
-            if (remainingTimeoutMs <= 0) {
-              throw new CodexPluginThreadConfigDeadlineError();
-            }
-            return request(method, requestParams, {
-              timeoutMs: remainingTimeoutMs,
-              signal,
-            });
-          },
-        }),
-    });
-  } catch (error) {
-    if (signal.aborted || !isCodexPluginThreadConfigTimeoutError(error)) {
+  const deadlineMs = performance.now() + timeoutMs;
+  const searchDeadlineMs = deadlineMs - timeoutMs / 2;
+  let requestTimedOut = false;
+  const boundedRequest: CodexPluginRuntimeRequest = async (method, requestParams) => {
+    const search = method === "plugin/search";
+    const remainingTimeoutMs = (search ? searchDeadlineMs : deadlineMs) - performance.now();
+    if (requestTimedOut || remainingTimeoutMs <= 0) {
+      throw new CodexPluginThreadConfigDeadlineError();
+    }
+    try {
+      return await request(method, requestParams, { timeoutMs: remainingTimeoutMs, signal });
+    } catch (error) {
+      requestTimedOut ||= !search && isCodexPluginThreadConfigTimeoutError(error);
       throw error;
     }
+  };
+  try {
+    return await withAbortableTimeout({
+      signal,
+      timeoutMs,
+      promise: (async () => {
+        const config = await buildCodexPluginThreadConfig({
+          ...buildParams,
+          searchDeadlineMs,
+          request: boundedRequest,
+        });
+        const result = transform ? await transform(config, boundedRequest) : config;
+        if (requestTimedOut || performance.now() >= deadlineMs) {
+          throw new CodexPluginThreadConfigDeadlineError();
+        }
+        return result;
+      })(),
+      timeoutMessage: "Codex plugin thread config deadline elapsed",
+      createTimeoutError: () => new CodexPluginThreadConfigDeadlineError(),
+    });
+  } catch (error) {
+    if (
+      signal.aborted ||
+      (!requestTimedOut &&
+        !isCodexPluginThreadConfigTimeoutError(error) &&
+        performance.now() < deadlineMs)
+    ) {
+      throw error;
+    }
+    if (failClosedOnTimeout) {
+      throw new AgentHarnessPreflightError(
+        `Codex app policy verification exceeded its ${timeoutMs} ms startup budget. No app tools were executed. Retry after Codex app inventory is responsive.`,
+      );
+    }
     return buildCodexPluginThreadConfigTimeoutFallback({
-      pluginConfig: buildParams.pluginConfig,
+      policy: buildParams.policy,
       appCacheKey: buildParams.appCacheKey,
       message: `Codex plugin discovery exceeded its ${timeoutMs} ms startup budget; plugin apps were disabled for this turn.`,
     });
   }
 }
 
-function waitForCodexPluginThreadConfigBuild(params: {
-  signal: AbortSignal;
-  timeoutMs: number;
-  build: () => Promise<CodexPluginThreadConfig>;
-}): Promise<CodexPluginThreadConfig> {
-  if (params.signal.aborted) {
-    return Promise.reject(resolveAbortReason(params.signal));
-  }
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) {
-        return false;
-      }
-      settled = true;
-      clearTimeout(timer);
-      params.signal.removeEventListener("abort", onAbort);
-      return true;
-    };
-    const resolveOnce = (config: CodexPluginThreadConfig) => {
-      if (finish()) {
-        resolve(config);
-      }
-    };
-    const rejectOnce = (error: unknown) => {
-      if (finish()) {
-        reject(error instanceof Error ? error : new Error(String(error)));
-      }
-    };
-    const onAbort = () => rejectOnce(resolveAbortReason(params.signal));
-    const timer = setTimeout(
-      () => rejectOnce(new CodexPluginThreadConfigDeadlineError()),
-      params.timeoutMs,
-    );
-    params.signal.addEventListener("abort", onAbort, { once: true });
-    params.build().then(resolveOnce, rejectOnce);
-  });
-}
-
-function resolveAbortReason(signal: AbortSignal): Error {
-  return signal.reason instanceof Error
-    ? signal.reason
-    : new Error("Codex plugin thread config aborted");
-}
-
-/** Creates the recovery metadata and bounded builder used by thread startup. */
-export function createCodexPluginThreadConfigStartupProvider(params: {
-  inputFingerprint: string | undefined;
-  enabledPluginConfigKeys: string[] | undefined;
-  policy: ResolvedCodexPluginsPolicy | undefined;
-  requestTimeoutMs: number;
-  signal: AbortSignal;
-  pluginConfig?: unknown;
-  client: Pick<CodexAppServerClient, "request">;
-  configCwd?: string;
-  appCache?: CodexAppInventoryCache;
+export function prepareCodexPluginThreadConfigStartupProvider(prepared: {
+  startupPolicy: ReturnType<typeof resolveCodexPluginThreadConfigStartupPolicy>;
   appCacheKey: string;
-  metadataCache?: CodexPluginMetadataCache;
+  scheduledRuntimeAuthority?: EmbeddedRunAttemptParams["scheduledRuntimeAuthority"];
 }) {
-  const {
-    client,
-    policy,
-    inputFingerprint,
-    enabledPluginConfigKeys,
-    appCache,
-    metadataCache: configuredMetadataCache,
-    ...buildParams
-  } = params;
-  const metadataCache = configuredMetadataCache ?? defaultCodexPluginMetadataCache;
-  return {
-    enabled: true,
-    inputFingerprint,
-    enabledPluginConfigKeys,
-    accountAppRecoveryEnabled: policy?.allowAllPlugins,
-    recoverablePluginConfigKeys: policy
-      ? resolveRecoverableCodexPluginConfigKeys({
-          policy,
-          metadataCache,
-          appCacheKey: params.appCacheKey,
-        })
-      : undefined,
-    build: () =>
-      buildCodexPluginThreadConfigWithinDeadline({
-        ...buildParams,
-        appCache: appCache ?? defaultCodexAppInventoryCache,
+  const { startupPolicy, appCacheKey } = prepared;
+  const policy = startupPolicy.resolvedPluginPolicy;
+  if (!policy) {
+    return undefined;
+  }
+  const { pluginThreadConfigPluginConfig: pluginConfig, enabledPluginConfigKeys } = startupPolicy;
+  const inputFingerprint = buildScheduledCodexAppAuthorityInputFingerprint(
+    buildCodexPluginThreadConfigInputFingerprint({ policy, appCacheKey }),
+    prepared.scheduledRuntimeAuthority,
+  );
+  return (params: {
+    requestTimeoutMs: number;
+    signal: AbortSignal;
+    client: Pick<CodexAppServerClient, "request">;
+    configCwd?: string;
+    appCache?: CodexAppInventoryCache;
+    metadataCache?: CodexPluginMetadataCache;
+    scheduledRuntimeAuthority?: EmbeddedRunAttemptParams["scheduledRuntimeAuthority"];
+  }) => {
+    const { client, appCache, metadataCache: configuredMetadataCache, ...buildParams } = params;
+    const metadataCache = configuredMetadataCache ?? defaultCodexPluginMetadataCache;
+    return {
+      enabled: true,
+      requiresCurrentPolicyCheck: Boolean(policy.enabled || params.scheduledRuntimeAuthority),
+      inputFingerprint,
+      enabledPluginConfigKeys,
+      accountAppRecoveryEnabled: policy.allowAllPlugins,
+      recoverablePluginConfigKeys: resolveRecoverableCodexPluginConfigKeys({
+        policy,
         metadataCache,
-        request: (method, requestParams, options) => client.request(method, requestParams, options),
+        appCacheKey,
+        configCwd: params.configCwd,
       }),
+      build: async (buildOptions?: { threadId?: string }) => {
+        const config = await buildCodexPluginThreadConfigWithinDeadline({
+          ...buildParams,
+          pluginConfig,
+          policy,
+          appCacheKey,
+          threadId: buildOptions?.threadId,
+          appCache: appCache ?? defaultCodexAppInventoryCache,
+          metadataCache,
+          failClosedOnTimeout: Boolean(params.scheduledRuntimeAuthority),
+          transform: params.scheduledRuntimeAuthority
+            ? async (builtConfig, request) =>
+                intersectCodexPluginThreadConfigWithScheduledAuthority(
+                  builtConfig,
+                  params.scheduledRuntimeAuthority,
+                  await readCurrentCodexScheduledAppPolicy({
+                    request,
+                    configCwd: params.configCwd,
+                    threadId: buildOptions?.threadId,
+                    appInventory: (appCache ?? defaultCodexAppInventoryCache).read({
+                      key: resolveCodexPluginThreadAppCacheKey({
+                        appCacheKey,
+                        threadId: buildOptions?.threadId,
+                      }),
+                      request: createCodexAppInventoryRequest({
+                        request,
+                        threadId: buildOptions?.threadId,
+                      }),
+                      suppressRefresh: true,
+                    }).snapshot?.apps,
+                  }),
+                )
+            : undefined,
+          request: (method, requestParams, options) =>
+            client.request(method, requestParams, options),
+        });
+        return params.scheduledRuntimeAuthority && inputFingerprint
+          ? { ...config, inputFingerprint }
+          : config;
+      },
+    };
   };
 }
 
 function resolveCodexPluginThreadConfigTimeoutMs(requestTimeoutMs: number): number {
-  const finiteRequestTimeoutMs =
-    Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0
-      ? requestTimeoutMs
-      : CODEX_PLUGIN_THREAD_CONFIG_MAX_TIMEOUT_MS * CODEX_PLUGIN_THREAD_CONFIG_TIMEOUT_DIVISOR;
   return Math.min(
     CODEX_PLUGIN_THREAD_CONFIG_MAX_TIMEOUT_MS,
     Math.max(
       CODEX_PLUGIN_THREAD_CONFIG_MIN_TIMEOUT_MS,
-      Math.floor(finiteRequestTimeoutMs / CODEX_PLUGIN_THREAD_CONFIG_TIMEOUT_DIVISOR),
+      Math.floor(requestTimeoutMs / CODEX_PLUGIN_THREAD_CONFIG_TIMEOUT_DIVISOR),
     ),
   );
 }

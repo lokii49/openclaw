@@ -1,5 +1,12 @@
-import { MAIN_SESSION_RECOVERY_CLEAR_PATCH } from "../agents/main-session-recovery-clear.js";
 import type { SessionAccessScope } from "../config/sessions/session-accessor.js";
+import {
+  projectPublicForkSource,
+  projectPublicSessionEntry,
+} from "../config/sessions/session-entry-projection.js";
+import {
+  readSessionEntryByIdReadOnlyInWorker,
+  readSessionEntryReadOnlyInWorker,
+} from "../config/sessions/session-entry-read-runtime.js";
 import type { InternalSessionEntry, SessionEntry } from "../config/sessions/types.js";
 
 export type SessionStoreReadParams = {
@@ -11,8 +18,35 @@ export type SessionStoreReadParams = {
   storePath?: string;
 };
 
+export type SessionStoreEntrySummary = {
+  sessionKey: string;
+  entry: SessionEntry;
+};
+
+export async function getSessionEntryAsync(
+  params: SessionStoreReadParams,
+): Promise<SessionEntry | undefined> {
+  const entry = await readSessionEntryReadOnlyInWorker(toSessionAccessScope(params));
+  return entry ? structuredClone(projectPluginSessionEntry(entry)) : undefined;
+}
+
+export async function getSessionEntryByIdAsync(
+  params: Omit<SessionStoreReadParams, "sessionKey"> & {
+    sessionId: string;
+    orderBy?: "updatedAt";
+  },
+): Promise<SessionStoreEntrySummary | undefined> {
+  const selected = await readSessionEntryByIdReadOnlyInWorker({
+    ...toSessionAccessScope({ ...params, sessionKey: "" }),
+    sessionId: params.sessionId,
+    orderBy: params.orderBy,
+  });
+  return selected
+    ? { sessionKey: selected.sessionKey, entry: projectPluginSessionEntry(selected.entry) }
+    : undefined;
+}
+
 export function toSessionAccessScope(params: SessionStoreReadParams): SessionAccessScope {
-  // Keep plugin-facing options separate from internal accessor-only controls.
   return {
     sessionKey: params.sessionKey,
     ...(params.agentId !== undefined ? { agentId: params.agentId } : {}),
@@ -26,82 +60,32 @@ export function toSessionAccessScope(params: SessionStoreReadParams): SessionAcc
 }
 
 export function projectPluginSessionEntry(entry: InternalSessionEntry): SessionEntry {
-  const { mainRestartRecovery: _mainRestartRecovery, ...publicEntry } = entry;
-  return {
-    ...publicEntry,
-    ...(entry.restartRecoveryRuns
-      ? { restartRecoveryRuns: entry.restartRecoveryRuns.map((run) => ({ ...run })) }
-      : {}),
-  };
+  return projectPublicSessionEntry(entry);
 }
 
-export function projectPluginSessionEntryPatch(
-  patch: Partial<InternalSessionEntry>,
-): Partial<SessionEntry> {
-  const { mainRestartRecovery: _mainRestartRecovery, ...publicPatch } = patch;
-  return publicPatch;
-}
-
-export function projectPluginSessionStore(
-  store: Record<string, InternalSessionEntry>,
-): Record<string, SessionEntry> {
-  return Object.fromEntries(
-    Object.entries(store).map(([sessionKey, entry]) => [
-      sessionKey,
-      projectPluginSessionEntry(entry),
-    ]),
-  );
-}
-
-export function activeRecoveryFieldsForSameSession(
-  existingEntry: InternalSessionEntry | undefined,
-  nextSessionId: string | undefined,
-): Partial<InternalSessionEntry> | undefined {
-  if (
-    !existingEntry ||
-    existingEntry.sessionId !== nextSessionId ||
-    existingEntry.mainRestartRecovery === undefined
-  ) {
-    return undefined;
+/** A plugin-owned copy of an entry. The fork's recorded room stays internal, as on reads. */
+export function copyMutableSessionEntry<T extends InternalSessionEntry | null>(entry: T): T {
+  if (!entry) {
+    return entry;
   }
-  return {
-    abortedLastRun: existingEntry.abortedLastRun,
-    restartRecoveryRuns: existingEntry.restartRecoveryRuns,
-    mainRestartRecovery: existingEntry.mainRestartRecovery,
-  };
-}
-
-export function clearRecoveryStateForRotatedSessionPatch(
-  existingEntry: InternalSessionEntry,
-  publicPatch: Partial<SessionEntry>,
-): Partial<InternalSessionEntry> {
-  return Object.hasOwn(publicPatch, "sessionId") &&
-    publicPatch.sessionId !== existingEntry.sessionId
-    ? { ...publicPatch, ...MAIN_SESSION_RECOVERY_CLEAR_PATCH }
-    : publicPatch;
-}
-
-export function reconcilePluginSessionStore(params: {
-  internalStore: Record<string, InternalSessionEntry>;
-  publicStore: Record<string, SessionEntry>;
-}): void {
-  for (const sessionKey of Object.keys(params.internalStore)) {
-    if (!Object.hasOwn(params.publicStore, sessionKey)) {
-      delete params.internalStore[sessionKey];
+  const copied = { ...entry };
+  const pending: object[] = [copied];
+  while (pending.length) {
+    const parent = pending.pop()!;
+    for (const key of Object.keys(parent)) {
+      const value: unknown = Reflect.get(parent, key);
+      if (value === null || typeof value !== "object") {
+        continue;
+      }
+      const child = Array.isArray(value) ? [...value] : { ...value };
+      Reflect.set(parent, key, child);
+      pending.push(child);
     }
   }
-  for (const [sessionKey, publicEntry] of Object.entries(params.publicStore)) {
-    const projectedEntry = projectPluginSessionEntry(publicEntry as InternalSessionEntry);
-    const existingRecovery = activeRecoveryFieldsForSameSession(
-      params.internalStore[sessionKey],
-      projectedEntry.sessionId,
-    );
-    const existingEntry = params.internalStore[sessionKey];
-    params.internalStore[sessionKey] =
-      existingEntry && existingEntry.sessionId !== projectedEntry.sessionId
-        ? { ...projectedEntry, ...MAIN_SESSION_RECOVERY_CLEAR_PATCH }
-        : existingRecovery
-          ? { ...projectedEntry, ...existingRecovery }
-          : projectedEntry;
+  if (copied.forkSource) {
+    copied.forkSource = projectPublicForkSource(copied.forkSource);
   }
+  return copied;
 }
+
+export { projectPublicSessionEntryPatch as projectPluginSessionEntryPatch } from "../config/sessions/session-entry-projection.js";

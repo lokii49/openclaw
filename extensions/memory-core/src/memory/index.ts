@@ -1,7 +1,2 @@
-// Memory Core plugin entrypoint registers its OpenClaw integration.
-export { MemoryIndexManager } from "./manager.js";
-export {
-  closeAllMemorySearchManagers,
-  closeMemorySearchManager,
-  getMemorySearchManager,
-} from "./search-manager.js";
+export { closeAllMemorySearchManagers } from "./manager-runtime-loader.js";
+export { closeMemorySearchManager, getMemorySearchManager } from "./search-manager.js";

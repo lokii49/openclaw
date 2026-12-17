@@ -1,53 +1,27 @@
-/**
- * Channel outbound adapter types.
- *
- * Defines text/media/payload/poll contexts, presentation capabilities, and send results.
- */
 import type { ReplyPayload } from "../../auto-reply/reply-payload.js";
-import type { ReplyToMode } from "../../config/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import type { ChannelApprovalKind } from "../../infra/approval-types.js";
 import type { OutboundDeliveryResult } from "../../infra/outbound/deliver-types.js";
 import type { OutboundDeliveryFormattingOptions } from "../../infra/outbound/formatting.js";
 import type { OutboundIdentity } from "../../infra/outbound/identity-types.js";
-import type { OutboundSendDeps } from "../../infra/outbound/send-deps.js";
 import type { MessagePresentation, ReplyPayloadDeliveryPin } from "../../interactive/payload.js";
-import type { OutboundMediaAccess } from "../../media/load-options.js";
+import type {
+  ChannelMessageSendMediaContext,
+  DurableFinalDeliveryRequirementMap,
+} from "../message/types.js";
 import type {
   ChannelOutboundTargetMode,
   ChannelPollContext,
   ChannelPollResult,
 } from "./types.core.js";
 
-export type ChannelOutboundContext = {
-  cfg: OpenClawConfig;
-  to: string;
-  text: string;
+export type ChannelOutboundContext = Omit<
+  ChannelMessageSendMediaContext,
+  "mediaUrl" | "onDeliveryResult"
+> & {
   mediaUrl?: string;
-  audioAsVoice?: boolean;
-  mediaAccess?: OutboundMediaAccess;
-  mediaLocalRoots?: readonly string[];
-  mediaReadFile?: (filePath: string) => Promise<Buffer>;
-  gifPlayback?: boolean;
-  /** Send image, GIF, or video as document to avoid channel compression. */
-  forceDocument?: boolean;
-  replyToId?: string | null;
-  replyToIdSource?: "explicit" | "implicit";
-  replyToMode?: ReplyToMode;
   formatting?: OutboundDeliveryFormattingOptions;
-  threadId?: string | number | null;
-  accountId?: string | null;
   identity?: OutboundIdentity;
-  deps?: OutboundSendDeps;
-  silent?: boolean;
-  gatewayClientScopes?: readonly string[];
-  /** @internal Opaque durable intent id for exact provider-side send reconciliation. */
-  deliveryQueueId?: string;
-  /** @internal Stable platform-send index within one durable payload. */
-  deliveryPartIndex?: number;
-  /** @internal Channel-valid id reserved before a correlated conversation turn is sent. */
-  preparedMessageId?: string;
-  /** @internal Refresh durable timing before recipient-visible or finalizing platform I/O. */
-  onPlatformSendDispatch?: () => Promise<void>;
   /** @internal Report each completed platform sub-send before starting another fallible step. */
   onDeliveryResult?: (result: OutboundDeliveryResult) => Promise<void> | void;
 };
@@ -57,56 +31,34 @@ export type ChannelOutboundPayloadContext = ChannelOutboundContext & {
 };
 
 export type ChannelPresentationCapabilities = {
-  /** Whether the channel accepts structured presentation payloads at all. */
   supported?: boolean;
-  /** Whether the channel can render button action blocks natively. */
   buttons?: boolean;
-  /** Whether the channel can render select/menu blocks natively. */
   selects?: boolean;
-  /** Whether the channel can render low-emphasis context blocks natively. */
   context?: boolean;
-  /** Whether the channel can render divider blocks natively. */
   divider?: boolean;
-  /** Whether the channel can render chart blocks natively. */
   charts?: boolean;
-  /** Whether the channel can render table blocks natively. */
   tables?: boolean;
-  /** Per-channel limits used to adapt portable presentation blocks before rendering. */
+  titleLinks?: boolean;
   limits?: {
     actions?: {
-      /** Maximum total button/select actions in one message. */
       maxActions?: number;
-      /** Maximum buttons per rendered action row. */
       maxActionsPerRow?: number;
-      /** Maximum action rows in one message. */
       maxRows?: number;
-      /** Maximum user-visible button label length. */
       maxLabelLength?: number;
-      /** Maximum callback/action value size in UTF-8 bytes. */
       maxValueBytes?: number;
-      /** Whether action styles such as primary or danger are preserved. */
       supportsStyles?: boolean;
-      /** Whether disabled button state is preserved. */
       supportsDisabled?: boolean;
-      /** Whether priority/layout hints affect native rendering. */
       supportsLayoutHints?: boolean;
     };
     selects?: {
-      /** Maximum options in one select/menu block. */
       maxOptions?: number;
-      /** Maximum user-visible option label length. */
       maxLabelLength?: number;
-      /** Maximum option callback value size in UTF-8 bytes. */
       maxValueBytes?: number;
     };
     text?: {
-      /** Maximum text length for title, text, and context blocks. */
       maxLength?: number;
-      /** Unit used by maxLength. Defaults to Unicode code points. */
       encoding?: "characters" | "utf8-bytes" | "utf16-units";
-      /** Markdown dialect understood by rendered text blocks. */
       markdownDialect?: "plain" | "markdown" | "html" | "slack-mrkdwn" | "discord-markdown";
-      /** Whether the channel can edit presentation text in-place. */
       supportsEdit?: boolean;
     };
   };
@@ -114,30 +66,16 @@ export type ChannelPresentationCapabilities = {
 
 export type ChannelDeliveryCapabilities = {
   pin?: boolean;
-  durableFinal?: {
-    text?: boolean;
-    media?: boolean;
-    poll?: boolean;
-    payload?: boolean;
-    silent?: boolean;
-    replyTo?: boolean;
-    thread?: boolean;
-    nativeQuote?: boolean;
-    messageSendingHooks?: boolean;
-    batch?: boolean;
-    reconcileUnknownSend?: boolean;
-    afterSendSuccess?: boolean;
-    afterCommit?: boolean;
-  };
+  durableFinal?: DurableFinalDeliveryRequirementMap;
 };
 
 export type ChannelOutboundPayloadHint =
   | {
       kind: "approval-pending";
-      approvalKind: "exec" | "plugin";
+      approvalKind: ChannelApprovalKind;
       nativeRouteActive?: boolean;
     }
-  | { kind: "approval-resolved"; approvalKind: "exec" | "plugin" };
+  | { kind: "approval-resolved"; approvalKind: ChannelApprovalKind };
 
 export type ChannelOutboundTargetRef = {
   channel: string;
@@ -146,13 +84,11 @@ export type ChannelOutboundTargetRef = {
   threadId?: string | number | null;
 };
 
-export type ChannelOutboundFormattedContext = ChannelOutboundContext & {
+type ChannelOutboundFormattedContext = ChannelOutboundContext & {
   abortSignal?: AbortSignal;
 };
 
-export type ChannelOutboundChunkContext = {
-  formatting?: OutboundDeliveryFormattingOptions;
-};
+type ChannelOutboundChunkContext = Pick<ChannelOutboundContext, "formatting">;
 
 type ChannelOutboundNormalizePayloadParams = {
   payload: ReplyPayload;
@@ -160,25 +96,24 @@ type ChannelOutboundNormalizePayloadParams = {
   accountId?: string | null;
 };
 
+type ChannelOutboundNormalizePayloadBatchParams = Omit<
+  ChannelOutboundNormalizePayloadParams,
+  "payload"
+> & {
+  payloads: readonly { index: number; payload: ReplyPayload }[];
+};
+
 export type ChannelOutboundAdapter = {
   deliveryMode: "direct" | "gateway" | "hybrid";
   chunker?: ((text: string, limit: number, ctx?: ChannelOutboundChunkContext) => string[]) | null;
   chunkerMode?: "text" | "markdown";
   chunkedTextFormatting?: OutboundDeliveryFormattingOptions;
-  /** Lift remote Markdown image syntax in text into outbound media attachments. */
   extractMarkdownImages?: boolean;
+  preserveMarkdownDetails?: (params: { cfg: OpenClawConfig; accountId?: string | null }) => boolean;
   textChunkLimit?: number;
-  /**
-   * Reserve the exact provider id used by the next single-message send.
-   * Presence opts the channel into conversations_turn reply correlation.
-   */
-  prepareConversationTurnMessageId?: (params: {
-    cfg: OpenClawConfig;
-    to: string;
-    text: string;
-    accountId?: string | null;
-    threadId?: string | number | null;
-  }) => string;
+  prepareConversationTurnMessageId?: (
+    params: Pick<ChannelOutboundContext, "cfg" | "to" | "text" | "accountId" | "threadId">,
+  ) => string;
   sanitizeText?: (params: {
     text: string;
     payload: ReplyPayload;
@@ -189,19 +124,24 @@ export type ChannelOutboundAdapter = {
   supportsPollDurationSeconds?: boolean;
   supportsAnonymousPolls?: boolean;
   normalizePayload?: (params: ChannelOutboundNormalizePayloadParams) => ReplyPayload | null;
+  normalizePayloadBatch?: (
+    params: ChannelOutboundNormalizePayloadBatchParams,
+  ) => ReadonlyArray<ReplyPayload | null>;
   sendTextOnlyErrorPayloads?: boolean;
+  sendPayloadGroupsMedia?: boolean;
   shouldSkipPlainTextSanitization?: (params: { payload: ReplyPayload }) => boolean;
   resolveEffectiveTextChunkLimit?: (params: {
     cfg: OpenClawConfig;
     accountId?: string | null;
     fallbackLimit?: number;
+    formatting?: OutboundDeliveryFormattingOptions;
   }) => number | undefined;
-  shouldSuppressLocalPayloadPrompt?: (params: {
-    cfg: OpenClawConfig;
-    accountId?: string | null;
-    payload: ReplyPayload;
-    hint?: ChannelOutboundPayloadHint;
-  }) => boolean;
+  shouldSuppressLocalPayloadPrompt?: (
+    params: ChannelOutboundNormalizePayloadParams & { hint?: ChannelOutboundPayloadHint },
+  ) => boolean;
+  shouldSuppressLocalPayloadPromptAsync?: (
+    params: ChannelOutboundNormalizePayloadParams & { hint?: ChannelOutboundPayloadHint },
+  ) => Promise<boolean>;
   beforeDeliverPayload?: (params: {
     cfg: OpenClawConfig;
     target: ChannelOutboundTargetRef;
@@ -214,13 +154,20 @@ export type ChannelOutboundAdapter = {
     payload: ReplyPayload;
     results: readonly OutboundDeliveryResult[];
   }) => Promise<void> | void;
-  /** Channel-advertised presentation features and limits used by core adaptation. */
+  adoptTargetFromDelivery?: (params: {
+    cfg: OpenClawConfig;
+    target: ChannelOutboundTargetRef;
+    result: OutboundDeliveryResult;
+  }) => { threadId: string | number } | null | undefined;
   presentationCapabilities?: ChannelPresentationCapabilities;
+  resolvePresentationCapabilities?: (
+    params: Pick<ChannelOutboundContext, "cfg" | "accountId" | "formatting">,
+  ) => ChannelPresentationCapabilities;
   deliveryCapabilities?: ChannelDeliveryCapabilities;
-  /** Render an adapted portable presentation into channel-native payload data. */
   renderPresentation?: (params: {
     payload: ReplyPayload;
     presentation: MessagePresentation;
+    sourcePresentation?: MessagePresentation;
     ctx: ChannelOutboundPayloadContext;
   }) => Promise<ReplyPayload | null> | ReplyPayload | null;
   pinDeliveredMessage?: (params: {
@@ -229,19 +176,23 @@ export type ChannelOutboundAdapter = {
     messageId: string;
     pin: ReplyPayloadDeliveryPin;
     gatewayClientScopes?: readonly string[];
+    /** @internal Revalidate the delivery owner after preparation and before each provider request. */
+    assertDirectAdapterHandoff?: () => void;
   }) => Promise<void> | void;
   /**
    * @deprecated Use shouldTreatDeliveredTextAsVisible instead.
    */
-  shouldTreatRoutedTextAsVisible?: (params: {
-    kind: "tool" | "block" | "final";
-    text?: string;
-  }) => boolean;
+  shouldTreatRoutedTextAsVisible?: NonNullable<
+    ChannelOutboundAdapter["shouldTreatDeliveredTextAsVisible"]
+  >;
   shouldTreatDeliveredTextAsVisible?: (params: {
     kind: "tool" | "block" | "final";
     text?: string;
   }) => boolean;
   preferFinalAssistantVisibleText?: boolean;
+  /**
+   * @deprecated Core compares routes through `messaging.resolveInboundConversation`.
+   */
   targetsMatchForReplySuppression?: (params: {
     originTarget: string;
     targetKey: string;

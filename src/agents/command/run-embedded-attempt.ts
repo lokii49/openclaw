@@ -1,75 +1,82 @@
 import { sanitizeForLog } from "../../../packages/terminal-core/src/ansi.js";
-import type { SessionEntry } from "../../config/sessions/types.js";
+import { buildTerminalAgentRunFailureReplyPayload } from "../../auto-reply/reply/agent-runner-failure-reply.js";
+import { applyModelRuntimeDirective } from "../../auto-reply/reply/directive-handling.model-runtime.js";
+import type { ThinkingCatalogEntry } from "../../auto-reply/thinking.shared.js";
+import { resolveSessionAuthProfileOverrideSource } from "../../config/sessions/auth-profile-override-provenance.js";
 import { emitAgentEvent } from "../../infra/agent-events.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import {
+  buildAgentHookContextChannelFields,
+  buildAgentHookContextIdentityFields,
+} from "../../plugins/hook-agent-context.js";
+import { resolveSessionPinnedHarnessId } from "../../sessions/agent-harness-session-key.js";
 import {
   MODEL_SELECTION_LOCKED_MESSAGE,
   ModelSelectionLockedError,
   isModelSelectionLocked,
 } from "../../sessions/model-overrides.js";
-import { createUserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.js";
-import {
-  getGeneratedMediaTaskIdsForSessionKey,
-  hasNewGeneratedMediaTaskForSessionKey,
-} from "../../tasks/task-status-access.js";
 import { createTrajectoryRuntimeRecorder } from "../../trajectory/runtime.js";
 import { resolveMessageChannel } from "../../utils/message-channel.js";
+import { buildAgentRunTerminalOutcomeFromLifecycleEvent } from "../agent-run-terminal-outcome.js";
 import {
   clearAutoFallbackPrimaryProbeSelection,
   entryMatchesAutoFallbackPrimaryProbe,
   markAutoFallbackPrimaryProbe,
-  resolveEffectiveModelFallbacks,
 } from "../agent-scope.js";
+import { buildRunEntryTerminal } from "../embedded-agent-runner/run-entry-terminal.js";
 import {
-  classifyEmbeddedAgentRunResultForModelFallback,
-  mergeEmbeddedAgentRunResultForModelFallbackExhaustion,
-} from "../embedded-agent-runner/result-fallback-classifier.js";
+  runEmbeddedAgentEntry,
+  type EmbeddedAgentRunEntryTerminal,
+} from "../embedded-agent-runner/run-entry.js";
+import { createDeferredEmbeddedRunLifecycleManager } from "../embedded-agent-runner/run/deferred-lifecycle-owner.js";
 import { resolveFastModeState } from "../fast-mode.js";
-import { runAgentHarnessBeforeMessageWriteHook } from "../harness/hook-helpers.js";
-import { ensureSelectedAgentHarnessPlugin } from "../harness/runtime-plugin.js";
 import { prepareInternalSessionEffectsSession } from "../internal-session-effects.js";
 import { LiveSessionModelSwitchError } from "../live-model-switch.js";
-import { runWithModelFallback } from "../model-fallback.js";
-import { modelKey, resolveThinkingDefault } from "../model-selection.js";
-import type { AgentRunSessionTarget } from "../run-session-target.js";
 import {
-  isAgentRunDirectAbortReason,
+  getGeneratedMediaTaskIdsForSessionKey,
+  hasNewGeneratedMediaTaskForSessionKey,
+} from "../media-generation-activity.js";
+import { findModelInCatalog } from "../model-catalog-lookup.js";
+import { resolveEffectiveModelFallbacks } from "../model-selection-config.js";
+import { createModelVisibilityPolicy } from "../model-visibility-policy.js";
+import {
+  AGENT_RUN_RESTART_ABORT_STOP_REASON,
+  createAgentRunRestartAbortError,
   isAgentRunRestartAbortReason,
   resolveAgentRunErrorLifecycleFields,
 } from "../run-termination.js";
+import { resolveSessionSpeedModelRef } from "../session-model-ref.js";
 import { resolveSessionRuntimeOverrideForProvider } from "../session-runtime-compat.js";
-import {
-  resolveCandidateThinkingLevel,
-  resolveEffectiveAgentRuntime,
-} from "../thinking-runtime.js";
+import { measureAgentStartup } from "../startup-timing.js";
+import { normalizeThinkingCatalogProviders } from "../thinking-runtime.js";
+import { resolveCommandAuthProfileSelection } from "./attempt-auth-selection.js";
 import {
   createAgentAttemptLifecycleCallbacks,
+  resetAgentAttemptLifecycle,
   type AgentAttemptLifecycleState,
 } from "./attempt-callbacks.js";
-import { applyAgentRunAbortMetadata, createAgentCommandLifecycle } from "./lifecycle.js";
-import { normalizeAgentCommandModelRef } from "./model-ref.js";
-import type { EmbeddedModelSelection } from "./model-selection.js";
-import type { PreparedAgentCommandExecution } from "./prepare.js";
-import { loadAttemptExecutionRuntime, type AgentAttemptResult } from "./runtime-loaders.js";
-import { persistSessionEntry, resolveInternalSessionEffectsSource } from "./session-helpers.js";
-import type { EmbeddedSessionState } from "./session-preparation.js";
-import type { AgentCommandOpts } from "./types.js";
-
+import { persistAgentSession } from "./attempt-execution.shared.js";
+import type { AgentAttemptParams, CommandMaintenanceProfiles } from "./attempt-execution.types.js";
+import { createCommandCompactionAccounting } from "./compaction-accounting.js";
+import { createAgentCommandLifecycle, resolveAgentRunFailureNotice } from "./lifecycle.js";
+import {
+  markRunNeverStarted,
+  shouldReportPreStartFailure,
+} from "./run-embedded-attempt-pre-start.js";
+import type { RunEmbeddedAgentAttemptParams } from "./run-embedded-attempt.types.js";
+import {
+  loadAttemptExecutionRuntime,
+  loadAgentRunnerMemoryRuntime,
+  type AgentAttemptResult,
+} from "./runtime-loaders.js";
+import {
+  prepareCommandUserTurnTranscript,
+  resolveInternalSessionEffectsSource,
+} from "./session-helpers.js";
 const log = createSubsystemLogger("agents/agent-command");
 const MAX_LIVE_SWITCH_RETRIES = 5;
 
-export async function runEmbeddedAgentAttempt(params: {
-  prepared: PreparedAgentCommandExecution;
-  opts: AgentCommandOpts;
-  sessionEntry?: SessionEntry;
-  lifecycleGeneration: string;
-  onLifecycleGenerationChanged: (lifecycleGeneration: string) => void;
-  suppressVisibleSessionEffects: boolean;
-  preserveUserFacingSessionModelState: boolean;
-  modelSelection: EmbeddedModelSelection;
-  embeddedSessionState: EmbeddedSessionState;
-  trackInternalModelRunTarget: (target: AgentRunSessionTarget | undefined) => void;
-}) {
+export async function runEmbeddedAgentAttempt(params: RunEmbeddedAgentAttemptParams) {
   const {
     cfg,
     body,
@@ -96,15 +103,17 @@ export async function runEmbeddedAgentAttempt(params: {
     defaultProvider,
     defaultModel,
     configuredDefaultAuthProfileId,
-    visibilityPolicy,
     hasExplicitRunOverride,
     storedProviderOverride,
     hasStoredAutoFallbackProvenance,
     autoFallbackPrimaryProbe,
-    thinkingCatalog,
     immutableThinkLevel,
     sessionFile,
   } = params.modelSelection;
+  const resolveConfiguredAuthProfileId = (provider: string, model: string) =>
+    provider === defaultProvider && model === defaultModel
+      ? configuredDefaultAuthProfileId
+      : undefined;
   let {
     provider,
     model,
@@ -114,6 +123,8 @@ export async function runEmbeddedAgentAttempt(params: {
     storedModelOverrideSource,
     effectiveTurnThinkLevel,
   } = params.modelSelection;
+  const thinkingCatalog = params.modelSelection.thinkingCatalog;
+  let effectiveTurnThinkingCatalog: ThinkingCatalogEntry[] | undefined = thinkingCatalog;
   let sessionEntry = params.sessionEntry;
   let lifecycleGeneration = params.lifecycleGeneration;
 
@@ -133,46 +144,24 @@ export async function runEmbeddedAgentAttempt(params: {
       })
     : undefined;
   params.trackInternalModelRunTarget(internalSessionTarget);
+  let attemptSessionTarget = internalSessionTarget ?? sessionEffectsSource;
   const attemptSessionFile = internalSessionTarget?.sessionFile ?? sessionFile;
 
   const startedAt = Date.now();
   const attemptLifecycleState: AgentAttemptLifecycleState = {
-    currentTurnUserMessagePersisted: false,
     lifecycleFinishing: false,
     lifecycleEnded: false,
   };
-  const attemptLifecycleCallbacks = createAgentAttemptLifecycleCallbacks(attemptLifecycleState);
-  const transcriptMedia = params.opts.transcriptMedia ?? [];
-  const hasTranscriptMedia = transcriptMedia.length > 0;
-  const suppressUserTurnPersistence =
-    params.opts.suppressPromptPersistence === true ||
-    (params.opts.transcriptMessage === "" && !hasTranscriptMedia);
-  const recorderTranscriptText = transcriptBody || undefined;
-  const userTurnTranscriptRecorder = createUserTurnTranscriptRecorder({
-    ...(!suppressUserTurnPersistence && (recorderTranscriptText || hasTranscriptMedia)
-      ? {
-          input: {
-            text: recorderTranscriptText,
-            ...(hasTranscriptMedia ? { media: transcriptMedia } : {}),
-          },
-        }
-      : {}),
-    target: {
-      sessionId: internalSessionTarget?.sessionId ?? sessionId,
-      agentId: internalSessionTarget?.agentId ?? sessionAgentId,
-      sessionKey: internalSessionTarget?.sessionKey ?? sessionKey ?? sessionId,
-      sessionEntry: internalSessionTarget?.sessionEntry ?? sessionEntry,
-      sessionStore: params.suppressVisibleSessionEffects ? undefined : sessionStore,
-      storePath: internalSessionTarget?.storePath ?? storePath,
-      cwd: cwd ?? workspaceDir,
-      config: cfg,
+  let executionStarted = false;
+  const goalUsage = params.goalUsage ?? {};
+  const attemptLifecycleCallbacks = createAgentAttemptLifecycleCallbacks(
+    attemptLifecycleState,
+    () => {
+      executionStarted = true;
     },
-    beforeMessageWrite: runAgentHarnessBeforeMessageWriteHook,
-    errorContext: "agent command user turn transcript",
-  });
-  if (suppressUserTurnPersistence) {
-    userTurnTranscriptRecorder.markBlocked();
-  }
+  );
+  const { suppressUserTurnPersistence, userTurnTranscriptRecorder } =
+    prepareCommandUserTurnTranscript(params, internalSessionTarget, sessionEntry, runContext);
   const lifecycle = createAgentCommandLifecycle({
     runId,
     lifecycleGeneration: () => lifecycleGeneration,
@@ -180,126 +169,328 @@ export async function runEmbeddedAgentAttempt(params: {
     abortSignal: params.opts.abortSignal,
     state: attemptLifecycleState,
   });
-  const attemptExecutionRuntime = await loadAttemptExecutionRuntime();
+  const attemptExecutionRuntime = await measureAgentStartup(
+    "attempt-runtime-import",
+    () => loadAttemptExecutionRuntime(),
+    { config: cfg },
+  );
   const messageChannel = resolveMessageChannel(
     runContext.messageChannel,
     params.opts.replyChannel ?? params.opts.channel,
   );
 
   let result: AgentAttemptResult;
+  const compactionAccounting = createCommandCompactionAccounting({
+    sessionStore,
+    persistCounts:
+      !params.suppressVisibleSessionEffects && !params.preserveUserFacingSessionModelState,
+    onDurableFact: (fact) => {
+      attemptSessionTarget = fact.target;
+      params.trackInternalModelRunTarget(fact.target);
+      params.onCompactionAccounting?.(fact);
+    },
+    refreshSessionEntry: (key) => {
+      sessionEntry = sessionStore?.[key] ?? sessionEntry;
+      sessionEntryForAttempt = sessionEntry;
+    },
+  });
+  let maintenanceProfiles: CommandMaintenanceProfiles | undefined;
   let fallbackProvider = provider;
   let fallbackModel = model;
   let fallbackExhausted = false;
+  let terminal: EmbeddedAgentRunEntryTerminal;
   let liveSwitchRetries = 0;
   let autoFallbackPrimaryProbeInterruptedByLiveSwitch = false;
   const fastModeStartedAtMs = Date.now();
-  const fallbackTrajectoryRecorder = createTrajectoryRuntimeRecorder({
+  const assertTrajectoryCurrent = () => {
+    params.opts.abortSignal?.throwIfAborted();
+    params.preparedRunAdmission.assertSourceCurrent();
+  };
+  assertTrajectoryCurrent();
+  const fallbackTrajectoryRecorder = await createTrajectoryRuntimeRecorder({
     cfg,
     runId,
-    sessionId,
-    sessionKey,
+    sessionId: attemptSessionTarget?.sessionId ?? sessionId,
+    sessionKey: attemptSessionTarget?.sessionKey ?? sessionKey,
     sessionFile: attemptSessionFile,
+    sessionTarget: attemptSessionTarget,
+    assertCommitAllowed: assertTrajectoryCurrent,
     provider,
     modelId: model,
     workspaceDir,
   });
+  assertTrajectoryCurrent();
+  const deferredLifecycle = createDeferredEmbeddedRunLifecycleManager({
+    runId,
+    agentId: sessionAgentId,
+    sessionId,
+    sessionKey,
+    sessionFile: attemptSessionFile,
+    abortSignal: params.opts.abortSignal,
+  });
+  const logicalTurnOpts = { ...params.opts, abortSignal: deferredLifecycle.signal };
+  let boundaryMemoryFlushAttempted = false;
+  const beforeRecoveryCompaction: AgentAttemptParams["beforeRecoveryCompaction"] = async (
+    recovery,
+  ) => {
+    if (boundaryMemoryFlushAttempted) {
+      return "skipped: already attempted this turn";
+    }
+    boundaryMemoryFlushAttempted = true;
+    assertTrajectoryCurrent();
+    const [{ createCommandMaintenanceFollowup, readCommandMemoryCheckpointSessionEntry }, memory] =
+      await Promise.all([import("./maintenance.js"), loadAgentRunnerMemoryRuntime()]);
+    const entry = await readCommandMemoryCheckpointSessionEntry({
+      agentId: sessionAgentId,
+      sessionKey,
+      storePath,
+      sessionStore,
+      sessionEntry,
+      sessionId: recovery.sessionId,
+      assertCurrent: assertTrajectoryCurrent,
+    });
+    if (!entry) {
+      return "skipped: source session changed";
+    }
+    assertTrajectoryCurrent();
+    const flushed = await memory.runMemoryFlushIfNeeded({
+      cfg,
+      followupRun: createCommandMaintenanceFollowup({
+        prepared: params.prepared,
+        sessionEntry: entry,
+        embeddedSessionState: params.embeddedSessionState,
+        provider: recovery.provider,
+        model: recovery.model,
+        thinkLevel: effectiveTurnThinkLevel,
+        thinkingCatalog: effectiveTurnThinkingCatalog,
+        profiles: {
+          authProfileId: recovery.authProfileId,
+          authProfileIdSource: recovery.authProfileIdSource,
+          sessionUserProfileId: maintenanceProfiles?.sessionUserProfileId,
+        },
+        senderIsOwner: params.opts.senderIsOwner,
+        operatorAuthority: params.opts.operatorAuthority,
+      }),
+      recoveryContextTokenBudget: recovery.contextTokenBudget,
+      defaultModel: recovery.model,
+      resolvedVerboseLevel: resolvedVerboseLevel ?? "off",
+      sessionEntry: entry,
+      sessionStore: sessionKey ? { [sessionKey]: entry } : undefined,
+      sessionKey,
+      runtimePolicySessionKey: params.opts.runtimePolicySessionKey,
+      storePath,
+      abortSignal: logicalTurnOpts.abortSignal,
+      attemptSignal: recovery.signal,
+      opts: { runId },
+    });
+    return flushed.outcome;
+  };
   let liveSwitchMediaTaskIds: ReadonlySet<string> = new Set();
+  let attemptMediaTaskIds = liveSwitchMediaTaskIds;
+  const currentAttemptCommittedCronMedia = () =>
+    hasNewGeneratedMediaTaskForSessionKey(sessionKey, attemptMediaTaskIds, sessionAgentId);
+  const resolveAttemptSessionEntry = (candidateProvider: string, candidateModel: string) =>
+    autoFallbackPrimaryProbe &&
+    candidateProvider === autoFallbackPrimaryProbe.fallbackProvider &&
+    !(
+      candidateProvider === autoFallbackPrimaryProbe.provider &&
+      candidateModel === autoFallbackPrimaryProbe.model
+    )
+      ? sessionEntry
+      : sessionEntryForAttempt;
   for (;;) {
     try {
-      liveSwitchMediaTaskIds = sessionKey
-        ? getGeneratedMediaTaskIdsForSessionKey(sessionKey)
-        : new Set<string>();
+      liveSwitchMediaTaskIds = getGeneratedMediaTaskIdsForSessionKey(sessionKey, sessionAgentId);
       const spawnedBy = normalizedSpawned.spawnedBy ?? sessionEntry?.spawnedBy;
+      const speedModel = resolveSessionSpeedModelRef(cfg, sessionEntry, sessionAgentId) ?? {
+        provider,
+        model,
+      };
       const effectiveFallbacksOverride = isModelSelectionLocked(sessionEntry)
         ? []
-        : resolveEffectiveModelFallbacks({
+        : (params.opts.modelFallbacksOverride ??
+          resolveEffectiveModelFallbacks({
             cfg,
             agentId: sessionAgentId,
             sessionKey,
+            selectedModel: { provider, model },
             hasSessionModelOverride:
               hasExplicitRunOverride || Boolean(storedProviderOverride || storedModelOverride),
             modelOverrideSource: hasExplicitRunOverride ? "user" : storedModelOverrideSource,
+            subagentSpawnLineage: (sessionEntry?.spawnDepth ?? 0) > 0,
             hasAutoFallbackProvenance: hasExplicitRunOverride
               ? false
               : hasStoredAutoFallbackProvenance,
-          });
+          }));
 
-      let fallbackAttemptIndex = 0;
       const fallbackRuntimeState: { originRuntime?: "cli" | "embedded" } = {};
-      attemptLifecycleState.currentTurnUserMessagePersisted = false;
-      let attemptMediaTaskIds = liveSwitchMediaTaskIds;
-      const currentAttemptCommittedCronMedia = () =>
-        Boolean(
-          sessionKey && hasNewGeneratedMediaTaskForSessionKey(sessionKey, attemptMediaTaskIds),
-        );
-      const fallbackResult = await runWithModelFallback<AgentAttemptResult>({
-        cfg,
-        provider,
-        model,
-        ...modelManifestContext,
-        runId,
-        agentDir,
-        agentId: sessionAgentId,
-        sessionId,
-        sessionKey: sessionKey ?? sessionId,
-        resolveAgentHarnessRuntimeOverride: (candidateProvider) =>
-          resolveSessionRuntimeOverrideForProvider({
-            provider: candidateProvider,
-            entry: sessionEntryForAttempt,
-            cfg,
-          }),
-        prepareAgentHarnessRuntime: async ({
-          provider: providerValue,
-          model: modelValue,
-          agentHarnessRuntimeOverride,
-        }) => {
-          await ensureSelectedAgentHarnessPlugin({
-            config: cfg,
-            provider: providerValue,
-            modelId: modelValue,
-            agentId: sessionAgentId,
-            sessionKey,
-            agentHarnessRuntimeOverride,
-            workspaceDir,
-          });
+      attemptMediaTaskIds = liveSwitchMediaTaskIds;
+      const fallbackResult = await runEmbeddedAgentEntry<AgentAttemptResult>({
+        preparedRunAdmission: params.preparedRunAdmission,
+        goalUsage,
+        modelResolve: {
+          prompt: body,
+          images: params.opts.images,
+          cwd,
+          modelSelectionLocked: isModelSelectionLocked(sessionEntry),
+          context: {
+            trigger: "user",
+            ...buildAgentHookContextChannelFields({
+              ...runContext,
+              sessionKey,
+              messageChannel,
+              messageProvider: params.opts.messageProvider ?? messageChannel,
+              messageTo: params.opts.replyTo ?? params.opts.to,
+              agentAccountId: runContext.accountId,
+            }),
+            ...buildAgentHookContextIdentityFields({ ...runContext, trigger: "user" }),
+          },
         },
-        fallbacksOverride: effectiveFallbacksOverride,
+        selection: {
+          cfg,
+          provider,
+          model,
+          sessionEntry:
+            params.suppressVisibleSessionEffects || params.preserveUserFacingSessionModelState
+              ? undefined
+              : sessionEntryForAttempt,
+          requestedRouteResolution: params.modelSelection.requestedRouteResolution,
+          agentDir,
+          fallbacksOverride: effectiveFallbacksOverride,
+          cyberAccessProgram: sessionEntryForAttempt?.cyberAccessProgram,
+          resolveConfiguredAuthProfileId,
+          pinnedHarnessId: resolveSessionPinnedHarnessId(sessionEntryForAttempt),
+          userLockedAuthProfileId:
+            resolveSessionAuthProfileOverrideSource(sessionEntryForAttempt) === "user"
+              ? sessionEntryForAttempt?.authProfileOverride
+              : undefined,
+          ...modelManifestContext,
+        },
+        thinking: {
+          pinnedLevel: immutableThinkLevel,
+          catalog: thinkingCatalog,
+          configuredCatalog: params.prepared.configuredThinkingCatalog,
+          preparedModelProfile: params.modelSelection.preparedModelProfile,
+          loadCatalog: async (candidateProvider, candidateModel, agentRuntime) => {
+            if (pluginsEnabled) {
+              const { loadProviderScopedThinkingCatalog } =
+                await import("../model-catalog.runtime.js");
+              const runtimeCatalog = normalizeThinkingCatalogProviders(
+                await loadProviderScopedThinkingCatalog({
+                  config: cfg,
+                  provider: candidateProvider,
+                  model: candidateModel,
+                  agentRuntime,
+                  agentId: sessionAgentId,
+                  workspaceDir,
+                }),
+              );
+              if (findModelInCatalog(runtimeCatalog, candidateProvider, candidateModel)) {
+                return createModelVisibilityPolicy({
+                  cfg,
+                  catalog: runtimeCatalog,
+                  defaultProvider,
+                  ...(defaultModel
+                    ? { defaultModel: { provider: defaultProvider, model: defaultModel } }
+                    : {}),
+                  agentId: sessionAgentId,
+                  allowManifestNormalization: true,
+                  allowPluginNormalization: true,
+                  ...modelManifestContext,
+                }).catalog;
+              }
+            }
+            return params.modelSelection.loadDeferredThinkingCatalog?.() ?? [];
+          },
+        },
+        identity: {
+          runId,
+          agentId: sessionAgentId,
+          sessionId,
+          sessionKey: sessionKey ?? sessionId,
+          sessionLifecycleRevision: sessionEntry?.lifecycleRevision ?? null,
+        },
+        harness: {
+          workspaceDir,
+          sessionKey,
+          preparation: { kind: "direct" },
+          resolveRuntimeOverride: (candidateProvider) =>
+            resolveSessionRuntimeOverrideForProvider({
+              provider: candidateProvider,
+              entry: sessionEntryForAttempt,
+              cfg,
+            }),
+          resolveAuthProfileId: (candidateProvider, candidateModel, configuredFallbackProfileId) =>
+            resolveCommandAuthProfileSelection({
+              sessionEntry: resolveAttemptSessionEntry(candidateProvider, candidateModel),
+              configuredAuthProfileId:
+                configuredFallbackProfileId ??
+                resolveConfiguredAuthProfileId(candidateProvider, candidateModel),
+            })?.id,
+        },
+        behavior: {
+          kind: "command-rpc",
+          hasCommittedSideEffect: currentAttemptCommittedCronMedia,
+        },
+        sessionOverride: {
+          kind: "reconcile-completed",
+          reconcile: async ({ provider: winnerProvider, model: winnerModel }) => {
+            if (
+              !autoFallbackPrimaryProbe ||
+              autoFallbackPrimaryProbeInterruptedByLiveSwitch ||
+              !sessionEntry ||
+              !sessionStore ||
+              !sessionKey ||
+              isModelSelectionLocked(sessionEntry) ||
+              params.suppressVisibleSessionEffects ||
+              params.preserveUserFacingSessionModelState ||
+              !entryMatchesAutoFallbackPrimaryProbe(sessionEntry, autoFallbackPrimaryProbe) ||
+              winnerProvider !== autoFallbackPrimaryProbe.provider ||
+              winnerModel !== autoFallbackPrimaryProbe.model
+            ) {
+              return;
+            }
+            const nextSessionEntry = { ...sessionEntry };
+            clearAutoFallbackPrimaryProbeSelection(nextSessionEntry);
+            sessionEntry = await persistAgentSession({
+              agentId: sessionAgentId,
+              sessionStore,
+              sessionKey,
+              storePath,
+              initialEntry: sessionEntry,
+              entry: nextSessionEntry,
+              shouldPersist: (current) =>
+                Boolean(
+                  current &&
+                  entryMatchesAutoFallbackPrimaryProbe(current, autoFallbackPrimaryProbe),
+                ),
+            });
+          },
+        },
+        abortSignal: deferredLifecycle.signal,
         onFallbackStep: (step) => {
+          emitAgentEvent({
+            runId,
+            lifecycleGeneration,
+            ...(sessionKey ? { sessionKey } : {}),
+            stream: "lifecycle",
+            data: { phase: "fallback_step", ...step },
+          });
           fallbackTrajectoryRecorder?.recordEvent("model.fallback_step", step);
         },
-        classifyResult: ({ provider: providerLocal, model: modelLocal, result: resultLocal }) => {
-          const classification = classifyEmbeddedAgentRunResultForModelFallback({
-            provider: providerLocal,
-            model: modelLocal,
-            result: resultLocal,
-          });
-          return classification && currentAttemptCommittedCronMedia() ? undefined : classification;
-        },
-        canFallbackAfterError: () => !currentAttemptCommittedCronMedia(),
-        mergeExhaustedResult: mergeEmbeddedAgentRunResultForModelFallbackExhaustion,
-        abortSignal: params.opts.abortSignal,
-        run: async (providerOverride, modelOverride, runOptions) => {
-          attemptMediaTaskIds = sessionKey
-            ? getGeneratedMediaTaskIdsForSessionKey(sessionKey)
-            : new Set<string>();
-          attemptLifecycleState.lifecycleError = undefined;
-          attemptLifecycleState.lifecycleFinishing = false;
-          attemptLifecycleState.lifecycleEnded = false;
+        runCandidate: async (providerOverride, modelOverride, runOptions) => {
+          const candidateAccounting = compactionAccounting.beginCandidate();
+          maintenanceProfiles = undefined;
+          attemptMediaTaskIds = getGeneratedMediaTaskIdsForSessionKey(sessionKey, sessionAgentId);
+          resetAgentAttemptLifecycle(attemptLifecycleState);
           const isAutoFallbackPrimaryProbeCandidate =
             autoFallbackPrimaryProbe &&
             providerOverride === autoFallbackPrimaryProbe.provider &&
             modelOverride === autoFallbackPrimaryProbe.model;
-          const attemptSessionEntry =
-            autoFallbackPrimaryProbe &&
-            providerOverride === autoFallbackPrimaryProbe.fallbackProvider &&
-            !isAutoFallbackPrimaryProbeCandidate
-              ? sessionEntry
-              : sessionEntryForAttempt;
+          const attemptSessionEntry = resolveAttemptSessionEntry(providerOverride, modelOverride);
           if (isAutoFallbackPrimaryProbeCandidate) {
             markAutoFallbackPrimaryProbe({ probe: autoFallbackPrimaryProbe, sessionKey });
           }
-          const isFallbackRetry = fallbackAttemptIndex > 0;
-          fallbackAttemptIndex += 1;
           await params.opts.onActiveModelSelected?.({
             provider: providerOverride,
             model: modelOverride,
@@ -310,261 +501,197 @@ export async function runEmbeddedAgentAttempt(params: {
             model: modelOverride,
             agentId: sessionAgentId,
             sessionEntry,
+            sessionModel: speedModel,
           });
-          const fastMode = params.opts.fastMode ?? fastModeState.mode;
-          const configuredAuthProfileId =
-            providerOverride === defaultProvider && modelOverride === defaultModel
-              ? configuredDefaultAuthProfileId
-              : undefined;
-          const agentHarnessRuntimeOverride = resolveSessionRuntimeOverrideForProvider({
-            provider: providerOverride,
-            entry: attemptSessionEntry,
-            cfg,
-          });
-          const candidateRuntime = resolveEffectiveAgentRuntime({
-            cfg,
-            provider: providerOverride,
-            modelId: modelOverride,
-            agentId: sessionAgentId,
-            sessionKey,
-            sessionEntry: attemptSessionEntry,
-          });
-          const candidateRequestedThinkLevel =
-            immutableThinkLevel ??
-            resolveThinkingDefault({
+          const fastMode = params.opts.fastMode ?? fastModeState.requestMode;
+          const { plan } = runOptions;
+          effectiveTurnThinkLevel = plan.thinkLevel;
+          effectiveTurnThinkingCatalog = plan.thinkingCatalog;
+          try {
+            const candidateResult = await attemptExecutionRuntime.runAgentAttempt({
+              ...runOptions,
+              preparedRunAdmission: params.preparedRunAdmission,
+              providerOverride,
+              modelOverride,
+              preparedModelProfile: plan.preparedModelProfile,
+              modelHasVision: plan.modelHasVision,
+              modelThinkingCapability: plan.modelThinkingCapability,
+              configuredAuthProfileId:
+                runOptions.authProfileId ??
+                resolveConfiguredAuthProfileId(providerOverride, modelOverride),
+              beforeRecoveryCompaction,
+              modelFallbacksOverride: runOptions.modelFallbacksOverride,
+              originalProvider: provider,
               cfg,
-              provider: providerOverride,
-              model: modelOverride,
-              catalog: thinkingCatalog,
-              agentRuntime: candidateRuntime,
-            });
-          const candidateThinkLevel =
-            resolveCandidateThinkingLevel({
-              cfg,
-              provider: providerOverride,
-              modelId: modelOverride,
-              level: candidateRequestedThinkLevel,
-              catalog: thinkingCatalog,
-              agentId: sessionAgentId,
-              sessionKey,
               sessionEntry: attemptSessionEntry,
-              agentRuntime: candidateRuntime,
-            }) ?? candidateRequestedThinkLevel;
-          effectiveTurnThinkLevel = candidateThinkLevel;
-          return attemptExecutionRuntime.runAgentAttempt({
-            providerOverride,
-            modelOverride,
-            configuredAuthProfileId,
-            modelFallbacksOverride: effectiveFallbacksOverride,
-            originalProvider: provider,
-            cfg,
-            sessionEntry: attemptSessionEntry,
-            agentHarnessRuntimeOverride,
-            sessionId,
-            sessionKey,
-            ...(internalSessionTarget ? { sessionTarget: internalSessionTarget } : {}),
-            sessionAgentId,
-            sessionFile: attemptSessionFile,
-            workspaceDir,
-            cwd,
-            body,
-            transcriptBody,
-            isFallbackRetry,
-            resolvedThinkLevel: candidateThinkLevel,
-            fastMode,
-            fastModeStartedAtMs,
-            fastModeAutoOnSeconds:
-              fastMode === "auto"
-                ? (params.opts.fastModeAutoOnSeconds ?? fastModeState.fastAutoOnSeconds)
-                : fastModeState.fastAutoOnSeconds,
-            isFinalFallbackAttempt: runOptions?.isFinalFallbackAttempt,
-            timeoutMs,
-            runTimeoutOverrideMs,
-            runId,
-            lifecycleGeneration,
-            opts: params.opts,
-            runContext,
-            spawnedBy,
-            messageChannel,
-            skillsSnapshot,
-            resolvedVerboseLevel,
-            agentDir,
-            authProfileProvider: providerForAuthProfileValidation,
-            sessionStore: params.suppressVisibleSessionEffects ? undefined : sessionStore,
-            storePath: params.suppressVisibleSessionEffects ? undefined : storePath,
-            pluginsEnabled,
-            ...(manifestMetadataSnapshot ? { metadataSnapshot: manifestMetadataSnapshot } : {}),
-            allowTransientCooldownProbe: runOptions?.allowTransientCooldownProbe,
-            sessionHasHistory:
-              !isNewSession ||
-              (await attemptExecutionRuntime.sessionFileHasContent(attemptSessionFile)),
-            fallbackRuntimeState,
-            suppressPromptPersistenceOnRetry:
-              suppressUserTurnPersistence ||
-              userTurnTranscriptRecorder.hasPersisted() ||
-              userTurnTranscriptRecorder.isBlocked() ||
-              (isFallbackRetry && attemptLifecycleState.currentTurnUserMessagePersisted),
-            userTurnTranscriptRecorder,
-            onUserMessagePersisted: attemptLifecycleCallbacks.onUserMessagePersisted,
-            onLifecycleGenerationChanged: (nextLifecycleGeneration) => {
-              lifecycleGeneration = nextLifecycleGeneration;
-              // Outer cleanup owns the run context, so publish before the attempt can reject.
-              params.onLifecycleGenerationChanged(nextLifecycleGeneration);
-            },
-            onAgentEvent: attemptLifecycleCallbacks.onAgentEvent,
-            deferTerminalLifecycle: true,
-          });
+              sessionId: attemptSessionTarget?.sessionId ?? sessionId,
+              sessionKey,
+              ...(attemptSessionTarget ? { sessionTarget: attemptSessionTarget } : {}),
+              sessionAgentId,
+              sessionFile: attemptSessionFile,
+              workspaceDir,
+              cwd,
+              body,
+              transcriptBody,
+              preserveCliSessionBinding: params.preserveUserFacingSessionModelState,
+              resolvedThinkLevel: plan.thinkLevel,
+              thinkingExplicit: plan.thinkingExplicit,
+              fastMode,
+              fastModeStartedAtMs,
+              fastModeAutoOnSeconds:
+                fastMode === "auto"
+                  ? (params.opts.fastModeAutoOnSeconds ?? fastModeState.fastAutoOnSeconds)
+                  : fastModeState.fastAutoOnSeconds,
+              timeoutMs,
+              runTimeoutOverrideMs,
+              runId,
+              lifecycleGeneration,
+              opts: logicalTurnOpts,
+              runContext,
+              spawnedBy,
+              messageChannel,
+              skillsSnapshot,
+              resolvedVerboseLevel,
+              agentDir,
+              authProfileProvider: providerForAuthProfileValidation,
+              sessionStore: params.suppressVisibleSessionEffects ? undefined : sessionStore,
+              storePath: params.suppressVisibleSessionEffects ? undefined : storePath,
+              pluginsEnabled,
+              ...(manifestMetadataSnapshot ? { metadataSnapshot: manifestMetadataSnapshot } : {}),
+              pluginGeneration: params.prepared.commandRuntimeContext?.pluginGeneration,
+              sessionHasHistory:
+                !isNewSession ||
+                (await attemptExecutionRuntime.sessionTranscriptHasContent(
+                  attemptSessionTarget,
+                  deferredLifecycle.signal,
+                )),
+              fallbackRuntimeState,
+              suppressPromptPersistenceOnRetry:
+                suppressUserTurnPersistence ||
+                userTurnTranscriptRecorder.hasPersisted() ||
+                userTurnTranscriptRecorder.isBlocked(),
+              userTurnTranscriptRecorder,
+              onCompactionAccounting: candidateAccounting.observe,
+              onSuccessfulAuthProfile: (selection) => {
+                maintenanceProfiles = selection;
+              },
+              onLifecycleGenerationChanged: (nextLifecycleGeneration) => {
+                lifecycleGeneration = nextLifecycleGeneration;
+                params.onLifecycleGenerationChanged(nextLifecycleGeneration);
+              },
+              onAgentEvent: attemptLifecycleCallbacks.onAgentEvent,
+              onAttemptStart: attemptLifecycleCallbacks.onAttemptStart,
+              onAttemptTerminalReplaced: attemptLifecycleCallbacks.onAttemptTerminalReplaced,
+              emitLifecycleStart: () => lifecycle.emitStart(),
+              deferTerminalLifecycle: true,
+              deferredLifecycle,
+            });
+            return candidateResult;
+          } finally {
+            await candidateAccounting.finish(sessionEntry);
+          }
         },
       });
-      result = applyAgentRunAbortMetadata(fallbackResult.result, params.opts.abortSignal);
+      result = fallbackResult.result;
+      terminal = fallbackResult.terminal;
       if (isAgentRunRestartAbortReason(params.opts.abortSignal?.reason)) {
         throw params.opts.abortSignal?.reason;
+      }
+      if (terminal.outcome.stopReason === AGENT_RUN_RESTART_ABORT_STOP_REASON) {
+        throw createAgentRunRestartAbortError();
       }
       fallbackProvider = fallbackResult.provider;
       fallbackModel = fallbackResult.model;
       fallbackExhausted = fallbackResult.outcome === "exhausted";
-      if (
-        !fallbackExhausted &&
-        autoFallbackPrimaryProbe &&
-        !autoFallbackPrimaryProbeInterruptedByLiveSwitch &&
-        sessionEntry &&
-        sessionStore &&
-        sessionKey &&
-        !isModelSelectionLocked(sessionEntry) &&
-        !params.suppressVisibleSessionEffects &&
-        !params.preserveUserFacingSessionModelState &&
-        entryMatchesAutoFallbackPrimaryProbe(sessionEntry, autoFallbackPrimaryProbe) &&
-        fallbackProvider === autoFallbackPrimaryProbe.provider &&
-        fallbackModel === autoFallbackPrimaryProbe.model
-      ) {
-        const nextSessionEntry = { ...sessionEntry };
-        clearAutoFallbackPrimaryProbeSelection(nextSessionEntry);
-        sessionEntry = await persistSessionEntry({
-          sessionStore,
-          sessionKey,
-          storePath,
-          initialEntry: sessionEntry,
-          entry: nextSessionEntry,
-          shouldPersist: (current) =>
-            Boolean(
-              current && entryMatchesAutoFallbackPrimaryProbe(current, autoFallbackPrimaryProbe),
-            ),
-        });
-      }
+      await fallbackResult.settleSessionOverride();
       if (fallbackResult.attempts.length > 0 && result.meta.agentMeta) {
-        result = {
-          ...result,
-          meta: {
-            ...result.meta,
-            agentMeta: {
-              ...result.meta.agentMeta,
-              fallbackAttempts: fallbackResult.attempts,
-            },
-          },
-        };
+        result.meta.agentMeta.fallbackAttempts = fallbackResult.attempts;
       }
       if (!fallbackExhausted) {
-        lifecycle.emitFinishing(result);
+        lifecycle.emitFinishing(terminal);
       }
       break;
-    } catch (err) {
+    } catch (caught) {
+      let err = caught;
+      if (!executionStarted && shouldReportPreStartFailure(params, err)) {
+        const message = err instanceof Error ? err.message : "Agent run failed";
+        try {
+          assertTrajectoryCurrent();
+          deferredLifecycle.signal.throwIfAborted();
+          attemptLifecycleState.lifecycleError = message;
+          result = {
+            payloads: [
+              buildTerminalAgentRunFailureReplyPayload({
+                replyExpectation: "required",
+                visibleReplyDelivered: false,
+              }),
+            ],
+            meta: {
+              durationMs: Date.now() - startedAt,
+              stopReason: "error",
+              providerStarted: false,
+            },
+          };
+          terminal = buildRunEntryTerminal({
+            result,
+            outcome: buildAgentRunTerminalOutcomeFromLifecycleEvent({
+              phase: "error",
+              data: { ...result.meta, error: message },
+            }),
+            behavior: {
+              kind: "command-rpc",
+              hasCommittedSideEffect: currentAttemptCommittedCronMedia,
+            },
+            runId,
+            requested: { provider, model },
+            sessionId,
+          });
+          lifecycle.emitFinishing(terminal);
+          break;
+        } catch (admissionError) {
+          err = admissionError;
+        }
+      }
       if (err instanceof LiveSessionModelSwitchError) {
         if (isModelSelectionLocked(sessionEntry)) {
-          if (!attemptLifecycleState.lifecycleEnded) {
-            emitAgentEvent({
-              runId,
-              lifecycleGeneration,
-              stream: "lifecycle",
-              data: {
-                phase: "error",
-                startedAt,
-                endedAt: Date.now(),
-                error: MODEL_SELECTION_LOCKED_MESSAGE,
-              },
-            });
-          }
+          lifecycle.emitBasicError(MODEL_SELECTION_LOCKED_MESSAGE);
           await fallbackTrajectoryRecorder?.flush();
+          await deferredLifecycle.complete();
           throw new ModelSelectionLockedError();
         }
         if (
-          sessionKey &&
-          hasNewGeneratedMediaTaskForSessionKey(sessionKey, liveSwitchMediaTaskIds)
+          hasNewGeneratedMediaTaskForSessionKey(sessionKey, liveSwitchMediaTaskIds, sessionAgentId)
         ) {
+          await deferredLifecycle.complete();
           throw err;
         }
         liveSwitchRetries += 1;
         if (liveSwitchRetries > MAX_LIVE_SWITCH_RETRIES) {
-          log.error(
-            `Live session model switch in subagent run ${runId}: exceeded maximum retries (${MAX_LIVE_SWITCH_RETRIES})`,
-          );
-          if (!attemptLifecycleState.lifecycleEnded) {
-            emitAgentEvent({
-              runId,
-              lifecycleGeneration,
-              stream: "lifecycle",
-              data: {
-                phase: "error",
-                startedAt,
-                endedAt: Date.now(),
-                error: "Agent run failed",
-              },
-            });
-          }
+          const retryLimitMessage = `Exceeded maximum live model switch retries (${MAX_LIVE_SWITCH_RETRIES})`;
+          log.error(`Live session model switch in subagent run ${runId}: ${retryLimitMessage}`);
+          lifecycle.emitBasicError("Agent run failed");
           await fallbackTrajectoryRecorder?.flush();
-          throw new Error(
-            `Exceeded maximum live model switch retries (${MAX_LIVE_SWITCH_RETRIES})`,
-            {
-              cause: err,
-            },
-          );
+          await deferredLifecycle.complete();
+          throw new Error(retryLimitMessage, { cause: caught });
         }
-        const switchRef = normalizeAgentCommandModelRef(
-          cfg,
-          err.provider,
-          err.model,
-          modelManifestContext,
-        );
-        if (!visibilityPolicy.allowsKey(modelKey(switchRef.provider, switchRef.model))) {
-          log.info(
-            `Live session model switch in subagent run ${runId}: ` +
-              `rejected ${sanitizeForLog(err.provider)}/${sanitizeForLog(err.model)} (not in allowlist)`,
-          );
-          if (!attemptLifecycleState.lifecycleEnded) {
-            emitAgentEvent({
-              runId,
-              lifecycleGeneration,
-              stream: "lifecycle",
-              data: {
-                phase: "error",
-                startedAt,
-                endedAt: Date.now(),
-                error: "Agent run failed",
-              },
-            });
-          }
-          await fallbackTrajectoryRecorder?.flush();
-          throw new Error(
-            `Live model switch rejected: ${sanitizeForLog(err.provider)}/${sanitizeForLog(err.model)} is not in the agent allowlist`,
-            { cause: err },
-          );
+        if (storedModelOverride || err.model !== model || err.provider !== provider) {
+          storedModelOverride = err.model;
+          storedModelOverrideSource = "user";
         }
-        const previousProvider = provider;
-        const previousModel = model;
         if (autoFallbackPrimaryProbe) {
           autoFallbackPrimaryProbeInterruptedByLiveSwitch = true;
         }
         provider = err.provider;
         model = err.model;
-        fallbackProvider = err.provider;
-        fallbackModel = err.model;
         providerForAuthProfileValidation = err.provider;
         if (sessionEntry) {
           sessionEntry = { ...sessionEntry };
-          if (err.agentRuntimeOverride) {
-            sessionEntry.agentRuntimeOverride = err.agentRuntimeOverride;
-          } else {
-            delete sessionEntry.agentRuntimeOverride;
-          }
+          applyModelRuntimeDirective(
+            sessionEntry,
+            err.agentRuntimeOverride
+              ? { kind: "set", runtime: err.agentRuntimeOverride }
+              : { kind: "clear" },
+          );
           sessionEntry.authProfileOverride = err.authProfileId;
           sessionEntry.authProfileOverrideSource = err.authProfileId
             ? err.authProfileIdSource
@@ -572,43 +699,29 @@ export async function runEmbeddedAgentAttempt(params: {
           sessionEntry.authProfileOverrideCompactionCount = undefined;
           sessionEntryForAttempt = sessionEntry;
         }
-        if (
-          storedModelOverride ||
-          err.model !== previousModel ||
-          err.provider !== previousProvider
-        ) {
-          storedModelOverride = err.model;
-          storedModelOverrideSource = "user";
-        }
         attemptLifecycleState.lifecycleEnded = false;
         log.info(
           `Live session model switch in subagent run ${runId}: switching to ${sanitizeForLog(err.provider)}/${sanitizeForLog(err.model)}`,
         );
         continue;
       }
-      if (!attemptLifecycleState.lifecycleEnded) {
-        const errorLifecycleFields = isAgentRunDirectAbortReason(err)
-          ? { aborted: true as const, stopReason: "aborted" as const }
-          : resolveAgentRunErrorLifecycleFields(err, params.opts.abortSignal);
-        emitAgentEvent({
-          runId,
-          lifecycleGeneration,
-          stream: "lifecycle",
-          data: {
-            phase: "error",
-            startedAt,
-            endedAt: Date.now(),
-            error: err instanceof Error ? err.message : "Agent run failed",
-            ...errorLifecycleFields,
-          },
-        });
-      }
+      lifecycle.emitBasicError(err instanceof Error ? err : new Error("Agent run failed"), {
+        ...resolveAgentRunErrorLifecycleFields(err, params.opts.abortSignal),
+        ...(!executionStarted ? { executionStarted: false, providerStarted: false } : {}),
+        ...resolveAgentRunFailureNotice(err, cfg),
+      });
       await fallbackTrajectoryRecorder?.flush();
+      await deferredLifecycle.complete();
+      if (!executionStarted) {
+        markRunNeverStarted(err, params.opts.abortSignal);
+      }
       throw err;
     }
   }
 
   return {
+    ...goalUsage,
+    startedAt,
     result,
     fallbackProvider,
     fallbackModel,
@@ -618,14 +731,17 @@ export async function runEmbeddedAgentAttempt(params: {
     sessionEntry,
     lifecycleGeneration,
     effectiveTurnThinkLevel,
+    effectiveTurnThinkingCatalog,
+    maintenanceProfiles,
+    compactionAccounting: compactionAccounting.fact,
     internalSessionTarget,
     attemptExecutionRuntime,
     messageChannel,
     suppressUserTurnPersistence,
     userTurnTranscriptRecorder,
     fallbackTrajectoryRecorder,
+    deferredLifecycle,
     lifecycle,
+    terminal,
   };
 }
-
-export type EmbeddedAgentAttempt = Awaited<ReturnType<typeof runEmbeddedAgentAttempt>>;

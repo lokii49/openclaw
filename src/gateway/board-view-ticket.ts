@@ -1,23 +1,58 @@
 import { createHmac, randomBytes } from "node:crypto";
+import {
+  capturePluginRegistryLifecycleEpoch,
+  isPluginRegistryLifecycleEpochActive,
+  type PluginRegistryLifecycleEpoch,
+} from "../plugins/registry-lifecycle.js";
+import type { PluginRegistry } from "../plugins/registry-types.js";
 import { safeEqualSecret } from "../security/secret-equal.js";
+import { getOrCreateWeakOwnerMap } from "../shared/weak-owner-map.js";
+import type { GatewayContextResolver, GatewayRequestContext } from "./server-methods/types.js";
+import type { RemoteIngressPrincipalSnapshot } from "./server/client-identity-types.js";
 
 export const BOARD_HTTP_PATH_PREFIX = "/__openclaw__/board/";
-export const BOARD_VIEW_TICKET_TTL_MS = 2 * 60_000;
+export const BOARD_VIEW_TICKET_TTL_MS = 20 * 60_000;
 
 const BOARD_VIEW_TICKET_SCOPE = "board-widget-view";
 const BOARD_VIEW_TICKET_MAX_LENGTH = 2_048;
 const ticketSecret = randomBytes(32);
+const ticketAuthorities = new WeakMap<
+  GatewayRequestContext,
+  Map<object, BoardViewTicketAuthority>
+>();
 
 type BoardViewTicket = {
   ticket: string;
   expiresAtMs: number;
 };
 
-type BoardViewTicketClaims = {
+export type BoardViewTicketAuthorityInput = {
+  gatewayContext: GatewayRequestContext;
+  pluginRegistry?: PluginRegistry;
+  resolveGatewayContext: GatewayContextResolver;
+  remoteIngressPrincipal?: RemoteIngressPrincipalSnapshot;
+};
+
+export type BoardViewTicketAuthority = BoardViewTicketAuthorityInput & {
+  generation: string;
+  methodRegistry?: ReturnType<NonNullable<GatewayRequestContext["getGatewayMethodRegistry"]>>;
+  pluginRegistryEpoch?: PluginRegistryLifecycleEpoch;
+};
+
+export class BoardGatewayUnavailableError extends Error {
+  constructor() {
+    super("dashboard unavailable");
+    this.name = "BoardGatewayUnavailableError";
+  }
+}
+
+export type BoardViewTicketClaims = {
   sessionKey: string;
+  agentId?: string;
   name: string;
   revision: number;
   viewGeneration: string;
+  authorityGeneration: string;
   expiresAtMs: number;
   nonce: string;
 };
@@ -37,6 +72,10 @@ function isValidClaims(value: unknown): value is BoardViewTicketClaims {
     typeof claims.sessionKey === "string" &&
     claims.sessionKey.length > 0 &&
     claims.sessionKey.length <= 512 &&
+    (claims.agentId === undefined ||
+      (typeof claims.agentId === "string" &&
+        claims.agentId.length > 0 &&
+        claims.agentId.length <= 64)) &&
     typeof claims.name === "string" &&
     claims.name.length > 0 &&
     claims.name.length <= 64 &&
@@ -44,25 +83,121 @@ function isValidClaims(value: unknown): value is BoardViewTicketClaims {
     (claims.revision ?? 0) >= 1 &&
     typeof claims.viewGeneration === "string" &&
     /^[a-f0-9]{32}$/u.test(claims.viewGeneration) &&
+    typeof claims.authorityGeneration === "string" &&
+    /^[A-Za-z0-9_-]{32}$/u.test(claims.authorityGeneration) &&
     Number.isSafeInteger(claims.expiresAtMs) &&
     typeof claims.nonce === "string" &&
     /^[A-Za-z0-9_-]{32}$/u.test(claims.nonce)
   );
 }
 
+function captureBoardViewTicketAuthority(
+  input: BoardViewTicketAuthorityInput,
+): BoardViewTicketAuthority {
+  let currentContext: GatewayRequestContext | undefined;
+  try {
+    currentContext = input.resolveGatewayContext();
+  } catch {
+    throw new BoardGatewayUnavailableError();
+  }
+  if (
+    currentContext !== input.gatewayContext ||
+    input.gatewayContext.resolveGatewayContext !== input.resolveGatewayContext
+  ) {
+    throw new BoardGatewayUnavailableError();
+  }
+  const methodRegistry = input.gatewayContext.getGatewayMethodRegistry?.();
+  const pluginRegistryEpoch = input.pluginRegistry
+    ? capturePluginRegistryLifecycleEpoch(input.pluginRegistry)
+    : undefined;
+  if (input.pluginRegistry && !pluginRegistryEpoch) {
+    throw new BoardGatewayUnavailableError();
+  }
+  input.remoteIngressPrincipal?.assertCurrent();
+  const owners = getOrCreateWeakOwnerMap(ticketAuthorities, input.gatewayContext);
+  const owner = input.remoteIngressPrincipal?.assertCurrent ?? input.gatewayContext;
+  const existing = owners.get(owner);
+  if (
+    existing?.resolveGatewayContext === input.resolveGatewayContext &&
+    existing.methodRegistry === methodRegistry &&
+    existing.pluginRegistry === input.pluginRegistry &&
+    existing.pluginRegistryEpoch === pluginRegistryEpoch
+  ) {
+    return existing;
+  }
+  const authority: BoardViewTicketAuthority = {
+    ...input,
+    generation: randomBytes(24).toString("base64url"),
+    ...(methodRegistry ? { methodRegistry } : {}),
+    ...(pluginRegistryEpoch ? { pluginRegistryEpoch } : {}),
+  };
+  owners.set(owner, authority);
+  if (!existing && input.remoteIngressPrincipal) {
+    const currentOwners = owners;
+    input.remoteIngressPrincipal.signal.addEventListener(
+      "abort",
+      () => currentOwners.delete(owner),
+      { once: true },
+    );
+  }
+  return authority;
+}
+
+export function requireBoardViewTicketAuthority(
+  claims: BoardViewTicketClaims,
+  gatewayContext: GatewayRequestContext | undefined,
+): BoardViewTicketAuthority {
+  const authority = gatewayContext
+    ? [...(ticketAuthorities.get(gatewayContext)?.values() ?? [])].find(
+        (candidate) => candidate.generation === claims.authorityGeneration,
+      )
+    : undefined;
+  let currentContext: GatewayRequestContext | undefined;
+  try {
+    authority?.remoteIngressPrincipal?.assertCurrent();
+    currentContext = authority?.resolveGatewayContext();
+  } catch {
+    throw new BoardGatewayUnavailableError();
+  }
+  if (
+    !gatewayContext ||
+    !authority ||
+    authority.generation !== claims.authorityGeneration ||
+    authority.gatewayContext !== gatewayContext ||
+    currentContext !== gatewayContext ||
+    gatewayContext.resolveGatewayContext !== authority.resolveGatewayContext ||
+    (authority.methodRegistry &&
+      gatewayContext.getGatewayMethodRegistry?.() !== authority.methodRegistry) ||
+    (authority.pluginRegistry &&
+      (!authority.pluginRegistryEpoch ||
+        !isPluginRegistryLifecycleEpochActive(
+          authority.pluginRegistry,
+          authority.pluginRegistryEpoch,
+        )))
+  ) {
+    throw new BoardGatewayUnavailableError();
+  }
+  return authority;
+}
+
 export function createBoardViewTicket(params: {
   sessionKey: string;
+  agentId?: string;
   name: string;
   revision: number;
   viewGeneration: string;
   nowMs?: number;
+  authority: BoardViewTicketAuthorityInput;
 }): BoardViewTicket {
   const nowMs = params.nowMs ?? Date.now();
+  const authority = captureBoardViewTicketAuthority(params.authority);
   const claims: BoardViewTicketClaims = {
     sessionKey: params.sessionKey,
+    ...(params.agentId ? { agentId: params.agentId } : {}),
     name: params.name,
     revision: params.revision,
     viewGeneration: params.viewGeneration,
+    authorityGeneration: authority.generation,
     expiresAtMs: nowMs + BOARD_VIEW_TICKET_TTL_MS,
     nonce: randomBytes(24).toString("base64url"),
   };
@@ -107,6 +242,22 @@ export function verifyBoardViewTicket(
     return undefined;
   }
   return claims;
+}
+
+export function resolveAuthorizedBoardViewTicketClaims(
+  value: string,
+  options: { gatewayContext?: GatewayRequestContext; nowMs?: number } = {},
+): BoardViewTicketClaims | undefined {
+  const claims = verifyBoardViewTicket(value, options);
+  if (!claims) {
+    return undefined;
+  }
+  try {
+    requireBoardViewTicketAuthority(claims, options.gatewayContext);
+    return claims;
+  } catch {
+    return undefined;
+  }
 }
 
 export function buildBoardWidgetFrameUrl(params: {

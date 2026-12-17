@@ -1,19 +1,38 @@
 import Foundation
 import SQLite3
+#if canImport(Darwin)
+import Darwin
+#endif
 
 public struct OpenClawNativeStateError: Error, LocalizedError, Sendable {
+    public enum Code: Sendable {
+        case failure
+        case busy
+    }
+
     public let message: String
+    public let code: Code
 
     public var errorDescription: String? {
         self.message
     }
 
-    public init(_ message: String) {
+    public init(_ message: String, code: Code = .failure) {
         self.message = message
+        self.code = code
+    }
+}
+
+public struct VersionedCredentialSource: LocalizedError {
+    public let databaseURL: URL
+
+    public var errorDescription: String? {
+        "Versioned credential sources require the matching OpenClaw Doctor."
     }
 }
 
 public enum OpenClawNativeStateCanonicalTable: Sendable {
+    case deviceAuthTokens
     case deviceIdentities
     case macosPortGuardianRecords
 }
@@ -31,11 +50,8 @@ public enum OpenClawNativeStateSQLiteValueType: Equatable, Sendable {
     case null
 }
 
-/// Synchronous access to the shared native SQLite bootstrap surface.
-/// One recursive connection lock serializes transactions and statement access.
 public final class OpenClawNativeStateSQLite: @unchecked Sendable {
-    // Keep aligned with OPENCLAW_STATE_SCHEMA_VERSION. Native clients never upgrade this database.
-    private static let maximumSupportedSchemaVersion: Int64 = 5
+    private static let maximumSupportedSchemaVersion: Int64 = 42
     private static let defaultBusyTimeoutMilliseconds: Int32 = 5000
 
     private struct SchemaObject: Hashable {
@@ -58,16 +74,17 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
 
     private struct CanonicalTable {
         let name: String
-        let indexName: String
+        let indexName: String?
         let createSQL: String
         let columns: [Column]
         let indexColumns: [IndexColumn]
 
         var objects: Set<SchemaObject> {
-            [
-                SchemaObject(type: "index", name: self.indexName),
-                SchemaObject(type: "table", name: self.name),
-            ]
+            var objects = [SchemaObject(type: "table", name: self.name)]
+            if let indexName {
+                objects.append(SchemaObject(type: "index", name: indexName))
+            }
+            return Set(objects)
         }
     }
 
@@ -100,6 +117,35 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
             IndexColumn(name: "updated_at_ms", descending: true),
         ])
 
+    private static let deviceAuthTokens = CanonicalTable(
+        name: "device_auth_tokens",
+        indexName: "idx_device_auth_tokens_updated",
+        createSQL: """
+        CREATE TABLE IF NOT EXISTS device_auth_tokens (
+          device_id TEXT NOT NULL,
+          role TEXT NOT NULL,
+          token TEXT NOT NULL,
+          scopes_json TEXT NOT NULL,
+          updated_at_ms INTEGER NOT NULL,
+          PRIMARY KEY (device_id, role)
+        ) STRICT;
+
+        CREATE INDEX IF NOT EXISTS idx_device_auth_tokens_updated
+          ON device_auth_tokens(updated_at_ms DESC, device_id, role);
+        """,
+        columns: [
+            Column(name: "device_id", type: "TEXT", notNull: true, primaryKeyPosition: 1, hidden: 0),
+            Column(name: "role", type: "TEXT", notNull: true, primaryKeyPosition: 2, hidden: 0),
+            Column(name: "token", type: "TEXT", notNull: true, primaryKeyPosition: 0, hidden: 0),
+            Column(name: "scopes_json", type: "TEXT", notNull: true, primaryKeyPosition: 0, hidden: 0),
+            Column(name: "updated_at_ms", type: "INTEGER", notNull: true, primaryKeyPosition: 0, hidden: 0),
+        ],
+        indexColumns: [
+            IndexColumn(name: "updated_at_ms", descending: true),
+            IndexColumn(name: "device_id", descending: false),
+            IndexColumn(name: "role", descending: false),
+        ])
+
     private static let macosPortGuardianRecords = CanonicalTable(
         name: "macos_port_guardian_records",
         indexName: "idx_macos_port_guardian_records_port",
@@ -128,43 +174,113 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
         ])
 
     private static let canonicalTables = [
+        OpenClawNativeStateSQLite.deviceAuthTokens,
         OpenClawNativeStateSQLite.deviceIdentities,
         OpenClawNativeStateSQLite.macosPortGuardianRecords,
     ]
 
     private let databaseURL: URL
+    private let readOnly: Bool
+    private let admission: OpenClawNativeStateAdmission
+    private let databaseIdentity: OpenClawNativeStateAdmission.DatabaseIdentity
     fileprivate let database: OpaquePointer
     fileprivate let connectionLock = NSRecursiveLock()
 
-    public init(databaseURL: URL, busyTimeoutMilliseconds: Int32 = 5000) throws {
+    public convenience init(
+        databaseURL: URL,
+        busyTimeoutMilliseconds: Int32 = 5000,
+        createIfMissing: Bool = true,
+        readOnly: Bool = false) throws
+    {
+        try self.init(
+            databaseURL: databaseURL,
+            busyTimeoutMilliseconds: busyTimeoutMilliseconds,
+            createIfMissing: createIfMissing,
+            readOnly: readOnly,
+            nativeCredentialSource: false)
+    }
+
+    public static func readOnlyCredentialSource(databaseURL: URL) throws -> OpenClawNativeStateSQLite {
+        let file = try FileHandle(forReadingFrom: databaseURL)
+        defer { try? file.close() }
+        let unsupported = OpenClawNativeStateError(
+            "Native credentials require a version-zero DELETE-mode source; " +
+                "export or restore it with the previous OpenClaw version before retrying")
+        guard let header = try file.read(upToCount: 100), header.count == 100,
+              header.prefix(16) == Data("SQLite format 3\0".utf8) else { throw unsupported }
+        if !header[60..<64].allSatisfy({ $0 == 0 }) {
+            throw VersionedCredentialSource(databaseURL: databaseURL)
+        }
+        guard header[18] == 1, header[19] == 1 else { throw unsupported }
+        return try self.init(
+            databaseURL: databaseURL,
+            busyTimeoutMilliseconds: 5000,
+            createIfMissing: false,
+            readOnly: true,
+            nativeCredentialSource: true)
+    }
+
+    private init(
+        databaseURL: URL,
+        busyTimeoutMilliseconds: Int32,
+        createIfMissing: Bool,
+        readOnly: Bool,
+        nativeCredentialSource: Bool) throws
+    {
         self.databaseURL = databaseURL
-        try Self.secureDirectory(databaseURL.deletingLastPathComponent())
+        self.readOnly = readOnly
+        self.admission = try OpenClawNativeStateAdmission(databaseURL: databaseURL)
+        if createIfMissing && !readOnly {
+            try Self.secureDirectory(databaseURL.deletingLastPathComponent())
+        }
         var database: OpaquePointer?
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-        let result = sqlite3_open_v2(databaseURL.path, &database, flags, nil)
+        let flags = (readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE) | SQLITE_OPEN_FULLMUTEX
+            | (nativeCredentialSource ? SQLITE_OPEN_NOFOLLOW : 0)
+            | (createIfMissing && !readOnly ? SQLITE_OPEN_CREATE : 0)
+        let vfsName = readOnly && !nativeCredentialSource ? try OpenClawNativeStateReadOnlyVFS.name() : nil
+        let result = sqlite3_open_v2(databaseURL.path, &database, flags, vfsName)
         guard result == SQLITE_OK, let database else {
             let detail = database.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown SQLite error"
             if let database { sqlite3_close(database) }
             throw OpenClawNativeStateError("Could not open native state database: \(detail)")
         }
-        var initializationSucceeded = false
+        var databaseOwnedByInstance = false
         defer {
-            if !initializationSucceeded { sqlite3_close(database) }
+            if !databaseOwnedByInstance { sqlite3_close(database) }
         }
         self.database = database
+        try OpenClawNativeStateAdmission.assertDatabaseHasNotMoved(database)
+        self.databaseIdentity = try OpenClawNativeStateAdmission.databaseIdentity(at: databaseURL)
+        databaseOwnedByInstance = true
+        try self.admission.assertAvailable()
         let timeout = busyTimeoutMilliseconds > 0
             ? busyTimeoutMilliseconds
             : Self.defaultBusyTimeoutMilliseconds
         guard sqlite3_busy_timeout(database, timeout) == SQLITE_OK else {
             throw self.databaseError(operation: "configure SQLite busy timeout")
         }
-        try Self.secureDatabaseFiles(databaseURL)
-        initializationSucceeded = true
+        try self.admission.assertAvailable()
+        try self.assertCurrentDatabase()
+        if readOnly {
+            try self.admitReadOnlySchema()
+        } else {
+            try Self.secureDatabaseFiles(databaseURL)
+        }
     }
 
     deinit {
+        let sourceIsCurrent = (try? self.assertCurrentDatabase()) != nil
         sqlite3_close(self.database)
-        try? Self.secureDatabaseFiles(self.databaseURL)
+        if !self.readOnly, sourceIsCurrent,
+           (try? self.admission.assertAvailable()) != nil,
+           (try? OpenClawNativeStateAdmission.databaseIdentity(at: self.databaseURL)) == self.databaseIdentity
+        {
+            try? Self.secureDatabaseFiles(self.databaseURL)
+        }
+    }
+
+    public static func assertNoOfflineMaintenance(databaseURL: URL) throws {
+        _ = try OpenClawNativeStateAdmission(databaseURL: databaseURL)
     }
 
     public var changes: Int32 {
@@ -176,18 +292,18 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
             try self.execute("BEGIN IMMEDIATE")
             var committed = false
             defer {
-                if !committed { try? self.execute("ROLLBACK") }
+                if !committed { sqlite3_exec(self.database, "ROLLBACK", nil, nil, nil) }
             }
             let value = try body()
+            try self.withCurrentDatabase {
+                try Self.secureDatabaseFiles(self.databaseURL)
+            }
             try self.execute("COMMIT")
             committed = true
-            try Self.secureDatabaseFiles(self.databaseURL)
             return value
         }
     }
 
-    /// Creates a requested table only in an owned schema-version-zero bootstrap database.
-    /// Node-owned versioned databases must already contain the canonical table.
     public func ensureCanonicalTable(
         _ table: OpenClawNativeStateCanonicalTable,
         allowVersionZeroCreation: Bool = true) throws
@@ -195,10 +311,15 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
         try self.withConnectionLock {
             let descriptor = Self.descriptor(table)
             let userVersion = try self.scalarInt64("PRAGMA user_version")
-            guard userVersion <= Self.maximumSupportedSchemaVersion else {
+            switch table {
+            case .deviceIdentities, .deviceAuthTokens:
                 throw OpenClawNativeStateError(
-                    "Native state database uses newer schema version \(userVersion); " +
-                        "this build supports \(Self.maximumSupportedSchemaVersion)")
+                    "Client credentials moved to the local credential owner; " +
+                        "use a compatible app and run openclaw doctor --fix")
+            case .macosPortGuardianRecords: break
+            }
+            guard userVersion <= Self.maximumSupportedSchemaVersion else {
+                throw OpenClawNativeStateError("The shared state database requires a newer OpenClaw app")
             }
 
             if userVersion == 0 {
@@ -224,12 +345,18 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
 
     public func validateCanonicalTable(_ table: OpenClawNativeStateCanonicalTable) throws {
         try self.withConnectionLock {
-            try self.validateTableShape(Self.descriptor(table))
+            let descriptor = Self.descriptor(table)
+            try self.validateTableShape(descriptor)
+            switch table {
+            case .deviceIdentities, .deviceAuthTokens:
+                try self.validateLegacyCredentialContract(descriptor)
+            case .macosPortGuardianRecords: break
+            }
         }
     }
 
     public func prepare(_ sql: String) throws -> OpenClawNativeStateSQLiteStatement {
-        try self.withConnectionLock {
+        try self.withCurrentDatabase {
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(self.database, sql, -1, &statement, nil) == SQLITE_OK,
                   let statement
@@ -241,7 +368,7 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
     }
 
     public func execute(_ sql: String) throws {
-        try self.withConnectionLock {
+        try self.withCurrentDatabase {
             var errorMessage: UnsafeMutablePointer<CChar>?
             let result = sqlite3_exec(self.database, sql, nil, nil, &errorMessage)
             guard result == SQLITE_OK else {
@@ -308,10 +435,42 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
         return try body()
     }
 
+    fileprivate func withCurrentDatabase<T>(_ body: () throws -> T) throws -> T {
+        try self.withConnectionLock {
+            try self.admission.assertAvailable()
+            try self.assertCurrentDatabase()
+            return try body()
+        }
+    }
+
+    fileprivate func assertCurrentDatabase() throws {
+        try OpenClawNativeStateAdmission.assertDatabaseHasNotMoved(self.database)
+        guard try OpenClawNativeStateAdmission.databaseIdentity(at: self.databaseURL) == self.databaseIdentity else {
+            throw OpenClawNativeStateError("Native state database was replaced; reopen it before use")
+        }
+    }
+
     private static func descriptor(_ table: OpenClawNativeStateCanonicalTable) -> CanonicalTable {
         switch table {
+        case .deviceAuthTokens: self.deviceAuthTokens
         case .deviceIdentities: self.deviceIdentities
         case .macosPortGuardianRecords: self.macosPortGuardianRecords
+        }
+    }
+
+    private func admitReadOnlySchema() throws {
+        let version = try self.scalarInt64("PRAGMA user_version")
+        guard version <= Self.maximumSupportedSchemaVersion else {
+            throw OpenClawNativeStateError("The shared state database requires a newer OpenClaw app")
+        }
+        if version == 0 {
+            try self.validateVersionZeroOwnership()
+            return
+        }
+        try self.validateSharedDatabaseMetadata(userVersion: version)
+        let available = try self.schemaObjectExists(type: "table", name: "config_machine_state")
+        guard available || (1...5).contains(version) else {
+            throw OpenClawNativeStateError("The shared state database is missing config_machine_state")
         }
     }
 
@@ -336,8 +495,6 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
                 "Schema version zero database contains objects not owned by a native OpenClaw store")
         }
 
-        // A known name is not enough: every present native table must be complete and exact
-        // before another store composes its own schema into the same version-zero database.
         for table in Self.canonicalTables where !objects.isDisjoint(with: table.objects) {
             guard table.objects.isSubset(of: objects) else {
                 throw OpenClawNativeStateError(
@@ -378,8 +535,30 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
             throw OpenClawNativeStateError("\(table.name) must be a STRICT table")
         }
         guard try self.validRequiredIndex(table) else {
-            throw OpenClawNativeStateError("\(table.indexName) has an incompatible schema")
+            throw OpenClawNativeStateError("\(table.indexName ?? table.name) has an incompatible index schema")
         }
+    }
+
+    private func validateLegacyCredentialContract(_ table: CanonicalTable) throws {
+        func normalize(_ sql: String) -> String {
+            sql.replacingOccurrences(
+                of: "(?i)^CREATE\\s+(TABLE|INDEX)\\s+IF\\s+NOT\\s+EXISTS\\s+",
+                with: "CREATE $1 ",
+                options: .regularExpression)
+                .filter { !$0.isWhitespace && $0 != "\"" && $0 != ";" }.uppercased()
+        }
+        let expected = Set(table.createSQL.split(separator: ";")
+            .map { normalize(String($0).trimmingCharacters(in: .whitespacesAndNewlines)) }.filter { !$0.isEmpty })
+        let query = try self.prepare("SELECT sql FROM sqlite_schema WHERE lower(tbl_name)=? AND sql IS NOT NULL")
+        try query.bindText(table.name, at: 1)
+        var actual = Set<String>()
+        while try query
+            .step() == .row
+        {
+            try actual.insert(normalize(query.requiredText(at: 0, field: "legacy schema")))
+        }
+        guard actual == expected
+        else { throw OpenClawNativeStateError("Native credential source has an unsupported schema") }
     }
 
     private func tableColumns(_ tableName: String) throws -> [Column] {
@@ -397,11 +576,12 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
     }
 
     private func validRequiredIndex(_ table: CanonicalTable) throws -> Bool {
+        guard let indexName = table.indexName else { return table.indexColumns.isEmpty }
         let list = try self.prepare("PRAGMA index_list('\(table.name)')")
         var found = false
         while try list.step() == .row {
             let name = try list.requiredText(at: 1, field: "index name")
-            if name == table.indexName {
+            if name == indexName {
                 found = try list.int32(at: 2) == 0
                     && (list.requiredText(at: 3, field: "index origin")) == "c"
                     && list.int32(at: 4) == 0
@@ -409,7 +589,7 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
         }
         guard found else { return false }
 
-        let details = try self.prepare("PRAGMA index_xinfo('\(table.indexName)')")
+        let details = try self.prepare("PRAGMA index_xinfo('\(indexName)')")
         var keyColumns: [IndexColumn] = []
         while try details.step() == .row {
             guard details.int32(at: 5) == 1 else { continue }
@@ -420,21 +600,21 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
         return keyColumns == table.indexColumns
     }
 
-    private static func secureDirectory(_ url: URL) throws {
+    static func secureDirectory(_ url: URL) throws {
         let fileManager = FileManager.default
         try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
         var attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
         #if os(iOS) || os(watchOS)
         attributes[.protectionKey] = FileProtectionType.completeUntilFirstUserAuthentication
         #endif
-        try fileManager.setAttributes(attributes, ofItemAtPath: url.path)
+        try self.setPrivateAttributes(attributes, atPath: url.path)
     }
 
     static func secureDatabaseFiles(
         _ databaseURL: URL,
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
         setAttributes: ([FileAttributeKey: Any], String) throws -> Void = {
-            try FileManager.default.setAttributes($0, ofItemAtPath: $1)
+            try OpenClawNativeStateSQLite.setPrivateAttributes($0, atPath: $1)
         }) throws
     {
         for (url, isTransient) in [
@@ -450,11 +630,70 @@ public final class OpenClawNativeStateSQLite: @unchecked Sendable {
             do {
                 try setAttributes(attributes, url.path)
             } catch where isTransient && Self.isMissingFileError(error) {
-                // SQLite can remove sidecars between the probe and chmod. A vanished sidecar is
-                // already secure; surfacing it after COMMIT would misreport a durable write.
                 continue
             }
         }
+    }
+
+    private static func setPrivateAttributes(_ attributes: [FileAttributeKey: Any], atPath path: String) throws {
+        try FileManager.default.setAttributes(attributes, ofItemAtPath: path)
+        #if canImport(Darwin)
+        guard let security = filesec_init() else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { filesec_free(security) }
+        var metadata = stat()
+        guard statx_np(path, &metadata, security) == 0 else {
+            if errno == ENOTSUP || errno == EOPNOTSUPP { return }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard metadata.st_uid == geteuid() else { return }
+        var storedACL: acl_t?
+        guard filesec_get_property(security, FILESEC_ACL, &storedACL) == 0 else {
+            if errno == ENOENT || errno == ENOTSUP || errno == EOPNOTSUPP { return }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard let acl = storedACL else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))
+        }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        var flags: acl_flagset_t?
+        guard acl_get_flagset_np(UnsafeMutableRawPointer(acl), &flags) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        let hasFlags = acl_get_flag_np(flags, acl_flag_t(rawValue: .max))
+        guard hasFlags >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard hasFlags == 0 else { return }
+
+        var index: Int32 = 0
+        while true {
+            var entry: acl_entry_t?
+            guard acl_get_entry(acl, index, &entry) == 0 else {
+                guard errno == EINVAL else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                break
+            }
+            var tag = ACL_UNDEFINED_TAG
+            guard acl_get_tag_type(entry, &tag) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            guard tag == ACL_EXTENDED_ALLOW else { return }
+            index += 1
+        }
+        guard index > 0 else { return }
+        for _ in 0..<index {
+            var entry: acl_entry_t?
+            guard acl_get_entry(acl, 0, &entry) == 0, acl_delete_entry(acl, entry) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        if acl_set_file(path, ACL_TYPE_EXTENDED, acl) != 0, errno != ENOTSUP, errno != EOPNOTSUPP {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        #endif
     }
 
     private static func isMissingFileError(_ error: Error) -> Bool {
@@ -481,10 +720,12 @@ public final class OpenClawNativeStateSQLiteStatement {
     }
 
     public func step() throws -> OpenClawNativeStateSQLiteStep {
-        try self.connection.withConnectionLock {
+        try self.connection.withCurrentDatabase {
             switch sqlite3_step(self.statement) {
-            case SQLITE_ROW: .row
-            case SQLITE_DONE: .done
+            case SQLITE_ROW:
+                try self.connection.assertCurrentDatabase()
+                return .row
+            case SQLITE_DONE: return .done
             default: throw self.connection.databaseError(operation: "step SQLite statement")
             }
         }

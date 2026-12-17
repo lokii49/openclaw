@@ -1,26 +1,33 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
+import type { Result } from "@openclaw/normalization-core/result";
 import type { Command } from "commander";
+import type { MessageReceipt } from "../channels/message/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { ApprovalScope } from "../infra/approval-scope.js";
+import type { InternalDiagnosticEventInterest } from "../infra/diagnostic-event-listener-presence.js";
 import type {
   DiagnosticEventPrivateData,
   DiagnosticEventInput,
   DiagnosticEventMetadata,
   DiagnosticEventPayload,
 } from "../infra/diagnostic-events.js";
+import type { DiagnosticTracePropagationBridge as DiagnosticTracePropagationBridgeContract } from "../infra/diagnostic-trace-propagation.js";
 import type { SecurityAuditFinding } from "../security/audit.types.js";
+import type { DeliveryContext } from "../utils/delivery-context.types.js";
 import type { PluginLogger } from "./logger-types.js";
+import type { PluginManifestCliCommand } from "./manifest-types.js";
+import type { PluginServiceSchedulerV1 } from "./service-scheduler.types.js";
+import type { OpenClawPluginNodeWorkspace } from "./types.node-host.js";
 
-type ChannelPlugin = import("../channels/plugins/types.plugin.js").ChannelPlugin;
-
-type PluginInteractiveHandlerResult = {
-  handled?: boolean;
-} | void;
+export type { PluginServiceSchedulerV1 } from "./service-scheduler.types.js";
 
 export type PluginInteractiveRegistration<
   TContext = unknown,
   TChannel extends string = string,
-  TResult = PluginInteractiveHandlerResult,
+  TResult = {
+    handled?: boolean;
+  } | void,
 > = {
   channel: TChannel;
   namespace: string;
@@ -58,17 +65,70 @@ export type OpenClawPluginHttpRouteParams = {
   replaceExisting?: boolean;
 };
 
-export type OpenClawPluginHostedMediaResolver = (
-  mediaUrl: string,
-) => string | null | undefined | Promise<string | null | undefined>;
+export type WidgetPresenterContext = Readonly<{
+  messageChannel?: string;
+  accountId?: string;
+  deliveryContext?: Readonly<DeliveryContext>;
+  nativeChannelId?: string;
+  currentChannelId?: string;
+  currentMessagingTarget?: string;
+  currentMessageId?: string;
+  sessionKey?: string;
+}>;
+
+export type WidgetPresenterDocument = Readonly<{
+  kind: "html";
+  html: string;
+  source: string;
+  hostedUrl?: string;
+}>;
+
+export type WidgetPresentationError =
+  | { code: "no_eligible_node"; message: string }
+  | { code: "node_error"; message: string; nodeId?: string }
+  | { code: "unavailable"; message: string }
+  | { code: "presentation_error"; message: string };
+
+export type WidgetPresentationSuccess =
+  | { kind: "node"; nodeId: string; nodeName?: string }
+  | {
+      kind: "message";
+      receipt: MessageReceipt;
+      updated?: boolean;
+      notes?: readonly string[];
+    };
+
+export type WidgetPresenter = {
+  description: string;
+  availability: (
+    context: WidgetPresenterContext,
+  ) => Promise<Result<{ available: true }, WidgetPresentationError>>;
+  present: (params: {
+    document: WidgetPresenterDocument;
+    title: string;
+    name: string;
+    state?: string;
+    context: WidgetPresenterContext;
+  }) => Promise<Result<WidgetPresentationSuccess, WidgetPresentationError>>;
+} & (
+  | {
+      target: "node_panel";
+      match?: never;
+      capabilities?: never;
+    }
+  | {
+      target: "current_channel";
+      match: (context: WidgetPresenterContext) => boolean;
+      capabilities: Readonly<{
+        sourceKinds: readonly string[];
+        maxSourceBytes?: number;
+        authoringGuidance?: string;
+        state?: Readonly<{ maxBytes: number; description: string }>;
+      }>;
+    }
+);
 
 export type OpenClawPluginCliContext = {
-  /**
-   * Command object where this plugin should register its commands.
-   *
-   * For root CLI registrations this is the root `openclaw` program. For nested
-   * registrations it is the resolved parent command from `parentPath`.
-   */
   program: Command;
   parentPath: readonly string[];
   config: OpenClawConfig;
@@ -78,29 +138,26 @@ export type OpenClawPluginCliContext = {
 
 export type OpenClawPluginCliRegistrar = (ctx: OpenClawPluginCliContext) => void | Promise<void>;
 
-/**
- * Top-level CLI metadata for plugin-owned commands.
- *
- * Descriptors are the parse-time contract for lazy plugin CLI registration.
- * If you want OpenClaw to keep a plugin command lazy-loaded while still
- * advertising it at the root CLI level, provide descriptors that cover every
- * top-level command root registered by that plugin CLI surface.
- */
-export type OpenClawPluginCliCommandDescriptor = {
-  name: string;
-  description: string;
-  hasSubcommands: boolean;
+type OpenClawPluginCliCommandDescriptor = PluginManifestCliCommand;
+
+export type OpenClawPluginCliRootCommandDescriptor = OpenClawPluginCliCommandDescriptor & {
+  machineOutput?: (params: { argv: readonly string[]; stdoutIsTTY: boolean }) => boolean;
 };
 
+export type OpenClawPluginCliRegistrationOptions =
+  | {
+      parentPath?: readonly [];
+      commands?: readonly string[];
+      descriptors?: readonly OpenClawPluginCliRootCommandDescriptor[];
+    }
+  | {
+      parentPath?: readonly string[];
+      commands?: readonly string[];
+      descriptors?: readonly OpenClawPluginCliCommandDescriptor[];
+    };
+
 export type OpenClawPluginNodeCliFeatureOptions = {
-  /** Explicit node feature command names owned under `openclaw nodes`. */
   commands?: string[];
-  /**
-   * Parse-time command descriptors for lazy node feature CLI registration.
-   *
-   * Descriptors are registered under `openclaw nodes`, so a descriptor named
-   * `"camera"` exposes `openclaw nodes camera`.
-   */
   descriptors?: OpenClawPluginCliCommandDescriptor[];
 };
 
@@ -131,23 +188,9 @@ export type OpenClawPluginNodeInvokeTransportResult =
 
 type OpenClawPluginNodeInvokeApprovalDecision = "allow-once" | "allow-always" | "deny";
 
-type OpenClawPluginNodeInvokePolicyApprovalRuntime = {
-  request: (input: {
-    title: string;
-    description: string;
-    severity?: "info" | "warning" | "critical";
-    toolName?: string;
-    toolCallId?: string;
-    agentId?: string;
-    sessionKey?: string;
-    timeoutMs?: number;
-  }) => Promise<{
-    id?: string;
-    decision?: OpenClawPluginNodeInvokeApprovalDecision | null;
-  }>;
-};
-
 export type OpenClawPluginNodeInvokePolicyContext = {
+  runId?: string;
+  toolCallId?: string;
   nodeId: string;
   command: string;
   params: unknown;
@@ -160,51 +203,71 @@ export type OpenClawPluginNodeInvokePolicyContext = {
     displayName?: string;
     platform?: string;
     deviceFamily?: string;
+    caps?: string[];
     commands?: string[];
   };
   client?: {
     connId?: string;
     scopes?: string[];
   } | null;
-  approvals?: OpenClawPluginNodeInvokePolicyApprovalRuntime;
+  risk?: {
+    level: "ordinary" | "high";
+    family: string;
+  };
+  approvals?: {
+    request: (input: {
+      title: string;
+      description: string;
+      scope?: ApprovalScope;
+      severity?: "info" | "warning" | "critical";
+      toolName?: string;
+      toolCallId?: string;
+      agentId?: string;
+      sessionKey?: string;
+      allowedDecisions?: readonly OpenClawPluginNodeInvokeApprovalDecision[];
+      timeoutMs?: number;
+    }) => Promise<{
+      id?: string;
+      decision?: OpenClawPluginNodeInvokeApprovalDecision | null;
+      reviewerId?: string;
+    }>;
+  };
+  invokeNodeWithSessionFull?: (input: {
+    workspace: OpenClawPluginNodeWorkspace;
+    createParams: () => unknown;
+  }) => Promise<OpenClawPluginNodeInvokeTransportResult | undefined>;
   invokeNode: (input?: {
     params?: unknown;
+    workspace?: OpenClawPluginNodeWorkspace;
     timeoutMs?: number;
     idempotencyKey?: string;
   }) => Promise<OpenClawPluginNodeInvokeTransportResult>;
 };
 
 export type OpenClawPluginNodeInvokePolicyResult =
-  | {
-      ok: true;
-      payload?: unknown;
-      payloadJSON?: string | null;
-    }
-  | {
-      ok: false;
-      message: string;
-      code?: string;
-      details?: Record<string, unknown>;
+  | Extract<OpenClawPluginNodeInvokeTransportResult, { ok: true }>
+  | (Extract<OpenClawPluginNodeInvokeTransportResult, { ok: false }> & {
       unavailable?: boolean;
-    };
+    });
 
 export type OpenClawPluginNodeInvokePolicy = {
   commands: string[];
-  /**
-   * Platforms where these node-handled commands should be allowlisted by default.
-   * Omit for commands that require explicit `gateway.nodes.allowCommands`.
-   */
+  allowLocalMcpTool?: (ctx: {
+    nodeId: string;
+    server: string;
+    tool: string;
+    pluginConfig?: Record<string, unknown>;
+  }) => boolean;
   defaultPlatforms?: Array<"ios" | "android" | "macos" | "windows" | "linux" | "unknown">;
-  /**
-   * Dangerous policy commands are filtered out of default allowlists unless
-   * explicitly allowed by config.
-   */
   dangerous?: boolean;
-  /**
-   * iOS foreground-restricted commands should be queued for foreground delivery
-   * when an iOS node reports BACKGROUND_UNAVAILABLE.
-   */
+  standingApproval?: {
+    kind: "placement";
+    scope: string;
+  };
   foregroundRestrictedOnIos?: boolean;
+  classifyRisk?: (
+    ctx: Pick<OpenClawPluginNodeInvokePolicyContext, "command" | "params">,
+  ) => NonNullable<OpenClawPluginNodeInvokePolicyContext["risk"]>;
   handle: (
     ctx: OpenClawPluginNodeInvokePolicyContext,
   ) => Promise<OpenClawPluginNodeInvokePolicyResult> | OpenClawPluginNodeInvokePolicyResult;
@@ -228,7 +291,6 @@ export type OpenClawGatewayDiscoveryAdvertiseContext = {
   gatewayTlsEnabled: boolean;
   gatewayTlsFingerprintSha256?: string;
   gatewayDirectReachable: boolean;
-  canvasPort?: number;
   tailnetDns?: string;
   sshPort?: number;
   cliPath?: string;
@@ -242,18 +304,94 @@ export type OpenClawGatewayDiscoveryService = {
   ) => void | Promise<void | { stop?: () => void | Promise<void> }>;
 };
 
-/** Context passed to long-lived plugin services. */
+export type OpenClawPluginServiceHealth = {
+  reportFailure: (error: unknown) => void;
+  clearFailure: () => void;
+};
+
 export type OpenClawPluginServiceContext = {
   config: OpenClawConfig;
   workspaceDir?: string;
   stateDir: string;
   logger: PluginLogger;
+  serviceHealth?: OpenClawPluginServiceHealth;
+  catalogExports?: import("./service-catalog-exports.js").PluginServiceCatalogExports;
+  scheduler?: PluginServiceSchedulerV1;
+  controlUiIngress?: import("./gateway-ingress.types.js").GatewayControlUiIngressFactoryV2;
+  getCron?: () =>
+    | (import("./hook-gateway.types.js").PluginHookGatewayCronService & {
+        readEventSources?: () => Promise<
+          import("../cron/event-source.js").CronEventSourceSnapshot[]
+        >;
+        runEvent?: (
+          id: string,
+          input: Omit<import("../cron/event-source.js").CronEventRunOptions, "commitGuard"> & {
+            assertCurrent: () => void;
+          },
+        ) => Promise<import("../cron/event-source.js").CronEventRunResult>;
+        enqueueRun?: (
+          id: string,
+          mode?: import("../cron/service/state.js").CronRunMode,
+        ) => Promise<import("../cron/service-contract.js").CronServiceRunResult>;
+      })
+    | undefined;
+  mcpEvents?: {
+    prepareSource: (input: {
+      jobId: string;
+      sourceIdentity: string;
+      serverName: string;
+    }) => Promise<{
+      accountId: string;
+      principalId: string;
+      assertCurrent: () => void;
+      revalidate: () => Promise<void>;
+      request: (
+        method: "server/discover" | "events/list" | "events/subscribe",
+        params: Record<string, unknown>,
+        signal: AbortSignal,
+      ) => Promise<unknown>;
+      unsubscribe: (signal: AbortSignal) => Promise<unknown>;
+      dispose: () => void;
+    }>;
+  };
+  invokeNode?: (
+    params: Omit<
+      Parameters<import("./runtime/types.js").PluginRuntime["nodes"]["invoke"]>[0],
+      "scopes"
+    >,
+  ) => Promise<unknown>;
+  openNodeDuplex?: (
+    params: Omit<
+      Parameters<import("./runtime/types.js").PluginRuntime["nodes"]["openDuplex"]>[0],
+      "scopes"
+    > & { assertCurrent?: () => void },
+  ) => ReturnType<import("./runtime/types.js").PluginRuntime["nodes"]["openDuplex"]>;
   gatewayEvents?: import("./gateway-events.js").OpenClawPluginGatewayEvents;
   startupTrace?: {
     detail?: (name: string, metrics: ReadonlyArray<readonly [string, number | string]>) => void;
     measure: <T>(name: string, run: () => T | Promise<T>) => Promise<T>;
   };
   internalDiagnostics?: {
+    collectAgentCleanupMetrics?: typeof import("../infra/agent-cleanup-metrics.js").collectAgentCleanupMetrics;
+    collectAgentRunRegistryMetrics?: typeof import("../infra/agent-run-registry-state.js").collectAgentRunRegistryMetrics;
+    readTurnObjectCensus?: typeof import("../infra/turn-object-census.js").readTurnObjectCensus;
+    collectOutboundHttpBodyMetrics?: () => {
+      read: typeof import("../infra/net/outbound-http-body-metrics.js").getOutboundHttpBodyMetrics;
+      stop: () => void;
+    };
+    onGatewayWsMetrics?: (
+      listener: import("../infra/gateway-ws-metrics.js").GatewayWsMetricsListener,
+    ) => () => void;
+    onWorkerRequestMetrics?: (
+      listener: import("../infra/worker-request-diagnostics.js").WorkerRequestMetricsListener,
+    ) => () => void;
+    onPluginMetrics?: (listener: import("./plugin-metrics.js").PluginMetricsListener) => () => void;
+    getRuntimeIdentity?: () => { processInstanceId: string; buildId?: string };
+    onGatewayWorkMetrics?: (
+      listener: (
+        snapshot: import("../infra/gateway-work-metrics.js").GatewayWorkMetricsSnapshot | undefined,
+      ) => void,
+    ) => () => void;
     emit: (event: DiagnosticEventInput, privateData?: DiagnosticEventPrivateData) => void;
     onEvent: (
       listener: (
@@ -261,39 +399,71 @@ export type OpenClawPluginServiceContext = {
         metadata: DiagnosticEventMetadata,
         privateData: DiagnosticEventPrivateData,
       ) => void,
+      filter?: InternalDiagnosticEventInterest<DiagnosticEventPayload["type"]>,
+      options?: { includePrivateData?: boolean },
+    ) => () => void;
+    registerTracePropagationBridge?: (
+      bridge: DiagnosticTracePropagationBridgeContract<
+        DiagnosticEventPayload,
+        DiagnosticEventMetadata
+      >,
     ) => () => void;
   };
 };
 
-/** Background service registered by a plugin during `register(api)`. */
 export type OpenClawPluginService = {
+  apiVersion?: 1;
   id: string;
+  validateCronEventOptions?: (options: Readonly<Record<string, unknown>>) => undefined;
+  catalogExports?: { allowlistPath: readonly string[] };
+  reload?: { configPrefixes: readonly string[] };
   start: (ctx: OpenClawPluginServiceContext) => void | Promise<void>;
   stop?: (ctx: OpenClawPluginServiceContext) => void | Promise<void>;
 };
 
-export type OpenClawPluginChannelRegistration = {
-  plugin: ChannelPlugin;
+export type OpenClawPluginServiceContextV2 = OpenClawPluginServiceContext & {
+  scheduler: PluginServiceSchedulerV1;
 };
 
-/**
- * Public label exposed to plugin `register(api)` calls.
- *
- * Keep this as a compatibility signal for plugin authors. Loader internals
- * should derive explicit capability booleans from the mode instead of branching
- * on raw strings throughout the code path.
- *
- * - `full`: live runtime activation; long-lived side effects may start.
- * - `discovery`: read-only capability discovery; skip sockets/workers/clients.
- * - `tool-discovery`: capability discovery for executable tools; skip channel runtime hydration.
- * - `setup-only`: lightweight channel setup entry only.
- * - `setup-runtime`: setup flow that also needs the runtime channel entry.
- * - `cli-metadata`: CLI command metadata collection.
- */
+export type OpenClawPluginServiceV2 = Omit<
+  OpenClawPluginService,
+  "apiVersion" | "start" | "stop"
+> & {
+  apiVersion: 2;
+  start: (ctx: OpenClawPluginServiceContextV2) => void | Promise<void>;
+  stop?: (ctx: OpenClawPluginServiceContextV2) => void | Promise<void>;
+};
+
+export type OpenClawPluginChannelRegistration<
+  Plugin extends import("../channels/plugins/types.plugin.js").AnyChannelPlugin =
+    import("../channels/plugins/types.plugin.js").ChannelPlugin,
+> = {
+  plugin: Plugin;
+};
+
 export type PluginRegistrationMode =
   | "full"
   | "discovery"
   | "tool-discovery"
   | "setup-only"
   | "setup-runtime"
-  | "cli-metadata";
+  | "cli-metadata"
+  | "memory-backend";
+
+export type {
+  PluginServiceSessionWorkV1,
+  PluginServiceSessionWorkContextV1,
+} from "./service-session-work.types.js";
+
+export type OpenClawPluginServiceContextV3 = OpenClawPluginServiceContextV2 & {
+  sessionWork: import("./service-session-work.types.js").PluginServiceSessionWorkV1;
+};
+
+export type OpenClawPluginServiceV3 = Omit<
+  OpenClawPluginService,
+  "apiVersion" | "start" | "stop"
+> & {
+  apiVersion: 3;
+  start: (ctx: OpenClawPluginServiceContextV3) => void | Promise<void>;
+  stop?: (ctx: OpenClawPluginServiceContextV3) => void | Promise<void>;
+};

@@ -1,44 +1,295 @@
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { ErrorCodes, errorShape } from "../../../packages/gateway-protocol/src/index.js";
-import { resolveDefaultAgentId } from "../../agents/agent-scope.js";
 import { resolveSessionWorkStartError } from "../../config/sessions.js";
-import { SESSION_ROUTING_CHANGED_ERROR_REASON } from "../../config/sessions/main-session.js";
+import { isSessionTranscriptProjectionUnavailableError } from "../../config/sessions/session-transcript-projection-error.js";
+import { sameSessionTranscriptStorePath } from "../../config/sessions/transcript-store-identity.js";
 import { resolveSendPolicy } from "../../sessions/send-policy.js";
-import { chatAbortMarkerTimestampMs } from "../server-chat-state.js";
-import { PENDING_CHAT_SEND_DEDUPE_PREFIX } from "../server-shared.js";
-import { loadSessionEntry } from "../session-utils.js";
-import { setGatewayDedupeEntry } from "./agent-job.js";
+import { captureSessionTarget } from "../../sessions/session-controller.lifecycle.js";
+import { getRpcSourceForGateway } from "../../sessions/session-controller.rpc-sources.js";
+import { sessionDeliveryChannel } from "../../utils/delivery-context.read.js";
+import { setGatewayDedupeEntry } from "../agent-turn/agent-job.js";
+import { createChatAbortOps } from "../chat-abort-ops.js";
+import { readQueuedChatInputAdmission } from "../queued-chat-input-admission.js";
+import { chatAbortMarkerTimestampMs, chatAbortPendingInputEndCause } from "../server-chat-state.js";
+import { SessionMutationAuthorizationChangedError } from "../session-mutation-authorization-error.js";
+import { tryResolveSessionCompatibilityOwnerAgentId } from "../session-request-agent.js";
 import {
   buildAbortedChatSendPayload,
   readPreRegisteredRun,
   resolveChatAbortRequester,
 } from "./chat-abort-authorization.js";
+import { descendantAbortError } from "./chat-abort-descendants.js";
+import type { ChatSessionAbortResult } from "./chat-abort-runtime.types.js";
 import {
-  abortChatRunsForSessionKeyWithPartials,
-  createChatAbortOps,
-} from "./chat-abort-runtime.js";
-import { resolveDurableChatClaim } from "./chat-restart-recovery.js";
-import type { NormalizedChatSendRequest } from "./chat-send-request.js";
-import type { PreparedChatSendSession } from "./chat-send-session.js";
-import type { GatewayRequestHandlerOptions } from "./types.js";
+  respondChatSendAdmissionError,
+  respondChatSessionRoutingChanged,
+} from "./chat-send-admission-errors.js";
+import type { ChatSendPreAdmissionParams } from "./chat-send-pre-admission.types.js";
+import { readChatSendDedupeResponse } from "./chat-send-reservation.js";
+import {
+  chatSendRequestConflictError,
+  compareChatSendSubmittedInput,
+  readChatSendRetryComparison,
+  respondRecordedChatSend,
+  type ChatSendRetryComparison,
+} from "./chat-send-retry-comparison.js";
 
-export function respondChatSessionRoutingChanged(respond: GatewayRequestHandlerOptions["respond"]) {
-  respond(
-    false,
-    undefined,
-    errorShape(ErrorCodes.INVALID_REQUEST, "session routing changed; review and retry", {
-      details: { reason: SESSION_ROUTING_CHANGED_ERROR_REASON },
-    }),
-  );
+type ChatSendRetryParams = Pick<
+  ChatSendPreAdmissionParams,
+  "assertCurrent" | "assertCurrentAsync" | "withCurrent" | "respond"
+> & {
+  request: Pick<
+    ChatSendPreAdmissionParams["request"],
+    | "requestIdentity"
+    | "rawMessage"
+    | "mentions"
+    | "workContext"
+    | "appContext"
+    | "activeSteer"
+    | "p"
+  >;
+  session: Pick<
+    ChatSendPreAdmissionParams["session"],
+    | "clientRunId"
+    | "pendingChatSendKey"
+    | "entry"
+    | "agentId"
+    | "sessionKey"
+    | "storePath"
+    | "readSource"
+  >;
+  context: Pick<
+    ChatSendPreAdmissionParams["context"],
+    "dedupe" | "chatRunState" | "resolveGatewayContext"
+  >;
+};
+
+export function resolveChatSendRequestConflict(
+  { request, session, context }: Omit<ChatSendRetryParams, "respond">,
+  comparison?: ChatSendRetryComparison,
+  ownPendingAttemptId?: string,
+) {
+  const entries = [
+    context.dedupe.get(`chat:${session.clientRunId}`),
+    context.dedupe.get(session.pendingChatSendKey),
+  ];
+  if (
+    entries.some(
+      (entry) =>
+        entry?.requestIdentity !== undefined && entry.requestIdentity !== request.requestIdentity,
+    )
+  ) {
+    return chatSendRequestConflictError();
+  }
+  const ownPendingAttempt =
+    ownPendingAttemptId !== undefined &&
+    readPreRegisteredRun({
+      key: session.pendingChatSendKey,
+      entry: entries[1],
+    })?.payload.attemptId === ownPendingAttemptId;
+  const retryEntries = ownPendingAttempt ? entries.slice(0, 1) : entries;
+  const knownRetry =
+    comparison?.submitted !== undefined ||
+    retryEntries.some(Boolean) ||
+    context.chatRunState.hasAbortMarker(session.clientRunId) ||
+    (!ownPendingAttempt &&
+      getRpcSourceForGateway(session.clientRunId, context.resolveGatewayContext));
+  if (!knownRetry) {
+    return undefined;
+  }
+  if (
+    !request.activeSteer &&
+    comparison &&
+    !comparison.submitted &&
+    request.requestIdentity !== undefined &&
+    retryEntries.some((entry) => entry?.requestIdentity === request.requestIdentity)
+  ) {
+    return undefined;
+  }
+  const mismatch = compareChatSendSubmittedInput(request, session, comparison);
+  return mismatch
+    ? chatSendRequestConflictError(mismatch === "unverifiable", request.activeSteer !== undefined)
+    : undefined;
 }
 
-/** Settle stop/retry/dedupe cases before reserving lifecycle admission. */
-export async function runChatSendPreAdmission(params: {
-  request: NormalizedChatSendRequest;
-  session: PreparedChatSendSession;
-  respond: GatewayRequestHandlerOptions["respond"];
-  context: GatewayRequestHandlerOptions["context"];
-  client: GatewayRequestHandlerOptions["client"];
-}): Promise<boolean> {
+export function prepareChatSendRetryComparison(
+  params: Omit<ChatSendRetryParams, "respond">,
+  ownPendingAttemptId?: string,
+): Promise<ChatSendRetryComparison> | undefined {
+  try {
+    resolveChatSendRequestConflict(params, undefined, ownPendingAttemptId);
+    return undefined;
+  } catch (error) {
+    if (!isSessionTranscriptProjectionUnavailableError(error)) {
+      throw error;
+    }
+    return readChatSendRetryComparison(params.session);
+  }
+}
+
+export async function consumeChatSendCurrent<T>(
+  params: Pick<ChatSendPreAdmissionParams, "assertCurrent" | "assertCurrentAsync" | "withCurrent">,
+  consume: () => T,
+): Promise<T> {
+  const invoke = () => {
+    params.assertCurrent?.();
+    return consume();
+  };
+  if (params.withCurrent) {
+    return params.withCurrent(invoke);
+  }
+  if (params.assertCurrentAsync) {
+    await params.assertCurrentAsync();
+  }
+  return invoke();
+}
+
+async function respondPreparedChatSendRetry(
+  params: ChatSendRetryParams,
+  readRecordedInput = false,
+): Promise<boolean> {
+  try {
+    const pending =
+      prepareChatSendRetryComparison(params) ??
+      (readRecordedInput ? readChatSendRetryComparison(params.session) : undefined);
+    const comparison = pending ? await pending : undefined;
+    return await consumeChatSendCurrent(params, () => respondChatSendRetry(params, comparison));
+  } catch (error) {
+    if (!isSessionTranscriptProjectionUnavailableError(error)) {
+      throw error;
+    }
+    respondChatSendAdmissionError(error, params.respond);
+    return true;
+  }
+}
+
+export function respondChatSendRetry(
+  params: ChatSendRetryParams,
+  comparison?: ChatSendRetryComparison,
+): boolean {
+  params.assertCurrent?.();
+  const { session, context, respond } = params;
+  const { clientRunId, pendingChatSendKey } = session;
+  const conflict = resolveChatSendRequestConflict(params, comparison);
+  if (conflict) {
+    respond(false, undefined, conflict);
+    return true;
+  }
+  if (params.request.activeSteer && comparison?.submitted) {
+    const receipt = comparison.completion?.activeSteer;
+    const live = getRpcSourceForGateway(clientRunId, context.resolveGatewayContext);
+    respond(
+      true,
+      {
+        inputId: clientRunId,
+        runId: params.request.activeSteer.runId,
+        status: receipt?.status ?? (live ? "in_flight" : "indeterminate"),
+        ...(receipt?.reason ? { reason: receipt.reason } : {}),
+        ...(comparison.messageSeq ? { messageSeq: comparison.messageSeq } : {}),
+        receiptPersisted: receipt !== undefined,
+      },
+      undefined,
+      { cached: true, runId: clientRunId },
+    );
+    return true;
+  }
+  const abortMarker = context.chatRunState.runs.get(clientRunId)?.abortMarker;
+  const endCause =
+    comparison?.state === "cancelled"
+      ? (comparison.endCause ?? "unknown (legacy cancellation)")
+      : comparison?.source === "transcript"
+        ? undefined
+        : chatAbortPendingInputEndCause(abortMarker, session);
+  if (endCause) {
+    respond(
+      false,
+      undefined,
+      errorShape(
+        ErrorCodes.INVALID_REQUEST,
+        `Chat input was cancelled: ${endCause}. Use a new message ID to send again.`,
+        {
+          details: { reason: "chat-input-cancelled", endCause },
+        },
+      ),
+    );
+    return true;
+  }
+  const cached = readChatSendDedupeResponse(context.dedupe, clientRunId);
+  if (cached && comparison?.state !== "queued") {
+    const error =
+      !params.request.activeSteer &&
+      !cached.ok &&
+      cached.error?.code === ErrorCodes.UNAVAILABLE &&
+      comparison?.completion?.status === "error" &&
+      !comparison.completion.activeSteer
+        ? {
+            ...cached.error,
+            details: {
+              ...asOptionalRecord(cached.error.details),
+              reason: "chat-input-failed",
+            },
+          }
+        : cached.error;
+    respond(cached.ok, cached.payload, error, { cached: true });
+    return true;
+  }
+  if (abortMarker !== undefined && comparison?.state !== "queued") {
+    const abortedAt = chatAbortMarkerTimestampMs(abortMarker);
+    const payload = buildAbortedChatSendPayload({ runId: clientRunId, endedAt: abortedAt });
+    setGatewayDedupeEntry({
+      dedupe: context.dedupe,
+      key: `chat:${clientRunId}`,
+      entry: { ts: abortedAt, ok: true, payload },
+    });
+    respond(true, payload, undefined, { cached: true, runId: clientRunId });
+    return true;
+  }
+  const accepted = context.dedupe.get(`chat:${clientRunId}`);
+  const inputAccepted = accepted?.effectAccepted === true;
+  const pending = readPreRegisteredRun({
+    key: pendingChatSendKey,
+    entry: context.dedupe.get(pendingChatSendKey),
+  });
+  const preparing = pending || getRpcSourceForGateway(clientRunId, context.resolveGatewayContext);
+  if (inputAccepted || (preparing && comparison?.submitted)) {
+    respond(true, { runId: clientRunId, status: "in_flight" as const }, undefined, {
+      cached: true,
+      runId: clientRunId,
+    });
+    return true;
+  }
+  if (preparing) {
+    respond(
+      false,
+      undefined,
+      errorShape(ErrorCodes.UNAVAILABLE, "Chat input is being admitted; retry the same request.", {
+        retryable: true,
+      }),
+      { sessionKey: session.sessionKey },
+    );
+    return true;
+  }
+  if (comparison?.submitted) {
+    const queued = readQueuedChatInputAdmission(clientRunId)?.target;
+    if (
+      comparison.source === "pending" &&
+      queued?.agentId === session.agentId &&
+      (queued.storePath === session.storePath ||
+        sameSessionTranscriptStorePath(queued.storePath, session.readSource?.path)) &&
+      queued.sessionKey === session.sessionKey &&
+      queued.sessionId === session.entry?.sessionId
+    ) {
+      return false;
+    }
+    respondRecordedChatSend(respond, clientRunId, comparison);
+    return true;
+  }
+  return false;
+}
+
+export async function runChatSendPreAdmission(
+  params: ChatSendPreAdmissionParams,
+): Promise<boolean> {
   const { request, session, respond, context, client } = params;
   const { stopCommand } = request;
   const {
@@ -48,143 +299,182 @@ export async function runChatSendPreAdmission(params: {
     rawSessionKey,
     selectedAgent,
     clientRunId,
-    pendingChatSendKey,
-    sessionLoadOptions,
     storePath,
-    legacyKey,
     sessionRoutingChanged,
   } = session;
 
-  const sendPolicy = resolveSendPolicy({
-    cfg,
-    entry,
-    sessionKey,
-    channel: entry?.channel,
-    chatType: entry?.chatType,
-  });
-  if (sendPolicy === "deny") {
-    respond(
-      false,
-      undefined,
-      errorShape(ErrorCodes.INVALID_REQUEST, "send blocked by session policy"),
-    );
-    return false;
-  }
-
-  if (stopCommand) {
+  const consumeNewDispatchDecision = () => {
     if (sessionRoutingChanged(cfg)) {
       respondChatSessionRoutingChanged(respond);
       return false;
     }
-    const defaultAgentId = resolveDefaultAgentId(cfg);
-    const stopAgentId =
-      sessionKey === "global" ? (selectedAgent.agentId ?? defaultAgentId) : selectedAgent.agentId;
-    const res = await abortChatRunsForSessionKeyWithPartials({
-      context,
-      ops: createChatAbortOps(context),
-      sessionKey: rawSessionKey,
-      sessionKeyAliases: sessionKey === rawSessionKey ? undefined : [sessionKey],
-      agentId: stopAgentId,
-      sessionId: entry?.sessionId,
-      persistSessionKey: sessionKey,
-      defaultAgentId,
-      abortOrigin: "stop-command",
-      stopReason: "stop",
-      requester: resolveChatAbortRequester(client),
+    const archivedSessionError = resolveSessionWorkStartError(sessionKey, entry, {
+      allowPendingWorkspace: true,
+      providerReviewAcknowledgment: request.providerReviewAcknowledgment,
+      runId: clientRunId,
     });
-    if (res.unauthorized) {
-      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, "unauthorized"));
+    if (archivedSessionError) {
+      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, archivedSessionError));
       return false;
     }
-    respond(true, { ok: true, aborted: res.aborted, runIds: res.runIds });
+    return true;
+  };
+  const consumeInitialDecision = () => {
+    const sendPolicy = resolveSendPolicy({
+      cfg,
+      entry,
+      sessionKey,
+      channel: sessionDeliveryChannel(entry),
+      chatType: entry?.chatType,
+    });
+    if (sendPolicy === "deny") {
+      respond(
+        false,
+        undefined,
+        errorShape(ErrorCodes.INVALID_REQUEST, "send blocked by session policy"),
+      );
+      return false;
+    }
+    try {
+      if (respondChatSendRetry(params)) {
+        return false;
+      }
+    } catch (error) {
+      if (!isSessionTranscriptProjectionUnavailableError(error)) {
+        throw error;
+      }
+    }
+    return true;
+  };
+  if (
+    !(stopCommand
+      ? consumeInitialDecision()
+      : await consumeChatSendCurrent(params, consumeInitialDecision))
+  ) {
     return false;
   }
 
-  const cached = context.dedupe.get(`chat:${clientRunId}`);
-  if (cached) {
-    respond(cached.ok, cached.payload, cached.error, { cached: true });
-    return false;
-  }
+  if (stopCommand) {
+    const stopRequester = resolveChatAbortRequester(
+      client,
+      params.sessionMutationAuthorization,
+      params.sessionMutationAuthorization?.assertCurrent,
+    );
 
-  const abortMarker = context.chatAbortedRuns.get(clientRunId);
-  if (abortMarker !== undefined) {
-    const abortedAt = chatAbortMarkerTimestampMs(abortMarker);
-    const payload = buildAbortedChatSendPayload({ runId: clientRunId, endedAt: abortedAt });
+    const stopStorePath = session.readSource?.path ?? storePath;
+    const guard: { failure?: { error: unknown } } = {};
+    const assertCurrent = () => {
+      if (guard.failure) {
+        throw guard.failure.error;
+      }
+      try {
+        params.assertCurrent?.();
+      } catch (error) {
+        guard.failure = { error };
+        throw error;
+      }
+    };
+    let res: ChatSessionAbortResult;
+    try {
+      const { abortChatRunsForSessionKeyWithPartials } = await import("./chat-abort-runtime.js");
+      if (await respondPreparedChatSendRetry(params, true)) {
+        return false;
+      }
+      if (sessionRoutingChanged(cfg)) {
+        respondChatSessionRoutingChanged(respond);
+        return false;
+      }
+      assertCurrent();
+      res = await abortChatRunsForSessionKeyWithPartials({
+        context,
+        ops: createChatAbortOps(context),
+        sessionKey,
+        sessionKeyAliases: sessionKey === rawSessionKey ? undefined : [rawSessionKey],
+        agentId: selectedAgent.agentId,
+        sessionId: entry?.sessionId,
+        requiredSessionId: request.targetPrecondition?.requiredSessionId,
+        session: {
+          ok: true,
+          value: {
+            cfg,
+            storePath: stopStorePath,
+            entry,
+            canonicalKey: sessionKey,
+            agentId: session.agentId,
+          },
+        },
+        defaultAgentId: tryResolveSessionCompatibilityOwnerAgentId(cfg, sessionKey),
+        stopReason: "stop",
+        diagnosticReason: "stop",
+        requester: stopRequester,
+        stopSource: "channel-user",
+        controllerTargets: [
+          captureSessionTarget({
+            storeScope: storePath,
+            sessionKey,
+            aliases: [rawSessionKey],
+            agentId: selectedAgent.agentId,
+            incarnation: entry?.sessionId,
+          }),
+        ],
+        hookContext: {
+          sessionKey,
+          sessionEntry: entry,
+          sessionId: entry?.sessionId,
+          commandSource: "gateway:chat.send",
+          senderId: stopRequester.deviceId ?? stopRequester.connId,
+        },
+        assertCurrent,
+        cascadeDescendants: true,
+        announceRunStopped: true,
+      });
+      assertCurrent();
+    } catch (error) {
+      const admissionError = guard.failure ? guard.failure.error : error;
+      const reportedError =
+        guard.failure && error instanceof AggregateError && error.cause instanceof Error
+          ? error.cause
+          : error;
+      if (admissionError instanceof SessionMutationAuthorizationChangedError) {
+        throw reportedError instanceof SessionMutationAuthorizationChangedError
+          ? reportedError
+          : new SessionMutationAuthorizationChangedError({
+              ...admissionError.error,
+              message:
+                reportedError instanceof Error ? reportedError.message : admissionError.message,
+            });
+      }
+      respondChatSendAdmissionError(admissionError, (ok, payload, failure) => {
+        respond(
+          ok,
+          payload,
+          failure && reportedError instanceof Error && reportedError.cause === admissionError
+            ? { ...failure, message: reportedError.message }
+            : failure,
+        );
+      });
+      return false;
+    }
+    const error = res.unauthorized
+      ? errorShape(ErrorCodes.INVALID_REQUEST, "unauthorized")
+      : (res.error ?? descendantAbortError(res.descendants, "Session"));
+    if (error) {
+      respond(false, undefined, error);
+      return false;
+    }
+    const payload = { ok: true, aborted: res.aborted, runIds: res.runIds };
     setGatewayDedupeEntry({
       dedupe: context.dedupe,
       key: `chat:${clientRunId}`,
-      entry: { ts: abortedAt, ok: true, payload },
+      entry: { ts: Date.now(), ok: true, payload, requestIdentity: request.requestIdentity },
     });
-    respond(true, payload, undefined, { cached: true, runId: clientRunId });
+    respond(true, payload);
     return false;
   }
 
-  const pendingChatSend = readPreRegisteredRun({
-    key: pendingChatSendKey,
-    entry: context.dedupe.get(pendingChatSendKey),
-    keyPrefix: PENDING_CHAT_SEND_DEDUPE_PREFIX,
-  });
-  if (pendingChatSend) {
-    respond(true, { runId: clientRunId, status: "in_flight" as const }, undefined, {
-      cached: true,
-      runId: clientRunId,
-    });
+  if (await respondPreparedChatSendRetry(params, true)) {
     return false;
   }
 
-  if (context.chatAbortControllers.has(clientRunId) || context.chatQueuedTurns?.has(clientRunId)) {
-    respond(true, { runId: clientRunId, status: "in_flight" as const }, undefined, {
-      cached: true,
-      runId: clientRunId,
-    });
-    return false;
-  }
-
-  const durableClaim = await resolveDurableChatClaim({
-    canonicalSessionKey: sessionKey,
-    cfg,
-    clientRunId,
-    entry,
-    persistedSessionKey: legacyKey ?? sessionKey,
-    reloadEntry: () => loadSessionEntry(rawSessionKey, sessionLoadOptions).entry,
-    storePath,
-    recoveryRuntime: context.recoveryRuntime,
-    warn: (message) =>
-      context.logGateway.warn(`failed to retry durable chat recovery ${clientRunId}: ${message}`),
-  });
-  if (durableClaim.kind === "pending" || durableClaim.kind === "rejected") {
-    respond(
-      false,
-      undefined,
-      errorShape(
-        durableClaim.kind === "pending" || durableClaim.unavailable
-          ? ErrorCodes.UNAVAILABLE
-          : ErrorCodes.INVALID_REQUEST,
-        durableClaim.message,
-        { retryable: durableClaim.kind === "pending" },
-      ),
-    );
-    return false;
-  }
-  if (durableClaim.kind === "accepted") {
-    // An active source claim or terminal tombstone proves the durable turn
-    // was already accepted. Retire the outbox without dispatching twice.
-    respond(true, { runId: clientRunId, status: "ok" as const }, undefined, {
-      cached: true,
-      runId: clientRunId,
-    });
-    return false;
-  }
-
-  // Cached/in-flight retries stay bound to their original target. Gate only a new dispatch.
-  if (sessionRoutingChanged(cfg)) {
-    respondChatSessionRoutingChanged(respond);
-    return false;
-  }
-  const archivedSessionError = resolveSessionWorkStartError(sessionKey, entry);
-  if (archivedSessionError) {
-    respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, archivedSessionError));
-    return false;
-  }
-  return true;
+  return consumeChatSendCurrent(params, consumeNewDispatchDecision);
 }

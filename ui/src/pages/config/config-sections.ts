@@ -1,88 +1,127 @@
-export type ConfigPageId =
-  | "config"
-  | "communications"
-  | "appearance"
-  | "notifications"
-  | "security"
-  | "automation"
-  | "mcp"
-  | "infrastructure"
-  | "ai-agents"
-  | "advanced";
+import type { JsonSchema } from "../../lib/config-form-utils.ts";
 
-export const COMMUNICATION_SECTION_KEYS = [
-  "messages",
-  "broadcast",
-  "talk",
-  "audio",
-  "channels",
+const CONFIG_PAGES = [
+  ["communications", ["messages", "tts", "transcripts"]],
+  ["appearance", ["__appearance__", "ui"]],
+  ["notifications", ["__notifications__"]],
+  ["security", ["security", "approvals"]],
+  ["automation", ["commands", "hooks", "bindings", "cron"]],
+  ["mcp", ["mcp"]],
+  ["memory", ["memory"]],
+  ["talk", ["talk"]],
+  ["infrastructure", ["gateway", "browser", "nodeHost", "discovery", "acp"]],
+  ["updates", ["update"]],
+  ["ai-agents", ["agents", "skills", "tools", "session"]],
+  ["advanced", undefined],
 ] as const;
 
-export const APPEARANCE_SECTION_KEYS = ["__appearance__", "ui", "wizard"] as const;
+export type ConfigPageId = (typeof CONFIG_PAGES)[number][0];
 
-const NOTIFICATION_SECTION_KEYS = ["__notifications__"] as const;
+export const MEMORY_SETTINGS_KEYS = ["citations", "search"] as const;
+export const CONFIG_PAGE_IDS = CONFIG_PAGES.map(([pageId]) => pageId);
+const CONFIG_SECTION_KEYS_BY_PAGE = Object.fromEntries<readonly string[] | undefined>(CONFIG_PAGES);
 
-// Curated Privacy & Security home: the schema-backed security/approvals policy
-// sections render here, below the curated status rows (security.ts).
-export const SECURITY_SECTION_KEYS = ["security", "approvals"] as const;
-
-export const AUTOMATION_SECTION_KEYS = [
-  "commands",
-  "hooks",
-  "bindings",
-  "cron",
-  "plugins",
-] as const;
-
-export const INFRASTRUCTURE_SECTION_KEYS = [
-  "gateway",
-  "web",
-  "browser",
-  "nodeHost",
-  "canvasHost",
-  "discovery",
-  "media",
-  "acp",
-] as const;
-
-export const MCP_SECTION_KEYS = ["mcp"] as const;
-
-export const AI_AGENTS_SECTION_KEYS = [
-  "agents",
-  "models",
-  "skills",
-  "tools",
-  "memory",
-  "session",
-] as const;
-
-export const SCOPED_CONFIG_SECTION_KEYS = new Set<string>([
-  ...COMMUNICATION_SECTION_KEYS,
-  ...APPEARANCE_SECTION_KEYS,
-  ...NOTIFICATION_SECTION_KEYS,
-  ...SECURITY_SECTION_KEYS,
-  ...AUTOMATION_SECTION_KEYS,
-  ...INFRASTRUCTURE_SECTION_KEYS,
-  ...MCP_SECTION_KEYS,
-  ...AI_AGENTS_SECTION_KEYS,
+const CONFIG_PAGE_BY_SECTION = new Map<string, ConfigPageId | "plugin-settings">([
+  ...CONFIG_PAGES.flatMap(([pageId, sectionKeys]) =>
+    (sectionKeys ?? []).map((sectionKey) => [sectionKey, pageId] as const),
+  ),
+  ["plugins", "plugin-settings"],
 ]);
 
-// "config" (the curated General hub) and "advanced" render without an include
-// list: General shows no schema sections at all, Advanced shows every section
-// that has no curated home (config-page computes its exclude list).
-const CONFIG_SECTION_KEYS_BY_PAGE = {
-  config: undefined,
-  communications: COMMUNICATION_SECTION_KEYS,
-  appearance: APPEARANCE_SECTION_KEYS,
-  notifications: NOTIFICATION_SECTION_KEYS,
-  security: SECURITY_SECTION_KEYS,
-  automation: AUTOMATION_SECTION_KEYS,
-  mcp: MCP_SECTION_KEYS,
-  infrastructure: INFRASTRUCTURE_SECTION_KEYS,
-  "ai-agents": AI_AGENTS_SECTION_KEYS,
-  advanced: undefined,
-} as const satisfies Record<ConfigPageId, readonly string[] | undefined>;
+const SCOPED_CONFIG_SECTION_KEYS = new Set(CONFIG_PAGE_BY_SECTION.keys());
+export const ADVANCED_EXCLUDED_SECTIONS: readonly string[] = [...SCOPED_CONFIG_SECTION_KEYS];
 
 export function configSectionKeysForPage(pageId: ConfigPageId): readonly string[] | undefined {
   return CONFIG_SECTION_KEYS_BY_PAGE[pageId];
+}
+
+export function configPageForSection(sectionKey: string): ConfigPageId | "plugin-settings" {
+  return CONFIG_PAGE_BY_SECTION.get(sectionKey) ?? "advanced";
+}
+
+export type ConfigSelection = { activeSection: string | null; activeSubsection: string | null };
+
+export function defaultConfigSelection(pageId: ConfigPageId): ConfigSelection {
+  const activeSection = configSectionKeysForPage(pageId)?.[0] ?? null;
+  if (activeSection === null && pageId !== "advanced") {
+    throw new Error("Unknown config page");
+  }
+  return { activeSection, activeSubsection: null };
+}
+
+export function normalizeConfigSelection(
+  pageId: ConfigPageId,
+  activeSection: string | null,
+  activeSubsection: string | null,
+): ConfigSelection {
+  const sections = configSectionKeysForPage(pageId) ?? null;
+  if (pageId === "advanced" && activeSection && SCOPED_CONFIG_SECTION_KEYS.has(activeSection)) {
+    return { activeSection: null, activeSubsection: null };
+  }
+  if (sections && (!activeSection || !sections.includes(activeSection))) {
+    return defaultConfigSelection(pageId);
+  }
+  return { activeSection, activeSubsection };
+}
+
+export function configSelectionFromSearch(pageId: ConfigPageId, search: string): ConfigSelection {
+  const section = new URLSearchParams(search).get("section");
+  if (!section) {
+    return defaultConfigSelection(pageId);
+  }
+  return normalizeConfigSelection(pageId, section, null);
+}
+
+const FORM_OMITTED_PATHS: readonly string[] = [
+  "ui.prefs.locale",
+  "agents.entries.*.subagents.delegateToolsWithoutOwnAllowlist",
+];
+
+function omitLeafPath(schema: JsonSchema, segments: readonly string[]): JsonSchema {
+  const [segment, ...rest] = segments;
+  if (
+    segment === "*" &&
+    schema.additionalProperties &&
+    typeof schema.additionalProperties === "object"
+  ) {
+    return { ...schema, additionalProperties: omitLeafPath(schema.additionalProperties, rest) };
+  }
+  const child = segment === undefined ? undefined : schema.properties?.[segment];
+  if (segment === undefined || !schema.properties || !child) {
+    return schema;
+  }
+  const nextProperties: Record<string, JsonSchema> = { ...schema.properties };
+  if (rest.length === 0) {
+    delete nextProperties[segment];
+  } else {
+    nextProperties[segment] = omitLeafPath(child, rest);
+  }
+  const required = schema.required?.filter((key) => Object.hasOwn(nextProperties, key));
+  return { ...schema, properties: nextProperties, ...(required ? { required } : {}) };
+}
+
+export function omitCuratedOwnedConfigLeaves(
+  schema: JsonSchema,
+  prefix = "",
+  openclawIdEnabled = false,
+): JsonSchema {
+  let next = schema;
+  const paths = openclawIdEnabled
+    ? FORM_OMITTED_PATHS
+    : [...FORM_OMITTED_PATHS, "gateway.openclawId"];
+  for (const path of paths) {
+    const relative = prefix
+      ? path.startsWith(`${prefix}.`)
+        ? path.slice(prefix.length + 1)
+        : null
+      : path;
+    if (relative) {
+      next = omitLeafPath(next, relative.split("."));
+    }
+  }
+  return next;
+}
+
+export function omitEditorOwnedConfigLeaves(schema: JsonSchema): JsonSchema {
+  return omitCuratedOwnedConfigLeaves(schema, "", true);
 }

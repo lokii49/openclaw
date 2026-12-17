@@ -1,165 +1,266 @@
-/** Orchestrates one embedded-agent attempt from prompt setup through stream result. */
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { getRuntimeConfigSnapshot } from "../../../config/config.js";
 import {
   assertContextEngineHostSupport,
   OPENCLAW_EMBEDDED_CONTEXT_ENGINE_HOST,
 } from "../../../context-engine/host-compat.js";
 import { resolveContextEngineOwnerPluginId } from "../../../context-engine/registry.js";
-import { createBundleLspToolRuntime } from "../../agent-bundle-lsp-runtime.js";
-import { materializeBundleMcpToolsForRun } from "../../agent-bundle-mcp-tools.js";
-import { resolveAgentDir, resolveSessionAgentIds } from "../../agent-scope.js";
-import type { guardSessionManager } from "../../session-tool-result-guard-wrapper.js";
-import type { AgentSession } from "../../sessions/index.js";
+import { resolveDiagnosticModelContentCapturePolicy } from "../../../infra/diagnostic-llm-content.js";
+import { registerTurnObject } from "../../../infra/turn-object-census.js";
+import { markReplyRunStep } from "../../../sessions/session-controller.watchdog-step.js";
+import { runWithAsyncWorkResources } from "../../../shared/async-work-resources.js";
+import { getAsyncWorkSignal } from "../../../shared/async-work-scope.js";
+import { createStageTimingTracker } from "../../../shared/stage-timing.js";
+import { clearToolActivityRun } from "../../../shared/tool-activity-heartbeat.js";
+import {
+  hasCompletionMessageSessionSpawn,
+  mergeAcceptedSessionSpawnsForRun,
+} from "../../accepted-session-spawn.js";
+import {
+  bindOperatorModelExecution,
+  readRunOperatorAuthority,
+  resolveAdmittedRunActiveAssertion,
+} from "../../admitted-run-context.js";
+import { AgentRunTerminalOutcomeError } from "../../agent-run-terminal-error.js";
+import {
+  buildAgentRunTerminalOutcomeFromAttempt,
+  projectAgentRunAttemptTerminal,
+} from "../../agent-run-terminal-outcome.js";
+import { resolveAgentDir } from "../../agent-scope.js";
+import { captureAgentPluginRuntimeRefresh } from "../../plugin-runtime-refresh.js";
+import { preparedModelRuntimeSupersededBeforeRequest } from "../../prepared-model-runtime.errors.js";
+import { recordAgentCleanupFailure, runOwnedAgentCleanup } from "../../run-cleanup-timeout.js";
+import { withRuntimeToolSchemaQuarantine } from "../../tool-schema-quarantine.js";
 import {
   clearToolSearchCatalog,
   type ToolSearchCatalogRef,
   type ToolSearchCatalogToolExecutor,
 } from "../../tool-search.js";
-import { log } from "../logger.js";
 import {
-  createEmbeddedAttemptExternalAbortController,
-  type EmbeddedAttemptAbortStatePort,
-} from "./attempt-abort.js";
+  createRunToolUsageRecorder,
+  isToolUsageRecordingEnabled,
+} from "../../tool-usage-recorder.js";
+import { log } from "../logger.js";
+import { remapSkillReferencePaths } from "../sandbox-skills.js";
+import { selectSessionForkToolSupport } from "../session-fork-request.js";
+import { prepareEmbeddedSkills } from "../skill-runtime.js";
 import { prepareEmbeddedAttemptBootstrap } from "./attempt-bootstrap-prepare.js";
 import { prepareEmbeddedAttemptBundleTools } from "./attempt-bundle-tools.js";
 import { runEmbeddedAttemptExecutionPhase } from "./attempt-execution-phase.js";
-import type { EmbeddedAttemptExecutionState } from "./attempt-execution-types.js";
-import { cleanupEmbeddedAttemptSessionPhase } from "./attempt-session-cleanup.js";
-import { prepareEmbeddedAttemptSessionLock } from "./attempt-session-lock-prepare.js";
+import { createEmbeddedAttemptExternalAbortController } from "./attempt-finalize.js";
+import { createEmbeddedAttemptPreparation } from "./attempt-preparation.js";
+import { createPromptBuildToolPolicy } from "./attempt-prompt-support.js";
 import { prepareEmbeddedAttemptSessionRuntime } from "./attempt-session-runtime-prepare.js";
-import { prepareEmbeddedAttemptSetup } from "./attempt-setup.js";
-import { createEmbeddedRunStageTracker } from "./attempt-stage-timing.js";
 import {
-  prepareEmbeddedAttemptSkills,
-  startEmbeddedAttemptDiagnostics,
-  type EmitDiagnosticRunCompleted,
-} from "./attempt-startup.js";
-import { prepareEmbeddedAttemptSystemPrompt } from "./attempt-system-prompt-prepare.js";
-import { prepareEmbeddedAttemptToolBase } from "./attempt-tool-base-prepare.js";
-import { prepareEmbeddedAttemptToolCatalog } from "./attempt-tool-catalog.js";
-import type { EmbeddedAttemptSessionFileOwner } from "./attempt.session-lock.js";
+  cleanupEmbeddedAttemptSessionPhase,
+  createEmbeddedAttemptSessionResources,
+} from "./attempt-session-settle.js";
 import {
   queueSessionsYieldInterruptMessage,
   SESSIONS_YIELD_ABORT_REASON,
-} from "./attempt.sessions-yield.js";
-import { clearToolActivityRun } from "./tool-activity-heartbeat.js";
-import type { EmbeddedRunAttemptParams, EmbeddedRunAttemptResult } from "./types.js";
+} from "./attempt-sessions-yield.js";
+import {
+  prepareEmbeddedAttemptSetup,
+  startEmbeddedAttemptDiagnostics,
+  type EmitDiagnosticRunCompleted,
+} from "./attempt-setup.js";
+import { logEmbeddedRunStageSummary } from "./attempt-stage-timing.js";
+import { prepareEmbeddedAttemptSystemPrompt } from "./attempt-system-prompt-prepare.js";
+import { prepareEmbeddedAttemptToolCatalog } from "./attempt-tool-catalog.js";
+import { prepareEmbeddedAttemptToolBase } from "./attempt-tool-prepare.js";
+import { prepareEmbeddedAttemptTranscriptLifecycle } from "./attempt-transcript-lifecycle-prepare.js";
+import { resolveFinalMessageRawText } from "./helpers.js";
+import type { EmbeddedRunAttemptInternalParams } from "./internal-params.js";
+import { prepareMemoryFlushPrefix } from "./memory-flush-prefix.js";
+import { measureEmbeddedAgentPreparation } from "./preparation-timing.js";
+import type {
+  EmbeddedAttemptExecutionState,
+  EmbeddedRunAttemptParams,
+  EmbeddedRunAttemptResult,
+} from "./types.js";
 
 export async function runEmbeddedAttempt(
-  params: EmbeddedRunAttemptParams,
+  input: EmbeddedRunAttemptParams,
 ): Promise<EmbeddedRunAttemptResult> {
+  const modelExecution = bindOperatorModelExecution(readRunOperatorAuthority(input), {
+    provider: input.provider,
+    model: input.modelId,
+    cyberAccessProgram: input.cyberAccessProgram,
+  });
+  try {
+    const attempt = modelExecution
+      ? {
+          ...input,
+          abortSignal: input.abortSignal
+            ? AbortSignal.any([input.abortSignal, modelExecution.signal])
+            : modelExecution.signal,
+        }
+      : input;
+    const parentSignal = getAsyncWorkSignal();
+    const resourceAbortSignal = parentSignal
+      ? attempt.abortSignal
+        ? AbortSignal.any([attempt.abortSignal, parentSignal])
+        : parentSignal
+      : attempt.abortSignal;
+    const run = (retainToolUsageCleanup?: (release: () => Promise<void>) => void) =>
+      runWithAsyncWorkResources((onAcquired) =>
+        runEmbeddedAttemptOwned(
+          attempt,
+          (release) => onAcquired({ release, releaseBeforeResultWhenIdle: true }),
+          resourceAbortSignal,
+          retainToolUsageCleanup,
+        ),
+      );
+    const result = isToolUsageRecordingEnabled(attempt)
+      ? await runWithAsyncWorkResources((onAcquired) => run((release) => onAcquired({ release })))
+      : await run();
+    modelExecution?.assertCurrent();
+    return result;
+  } finally {
+    input.continuation = undefined;
+    modelExecution?.release();
+  }
+}
+
+async function runEmbeddedAttemptOwned(
+  input: EmbeddedRunAttemptInternalParams,
+  retainToolCleanup: (release: () => Promise<void>) => void,
+  resourceAbortSignal: AbortSignal | undefined,
+  retainToolUsageCleanup?: (release: () => Promise<void>) => void,
+): Promise<EmbeddedRunAttemptResult> {
+  let params = input;
+  if (input.sessionForkRequest) {
+    const fork = selectSessionForkToolSupport(input.sessionForkRequest, input.model);
+    if (fork !== input.sessionForkRequest) {
+      params = { ...input, sessionForkRequest: fork };
+    }
+  }
   const runAbortController = new AbortController();
+  const setup = await measureEmbeddedAgentPreparation(
+    "attempt.setup",
+    () => prepareEmbeddedAttemptSetup(params),
+    {
+      config: params.config,
+    },
+  );
   const {
-    agentCoreThinkingLevel,
-    effectiveCwd,
-    effectiveFsWorkspaceOnly,
     effectiveWorkspace,
     emitCorePluginToolStageSummary,
-    emitPrepStageSummary,
-    getCurrentAttemptPluginMetadataSnapshot,
-    getProviderRuntimeHandle,
     prepStages,
-    proactiveSubagentOrchestration,
-    providerThinkingLevel,
-    resolvedWorkspace,
     sandbox,
-    sandboxSessionKey,
     sessionAgentId,
-  } = await prepareEmbeddedAttemptSetup(params);
+  } = setup;
 
   let restoreSkillEnv: (() => void) | undefined;
   const executionState: EmbeddedAttemptExecutionState = {
-    aborted: Boolean(params.abortSignal?.aborted),
-    beforeAgentRunBlocked: false,
     beforeAgentRunBlockedBy: undefined,
-    cleanupYieldAborted: false,
-    externalAbort: false,
-    idleTimedOut: false,
-    promptError: null,
-    timedOut: false,
-    timedOutByRunBudget: false,
-    timedOutDuringCompaction: false,
-    timedOutDuringToolExecution: false,
+    terminal: params.abortSignal?.aborted
+      ? { kind: "aborted", source: "external" }
+      : { kind: "ok" },
     trajectoryEndRecorded: false,
   };
   let emitDiagnosticRunCompleted: EmitDiagnosticRunCompleted | undefined;
-  // Releases the eager session lock if post-prompt code exits before cleanup.
-  let releaseRetainedSessionLock: (() => Promise<void>) | undefined;
-  let retainedSessionFileOwner: EmbeddedAttemptSessionFileOwner | undefined;
-  let bundleMcpRuntime: Awaited<ReturnType<typeof materializeBundleMcpToolsForRun>> | undefined;
-  let bundleLspRuntime: Awaited<ReturnType<typeof createBundleLspToolRuntime>> | undefined;
+  const bundleRuntimes: Pick<
+    Awaited<ReturnType<typeof prepareEmbeddedAttemptBundleTools>>,
+    "bundleMcpRuntime" | "bundleLspRuntime"
+  > = { bundleMcpRuntime: undefined, bundleLspRuntime: undefined };
   let toolSearchCatalogRef: ToolSearchCatalogRef | undefined;
   let toolSearchCatalogApplied = false;
+  let releasePreparedTools: ((reason: string) => Promise<void>) | undefined;
+  let toolSearchCatalogExecutor: ToolSearchCatalogToolExecutor | undefined;
+  let unsubscribeYieldTurnEnd: (() => void) | undefined;
+  const sessionResources = createEmbeddedAttemptSessionResources(runAbortController.signal);
+  const cleanupStep = (step: string, cleanup: () => Promise<void>) => {
+    markReplyRunStep(params.replyOperation, step);
+    return runOwnedAgentCleanup({
+      runId: params.runId,
+      sessionId: params.sessionId,
+      oneShotCliRun: params.oneShotCliRun,
+      step,
+      cleanup,
+      log,
+    });
+  };
   const cleanupEmbeddedPrepResourcesAfterEarlyExit = async () => {
     if (toolSearchCatalogApplied) {
-      clearToolSearchCatalog({
-        sessionId: params.sessionId,
-        sessionKey: sandboxSessionKey,
-        agentId: sessionAgentId,
-        runId: params.runId,
-        catalogRef: toolSearchCatalogRef,
-      });
+      clearToolSearchCatalog({ catalogRef: toolSearchCatalogRef });
       toolSearchCatalogApplied = false;
     }
-    try {
-      await bundleMcpRuntime?.dispose();
-    } catch {
-      /* best-effort */
-    } finally {
-      bundleMcpRuntime = undefined;
+    for (const key of ["bundleMcpRuntime", "bundleLspRuntime"] as const) {
+      try {
+        await bundleRuntimes[key]?.dispose();
+      } catch {
+        recordAgentCleanupFailure();
+      } finally {
+        bundleRuntimes[key] = undefined;
+      }
     }
-    try {
-      await bundleLspRuntime?.dispose();
-    } catch {
-      /* best-effort */
-    } finally {
-      bundleLspRuntime = undefined;
-    }
-  };
-  const abortState: EmbeddedAttemptAbortStatePort = {
-    markAborted: () => {
-      executionState.aborted = true;
-    },
-    markExternalAbort: () => {
-      executionState.externalAbort = true;
-    },
-    markTimedOut: () => {
-      executionState.timedOut = true;
-    },
-    markTimedOutDuringCompaction: () => {
-      executionState.timedOutDuringCompaction = true;
-    },
-    markTimedOutDuringToolExecution: () => {
-      executionState.timedOutDuringToolExecution = true;
-    },
-    readTimedOutDuringCompaction: () => executionState.timedOutDuringCompaction,
-    setPromptError: (error) => {
-      executionState.promptError = error;
-    },
   };
   const externalAbortController = createEmbeddedAttemptExternalAbortController({
-    abortSignal: params.abortSignal,
+    abortSignal: resourceAbortSignal,
     cleanupAfterEarlyAbort: cleanupEmbeddedPrepResourcesAfterEarlyExit,
     runAbortController,
     runId: params.runId,
-    state: abortState,
+    state: executionState,
   });
+  const prepare = createEmbeddedAttemptPreparation({
+    config: params.config,
+    assertCurrent: externalAbortController.throwIfFired,
+  });
+  const assertActiveRun = resolveAdmittedRunActiveAssertion(
+    params.admittedRunContext,
+    params.abortSignal,
+  );
+  let executionPhaseStarted = false;
   try {
-    const preparedSkills = prepareEmbeddedAttemptSkills({
-      attempt: params,
-      effectiveWorkspace,
-      sandbox,
-      sessionAgentId,
-    });
+    if (retainToolUsageCleanup) {
+      const recorder = createRunToolUsageRecorder({
+        agentId: sessionAgentId,
+        runId: params.runId,
+        config: params.config,
+        sessionKey: params.sessionKey,
+        log,
+      });
+      params = { ...params, toolUsageRecorder: recorder };
+      if (recorder) {
+        retainToolUsageCleanup(() => recorder.settle());
+      }
+    }
+    const preparedSkills = await prepare("attempt.skills", () =>
+      prepareEmbeddedSkills({
+        assertCurrent: () => {
+          externalAbortController.throwIfFired();
+          assertActiveRun?.();
+        },
+        includeCodeModeSkills: true,
+        attempt: params,
+        effectiveWorkspace,
+        sandbox,
+        sessionAgentId,
+      }),
+    );
     restoreSkillEnv = preparedSkills.restoreSkillEnv;
-    const { skillUsagePaths, skillsPrompt, skillsSnapshotForRun } = preparedSkills;
+    const {
+      codeModeSkills,
+      installedSkills,
+      skillReadResources,
+      skillUsagePaths,
+      skillsPrompt,
+      skillsSnapshotForRun,
+    } = preparedSkills;
+    if (params.skillsSnapshot?.librarySelections?.length && sandbox?.enabled) {
+      const remapped = remapSkillReferencePaths(params.prompt, skillUsagePaths);
+      if (remapped !== params.prompt) {
+        params = {
+          ...params,
+          prompt: remapped,
+          transcriptPrompt: params.transcriptPrompt ?? params.prompt,
+        };
+      }
+    }
     prepStages.mark("skills");
 
     const isRawModelRun = params.modelRun === true || params.promptMode === "none";
-    if (isRawModelRun && log.isEnabled("debug")) {
-      log.debug(
-        `raw model run enabled: modelRun=${params.modelRun === true} promptMode=${params.promptMode ?? "unset"}`,
-      );
-    }
     const activeContextEngine = isRawModelRun ? undefined : params.contextEngine;
     if (activeContextEngine && activeContextEngine.info.id !== "legacy") {
       assertContextEngineHostSupport({
@@ -173,237 +274,266 @@ export async function runEmbeddedAttempt(
     const agentDir = params.agentDir ?? resolveAgentDir(params.config ?? {}, sessionAgentId);
     const { diagnosticTrace, runTrace, emitCompleted } = startEmbeddedAttemptDiagnostics(params);
     emitDiagnosticRunCompleted = emitCompleted;
-    const corePluginToolStages = createEmbeddedRunStageTracker();
-    let toolSearchCatalogExecutor: ToolSearchCatalogToolExecutor | undefined;
-    const preparedToolBase = prepareEmbeddedAttemptToolBase({
-      agentDir,
-      attempt: params,
-      effectiveCwd,
-      effectiveWorkspace,
-      markCoreToolStage: (name) => corePluginToolStages.mark(name),
-      onYield: (message) => {
-        yieldDetected = true;
-        yieldMessage = message;
-        queueYieldInterruptForSession?.();
-        runAbortController.abort(SESSIONS_YIELD_ABORT_REASON);
-        abortSessionForYield?.();
-      },
-      resolvedWorkspace,
-      runAbortController,
-      runTrace,
-      sandbox,
-      sandboxSessionKey,
-      sessionAgentId,
-      skillUsagePaths,
-      skillsSnapshot: skillsSnapshotForRun,
-      toolSearchCatalogExecutor: (toolParams) => {
-        if (!toolSearchCatalogExecutor) {
-          throw new Error("Tool Search catalog executor is unavailable for this run.");
-        }
-        return toolSearchCatalogExecutor(toolParams);
-      },
-    });
+    const corePluginToolStages = createStageTimingTracker(Date.now);
+    const executeCatalogTool = (
+      toolParams: Parameters<ToolSearchCatalogToolExecutor>[0],
+      surface: "Tool Search" | "Code Mode",
+    ) => {
+      if (!toolSearchCatalogExecutor) {
+        throw new Error(`${surface} catalog executor is unavailable for this run.`);
+      }
+      return toolSearchCatalogExecutor(toolParams);
+    };
+    const flush =
+      params.trigger === "memory" && !isRawModelRun
+        ? prepareMemoryFlushPrefix(params, sessionAgentId)
+        : undefined;
+    const preparedToolBase = await prepare("attempt.tool-base", () =>
+      prepareEmbeddedAttemptToolBase({
+        agentDir,
+        attempt: flush ? { ...params, ...flush } : params,
+        setup,
+        markCoreToolStage: (name) => corePluginToolStages.mark(name),
+        onYield: (message, acknowledgment, messageWaitRegistered, options) => {
+          conditionalYield = yieldDetected
+            ? conditionalYield && options?.conditional === true
+            : options?.conditional === true;
+          yieldDetected = true;
+          yieldMessage = message;
+          yieldAcknowledgment = acknowledgment;
+          yieldMessageWaitRegistered = messageWaitRegistered;
+          yieldResumesInPlace = options?.resumesInPlace === true;
+          yieldExecWakeArmed ||= options?.execWakeArmed === true;
+          if (options?.terminal) {
+            runAbortController.abort(options.terminal);
+            abortTerminalYield?.(options.terminal);
+          }
+        },
+        runAbortController,
+        runTrace,
+        skillUsagePaths,
+        skillReadResources,
+        skillsSnapshot: skillsSnapshotForRun,
+        codeModeSkills,
+        installedSkills,
+        getCurrentUserMessages: sessionResources.getCurrentUserMessages,
+        toolSearchCatalogExecutor: (toolParams) => executeCatalogTool(toolParams, "Tool Search"),
+      }),
+    );
     toolSearchCatalogRef = preparedToolBase.toolSearchCatalogRef;
     const {
       codeModeControlsEnabledForRun,
-      computerContextEpoch,
-      localModelLeanEnabled,
-      replaySafetyOptions,
+      toolSearchControlsEnabledForRun,
+      toolSearchConfig,
       toolSearchRuntimeConfig,
       toolsEnabled,
       toolsRaw,
     } = preparedToolBase;
+    if (
+      flush &&
+      (toolSearchControlsEnabledForRun ||
+        codeModeControlsEnabledForRun ||
+        toolsRaw.every((tool) => flush.memoryFlushPin.tools.some((pin) => pin.name === tool.name)))
+    ) {
+      params = { ...params, ...flush };
+    }
+    releasePreparedTools = preparedToolBase.releaseTools;
     prepStages.mark("core-plugin-tools");
     emitCorePluginToolStageSummary("core-plugin-tools", corePluginToolStages.snapshot());
-    const preparedBootstrap = await prepareEmbeddedAttemptBootstrap({
-      attempt: params,
-      effectiveWorkspace,
-      hasReadTool: toolsEnabled && toolsRaw.some((tool) => tool.name === "read"),
-      isRawModelRun,
-      markStage: (name) => prepStages.mark(name),
-      resolvedWorkspace,
-      sessionAgentId,
-      sessionLabel: params.sessionKey ?? params.sessionId,
-    });
-    const { defaultAgentId } = resolveSessionAgentIds({
-      sessionKey: params.sessionKey,
-      config: params.config,
-      agentId: params.agentId,
-    });
-    // Track sessions_yield tool invocation (callback pattern, like clientToolCallDetected)
-    let yieldDetected = false;
-    let yieldMessage: string | null = null;
-    // Late-binding reference so onYield can abort the session (declared after tool creation)
-    let abortSessionForYield: (() => void) | null = null;
-    let queueYieldInterruptForSession: (() => void) | null = null;
-    let yieldAbortSettled: Promise<void> | null = null;
-    const preparedBundleTools = await prepareEmbeddedAttemptBundleTools({
-      agentDir,
-      attempt: params,
-      effectiveWorkspace,
-      getCurrentAttemptPluginMetadataSnapshot,
-      getProviderRuntimeHandle,
-      isRawModelRun,
-      preparedToolBase,
-      sessionAgentId,
-    });
-    bundleMcpRuntime = preparedBundleTools.bundleMcpRuntime;
-    bundleLspRuntime = preparedBundleTools.bundleLspRuntime;
-    const { clientTools, uncompactedEffectiveTools } = preparedBundleTools;
-    const preparedToolCatalog = prepareEmbeddedAttemptToolCatalog({
-      attempt: params,
-      preparedToolBase,
-      bundleTools: { clientTools, uncompactedEffectiveTools },
-      effectiveCwd,
-      effectiveWorkspace,
-      sessionAgentId,
-      sandboxSessionKey,
-      runTrace,
-      abortSignal: runAbortController.signal,
-      executeCodeModeTool: (toolParams) => {
-        if (!toolSearchCatalogExecutor) {
-          throw new Error("Code Mode catalog executor is unavailable for this run.");
-        }
-        return toolSearchCatalogExecutor(toolParams);
-      },
-      getProviderRuntimeHandle,
-      markStage: (name) => prepStages.mark(name),
-    });
-    const {
-      catalogToolHookContext,
-      deferredDirectoryToolsCallable,
-      effectiveTools,
-      toolSearch,
-      toolSearchRunPlan,
-    } = preparedToolCatalog;
-    // Arms the early-exit catalog clear: the run-scoped catalog is registered in
-    // a process-global map that only clearToolSearchCatalog deletes from, so a
-    // prep-phase abort after registration leaks the entry without this.
-    toolSearchCatalogApplied = toolSearch.catalogRegistered;
-    const preparedSystemPrompt = await prepareEmbeddedAttemptSystemPrompt({
-      activeContextEngine,
-      attempt: params,
-      bootstrap: preparedBootstrap,
-      capabilityToolNames: toolSearchRunPlan.capabilityToolNames,
-      defaultAgentId,
-      deferredDirectoryToolsCallable,
-      effectiveCwd,
-      effectiveTools,
-      effectiveWorkspace,
-      getProviderRuntimeHandle,
-      isRawModelRun,
-      markStage: (name) => prepStages.mark(name),
-      proactiveSubagentOrchestration,
-      sandbox: sandbox ?? undefined,
-      sandboxSessionKey,
-      sessionAgentId,
-      skillsPrompt,
-      toolSearchCatalogRef,
-    });
-    let sessionManager: ReturnType<typeof guardSessionManager> | undefined;
-    const {
-      compactionTimeoutMs,
-      ownedTranscriptWriteContext,
-      sessionLockController,
-      withOwnedSessionWriteLock,
-    } = await prepareEmbeddedAttemptSessionLock({
-      attempt: params,
-      externalAbortController,
-      getSessionManager: () => sessionManager,
-      onSessionFileOwnerAcquired: (owner) => {
-        retainedSessionFileOwner = owner;
-      },
-      onSessionLockReleaseReady: (release) => {
-        releaseRetainedSessionLock = release;
-      },
-    });
-
-    let session: AgentSession | undefined;
-    let removeToolResultContextGuard: (() => void) | undefined;
-    let trajectoryRecorder: Awaited<
-      ReturnType<typeof prepareEmbeddedAttemptSessionRuntime>
-    >["trajectoryRecorder"] = null;
-    let buildAbortSettlePromise: () => Promise<void> | null = () => null;
-    try {
-      const preparedSessionRuntime = await prepareEmbeddedAttemptSessionRuntime({
+    const preparedBootstrap = await prepare("attempt.bootstrap", () =>
+      prepareEmbeddedAttemptBootstrap({
         attempt: params,
-        ...(activeContextEngine ? { activeContextEngine } : {}),
-        agentDir,
-        effectiveCwd,
-        effectiveWorkspace,
-        initialSystemPrompt: preparedSystemPrompt.systemPromptText,
+        setup,
+        hasReadTool: toolsEnabled && toolsRaw.some((tool) => tool.name === "read"),
         isRawModelRun,
-        sessionManager: {
-          replayAllowedToolNames: toolSearchRunPlan.replayAllowedToolNames,
-          resolveActiveContextEnginePluginId,
-          sessionAgentId,
-          sessionLockController,
-          withOwnedSessionWriteLock,
-        },
-        agentSession: {
-          agentCoreThinkingLevel,
-          clientToolPreparation: {
-            catalogToolHookContext,
-            clientTools,
-            codeModeControlsEnabledForRun,
-            deferredDirectoryToolsCallable,
-            effectiveTools,
-            replaySafetyOptions,
-            sandboxEnabled: Boolean(sandbox?.enabled),
-            sandboxSessionKey,
-            sessionAgentId,
-            toolSearchCatalogRef,
-            toolSearchRuntimeConfig,
-            uncompactedEffectiveTools,
-          },
-          getCurrentAttemptPluginMetadataSnapshot,
-          markStage: (stage) => prepStages.mark(stage),
-          runAbortSignal: runAbortController.signal,
-        },
-        contextGuards: { computerContextEpoch },
-        trajectory: {
-          effectiveToolCount: effectiveTools.length,
-          localModelLeanEnabled,
-          ...(preparedSystemPrompt.systemPromptReport
-            ? { systemPromptReport: preparedSystemPrompt.systemPromptReport }
-            : {}),
-        },
-        transport: {
+      }),
+    );
+    let yieldDetected = false;
+    let conditionalYield = false;
+    const runtimeRefresh = captureAgentPluginRuntimeRefresh();
+    let yieldMessage: string | null = null;
+    let yieldAcknowledgment: string | undefined;
+    let yieldMessageWaitRegistered: boolean | undefined;
+    let yieldResumesInPlace = false;
+    let yieldExecWakeArmed = false;
+    let yieldAbortSettled: Promise<void> | null = null;
+    let abortTerminalYield: ((reason: unknown) => void) | undefined;
+    const preparedBundleTools = await prepare("attempt.bundle-tools", () =>
+      prepStages.measure("bundle-tools", () =>
+        prepareEmbeddedAttemptBundleTools({
+          agentDir,
+          attempt: params,
+          setup,
+          isRawModelRun,
+          preparedToolBase,
+        }),
+      ),
+    );
+    registerTurnObject("prepared_tools", preparedBundleTools.tools);
+    bundleRuntimes.bundleMcpRuntime = preparedBundleTools.bundleMcpRuntime;
+    bundleRuntimes.bundleLspRuntime = preparedBundleTools.bundleLspRuntime;
+    const { clientTools, uncompactedEffectiveTools } = preparedBundleTools;
+    toolSearchCatalogApplied = toolSearchCatalogRef !== undefined;
+    const preparedToolCatalog = await prepare("attempt.tool-catalog", () =>
+      prepStages.measure("tool-catalog", () =>
+        prepareEmbeddedAttemptToolCatalog({
+          attempt: params,
+          setup,
+          preparedToolBase,
+          bundleTools: { clientTools, uncompactedEffectiveTools },
           abortSignal: runAbortController.signal,
-          codeModeControlsEnabled: codeModeControlsEnabledForRun,
-          getProviderRuntimeHandle,
-          providerThinkingLevel,
-          ...(sandbox !== undefined ? { sandbox } : {}),
-          sandboxSessionKey,
-        },
+          executeCodeModeTool: (toolParams) => executeCatalogTool(toolParams, "Code Mode"),
+        }),
+      ),
+    );
+    prepStages.mark("tool-preparation");
+    corePluginToolStages.mark("bootstrap-bundle-catalog");
+    logEmbeddedRunStageSummary(
+      corePluginToolStages.snapshot(),
+      log,
+      () =>
+        `[trace:embedded-run] tool preparation completed: runId=${params.runId} sessionId=${params.sessionId}`,
+      { totalThresholdMs: 5_001, stageThresholdMs: Number.POSITIVE_INFINITY },
+    );
+    const { effectiveTools, toolSearch, toolSearchRunPlan, deferredDirectoryToolsCallable } =
+      preparedToolCatalog;
+    toolSearchCatalogApplied = toolSearch.catalogRegistered;
+    const prepareSystemPrompt = (
+      getUsageRanking: () =>
+        | import("../../tool-usage-ranking.js").ToolUsageRankingSnapshot
+        | undefined,
+      readTurnInstructionReferenceSupport: () => Promise<boolean | undefined>,
+    ) =>
+      prepare("attempt.system-prompt", () =>
+        prepareEmbeddedAttemptSystemPrompt({
+          getUsageRanking,
+          readTurnInstructionReferenceSupport,
+          activeContextEngine,
+          attempt: params,
+          setup,
+          bootstrap: preparedBootstrap,
+          capabilityToolNames: toolSearchRunPlan.capabilityToolNames,
+          visibleAllowedToolNames: toolSearchRunPlan.visibleAllowedToolNames,
+          effectiveTools,
+          isRawModelRun,
+          modelToolsEnabled: toolsEnabled,
+          skillsPrompt,
+          codeModeActive: codeModeControlsEnabledForRun,
+          webSearchUnconfigured: () => preparedToolBase.webSearchUnconfigured,
+          toolSearchCatalogRef,
+          toolSearchDirectoryEnabled:
+            toolSearchControlsEnabledForRun &&
+            toolSearch.catalogRegistered &&
+            toolSearchRunPlan.catalogCallable,
+          deferredToolsDirectlyCallable: deferredDirectoryToolsCallable,
+          toolSearchConfig,
+          toolSearchRuntimeConfig,
+        }),
+      );
+    const sessionLock = await prepare("attempt.transcript-lifecycle", () =>
+      prepareEmbeddedAttemptTranscriptLifecycle({
+        attempt: params,
+        runAbortController,
         externalAbortController,
-        lifecycle: {
-          onContextGuardsInstalled: (remove) => {
-            removeToolResultContextGuard = remove;
-          },
-          onSessionCreated: (createdSession) => {
-            session = createdSession;
-          },
-          onSessionManagerCreated: (createdSessionManager) => {
-            sessionManager = createdSessionManager;
-          },
-          onSessionSettleTrackerReady: (build) => {
-            buildAbortSettlePromise = build;
-          },
+      }),
+    );
+    try {
+      const preparedSessionRuntime = await prepare("attempt.session-runtime", () =>
+        prepareEmbeddedAttemptSessionRuntime({
+          attempt: params,
+          ...(activeContextEngine ? { activeContextEngine } : {}),
+          agentDir,
+          isRawModelRun,
+          resolveActiveContextEnginePluginId,
+          setup,
+          toolBase: preparedToolBase,
+          toolCatalog: preparedToolCatalog,
+          bundleTools: preparedBundleTools,
+          prepareSystemPrompt,
+          sessionLock,
+          runAbortSignal: runAbortController.signal,
+          externalAbortController,
+          resources: sessionResources.resources,
           onSessionYieldReady: ({ abortActiveSession, activeSession }) => {
-            abortSessionForYield = () => {
-              yieldAbortSettled = abortActiveSession(SESSIONS_YIELD_ABORT_REASON);
+            abortTerminalYield = (reason) => {
+              yieldAbortSettled = abortActiveSession(reason);
             };
-            queueYieldInterruptForSession = () => {
+            unsubscribeYieldTurnEnd = activeSession.agent.subscribe((event) => {
+              if (
+                event.type !== "turn_end" ||
+                !yieldDetected ||
+                runAbortController.signal.aborted
+              ) {
+                return;
+              }
+              if (
+                conditionalYield &&
+                ((event.message.role === "assistant" &&
+                  event.message.content.some(
+                    (part) => part.type === "toolCall" && part.async === true,
+                  )) ||
+                  runtimeRefresh.requestSource() === "tool" ||
+                  (params.admittedRunContext &&
+                    hasCompletionMessageSessionSpawn(
+                      mergeAcceptedSessionSpawnsForRun(
+                        params.admittedRunContext.operationalRunInstance,
+                      ),
+                    )) ||
+                  event.toolResults.some(
+                    (result) =>
+                      preparedSessionRuntime.agentSession.codeModeExecToolNames?.has(
+                        result.toolName,
+                      ) &&
+                      isRecord(result.details) &&
+                      result.details.status === "waiting",
+                  ))
+              ) {
+                yieldDetected = false;
+                conditionalYield = false;
+                yieldMessage = null;
+                yieldAcknowledgment = undefined;
+                yieldMessageWaitRegistered = undefined;
+                yieldExecWakeArmed = false;
+                return;
+              }
+              if (!yieldResumesInPlace) {
+                params.replyOperation?.yield();
+              }
               queueSessionsYieldInterruptMessage(activeSession);
-            };
+              runAbortController.abort(SESSIONS_YIELD_ABORT_REASON);
+              yieldAbortSettled = abortActiveSession(SESSIONS_YIELD_ABORT_REASON);
+            });
           },
-          onTrajectoryRecorderCreated: (recorder) => {
-            trajectoryRecorder = recorder;
-          },
+        }),
+      );
+      const preparedSystemPrompt = preparedSessionRuntime.systemPrompt;
+      const promptToolPolicy = createPromptBuildToolPolicy({
+        diagnosticIdentity: {
+          agentId: sessionAgentId,
+          sessionKey: params.sessionKey,
+          sessionId: params.sessionId,
         },
+        session: preparedSessionRuntime.agentSession.activeSession,
+        effectiveTools,
+        uncompactedEffectiveTools,
+        tools: preparedBundleTools.tools,
+        catalogRef: preparedToolBase.toolSearchCatalogRef,
+        codeModeControlsEnabled: preparedToolBase.codeModeControlsEnabledForRun,
+        onToolsAllow: preparedToolBase.settleSessionEventSteerEligibility,
+        onApplied: (surface) => {
+          const allowedNames = new Set([
+            ...surface.callableToolNames,
+            ...surface.uncompactedEffectiveTools.map((tool) => tool.name),
+          ]);
+          preparedToolCatalog.applyPromptToolPolicy(allowedNames);
+        },
+        forceToolNames: [
+          ...(preparedToolBase.forceDirectMessageTool ? ["message"] : []),
+          ...(params.swarmCollector && params.swarmOutputSchema ? ["structured_output"] : []),
+        ],
       });
-      return await runEmbeddedAttemptExecutionPhase({
+      executionPhaseStarted = true;
+      const executionResult = await runEmbeddedAttemptExecutionPhase({
         attempt: params,
         ...(activeContextEngine ? { activeContextEngine } : {}),
         agentDir,
@@ -411,7 +541,6 @@ export async function runEmbeddedAttempt(
         resolveActiveContextEnginePluginId,
         runAbortController,
         externalAbortController,
-        abortState,
         prepared: {
           bootstrap: preparedBootstrap,
           bundleTools: preparedBundleTools,
@@ -419,83 +548,168 @@ export async function runEmbeddedAttempt(
           systemPrompt: preparedSystemPrompt,
           toolBase: preparedToolBase,
           toolCatalog: preparedToolCatalog,
+          promptToolPolicy,
         },
-        sessionLock: {
-          compactionTimeoutMs,
-          ownedTranscriptWriteContext,
-          sessionLockController,
-          withOwnedSessionWriteLock,
-        },
-        setup: {
-          effectiveFsWorkspaceOnly,
-          effectiveWorkspace,
-          emitPrepStageSummary,
-          prepStages,
-          sandbox,
-          sandboxSessionKey,
-          sessionAgentId,
-        },
+        sessionLock,
+        setup,
         diagnostics: { diagnosticTrace, runTrace },
         state: executionState,
         lifecycle: {
-          readYieldState: () => ({ yieldAbortSettled, yieldDetected, yieldMessage }),
+          applyPermissionMode: (mode, revokeApprovals) =>
+            withRuntimeToolSchemaQuarantine(async (recordQuarantine) => {
+              params.permissionChange?.recordApplied(mode);
+              await preparedToolBase.refreshPermissionMode(mode, revokeApprovals);
+              preparedBundleTools.refreshTools(recordQuarantine);
+              preparedToolCatalog.refreshTools(recordQuarantine);
+              preparedSessionRuntime.agentSession.refreshTools();
+              promptToolPolicy.refresh();
+              const prepareToolPrompt = preparedSystemPrompt.prepareToolPrompt;
+              preparedSessionRuntime.agentSession.setPermissionPromptPreparation(
+                prepareToolPrompt
+                  ? () =>
+                      prepareToolPrompt(promptToolPolicy.current.effectiveTools, {
+                        permissionChanged: true,
+                      })
+                  : undefined,
+              );
+            }),
+          readYieldState: () => ({
+            yieldAbortSettled,
+            yieldDetected,
+            yieldMessage,
+            yieldAcknowledgment,
+            yieldMessageWaitRegistered,
+            yieldExecWakeArmed,
+          }),
           setToolSearchCatalogExecutor: (executor) => {
             toolSearchCatalogExecutor = executor;
           },
         },
       });
+      executionState.diagnosticFinalResponse = resolveDiagnosticModelContentCapturePolicy(
+        getRuntimeConfigSnapshot(),
+      ).outputMessages
+        ? resolveFinalMessageRawText(
+            executionResult.currentAttemptAssistant ??
+              executionResult.currentAttemptCompletedAssistant,
+          )
+        : undefined;
+      const catalogSession = toolSearchCatalogRef?.current;
+      const providerRetry =
+        preparedSessionRuntime.agentSession.settingsManager.getProviderRetrySettings();
+      return {
+        ...executionResult,
+        codeModeEngaged: codeModeControlsEnabledForRun,
+        providerRetryMaxRetries: providerRetry.maxRetries,
+        providerRequestTimeoutExplicit:
+          providerRetry.timeoutMs !== undefined || params.model.requestTimeoutMs !== undefined,
+        providerRetryMaxDelayMs: providerRetry.maxRetryDelayMs,
+        ...(catalogSession
+          ? {
+              bridgeCalls: {
+                search: catalogSession.searchCount,
+                describe: catalogSession.describeCount,
+                call: catalogSession.callCount,
+              },
+            }
+          : {}),
+      };
     } finally {
-      await cleanupEmbeddedAttemptSessionPhase({
-        attempt: params,
-        session,
-        sessionManager,
-        sessionLockController,
-        bundleMcpRuntime,
-        bundleLspRuntime,
-        removeToolResultContextGuard,
-        toolSearchCatalogRef,
-        sandboxSessionKey,
-        sessionAgentId,
-        buildAbortSettlePromise,
-        trajectoryRecorder,
-        trajectoryEndRecorded: executionState.trajectoryEndRecorded,
-        cleanupYieldAborted: executionState.cleanupYieldAborted,
-        emitDiagnosticRunCompleted,
-        readState: () => ({
-          aborted: executionState.aborted,
-          externalAbort: executionState.externalAbort,
-          timedOut: executionState.timedOut,
-          idleTimedOut: executionState.idleTimedOut,
-          timedOutDuringCompaction: executionState.timedOutDuringCompaction,
-          timedOutDuringToolExecution: executionState.timedOutDuringToolExecution,
-          timedOutByRunBudget: executionState.timedOutByRunBudget,
-          promptError: executionState.promptError,
-          beforeAgentRunBlocked: executionState.beforeAgentRunBlocked,
-          beforeAgentRunBlockedBy: executionState.beforeAgentRunBlockedBy,
+      unsubscribeYieldTurnEnd?.();
+      unsubscribeYieldTurnEnd = undefined;
+      const releasedResources = sessionResources.takeForCleanup();
+      const sessionBundleRuntimes = { ...bundleRuntimes };
+      bundleRuntimes.bundleMcpRuntime = undefined;
+      bundleRuntimes.bundleLspRuntime = undefined;
+      toolSearchCatalogApplied = false;
+      await cleanupStep("embedded-session", () =>
+        cleanupEmbeddedAttemptSessionPhase({
+          attempt: params,
+          ...releasedResources,
+          transcriptLifecycle: sessionLock.transcriptLifecycle,
+          ...sessionBundleRuntimes,
+          toolSearchCatalogRef,
+          trajectoryEndRecorded: executionState.trajectoryEndRecorded,
+          deferredLifecycleOwner: executionState.deferredLifecycleOwner,
+          emitDiagnosticRunCompleted,
+          state: executionState,
         }),
-      });
+      );
     }
+  } catch (cause) {
+    let error = cause;
+    try {
+      externalAbortController.throwIfFired();
+    } catch (abortError) {
+      error = abortError;
+    }
+    if (executionState.terminal.kind === "ok") {
+      executionState.terminal = { kind: "failed", source: "precheck", error };
+    }
+    const terminalOutcome = buildAgentRunTerminalOutcomeFromAttempt({
+      terminal: executionState.terminal,
+      abortSignal: params.abortSignal,
+    });
+    if (terminalOutcome.status === "timeout") {
+      throw new AgentRunTerminalOutcomeError(error, terminalOutcome);
+    }
+    const supersededBeforeRequest = executionPhaseStarted
+      ? undefined
+      : preparedModelRuntimeSupersededBeforeRequest(error);
+    if (supersededBeforeRequest) {
+      throw supersededBeforeRequest;
+    }
+    throw error;
   } finally {
-    externalAbortController.dispose();
+    params.continuation = undefined;
+    input.continuation = undefined;
+    const resolveCleanupReason = () => {
+      const terminal = projectAgentRunAttemptTerminal(executionState.terminal);
+      return terminal.timedOut ||
+        terminal.timedOutDuringCompaction ||
+        terminal.timedOutDuringToolExecution
+        ? "timeout"
+        : terminal.aborted
+          ? "cancel"
+          : terminal.failed
+            ? "error"
+            : "completion";
+    };
+    const releaseTools = async () => {
+      const cleanupReason = resolveCleanupReason();
+      try {
+        await cleanupStep("embedded-registered-resources", async () => {
+          try {
+            await releasePreparedTools?.(cleanupReason);
+            releasePreparedTools = undefined;
+            toolSearchCatalogExecutor = undefined;
+          } catch {
+            recordAgentCleanupFailure();
+          }
+        });
+      } finally {
+        setup[Symbol.dispose]();
+        externalAbortController.dispose();
+      }
+    };
+    if (resolveCleanupReason() === "completion") {
+      retainToolCleanup(releaseTools);
+    } else {
+      await releaseTools();
+    }
     clearToolActivityRun(params.runId);
     try {
-      await cleanupEmbeddedPrepResourcesAfterEarlyExit();
+      await cleanupStep("embedded-preparation", cleanupEmbeddedPrepResourcesAfterEarlyExit);
     } catch (cleanupErr) {
+      recordAgentCleanupFailure();
       log.warn(
         `failed to clean up embedded prep resources after early attempt exit: runId=${params.runId} ${String(cleanupErr)}`,
       );
     }
-    try {
-      await releaseRetainedSessionLock?.();
-    } catch (releaseErr) {
-      log.error(
-        `failed to release retained session lock on attempt teardown: runId=${params.runId} ${String(releaseErr)}`,
-      );
-    }
-    retainedSessionFileOwner?.release();
+    const terminal = projectAgentRunAttemptTerminal(executionState.terminal);
     emitDiagnosticRunCompleted?.(
-      executionState.aborted ? "aborted" : "error",
-      executionState.promptError ?? new Error("run exited before diagnostic completion"),
+      terminal.aborted ? "aborted" : "error",
+      terminal.promptError ?? new Error("run exited before diagnostic completion"),
     );
     restoreSkillEnv?.();
   }

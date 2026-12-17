@@ -1,16 +1,5 @@
-import { parentPort, workerData } from "node:worker_threads";
-import { requireNodeSqlite } from "../infra/node-sqlite.js";
-import {
-  assertSqliteIntegrity,
-  isTerminalSqliteIntegrityError,
-} from "../infra/sqlite-integrity.js";
-import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "./openclaw-state-db.js";
-
-export type OpenClawDatabaseVerifyTarget = {
-  path: string;
-  kind: "agent" | "state";
-  label: string;
-};
+import { formatSqliteErrorCodeSuffix } from "../infra/sqlite-error-diagnostics.js";
+import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "./openclaw-state-db-contract.js";
 
 export type OpenClawDatabaseVerifyResult = {
   path: string;
@@ -19,41 +8,52 @@ export type OpenClawDatabaseVerifyResult = {
   terminal?: boolean;
 };
 
-function isVerifyTarget(value: unknown): value is OpenClawDatabaseVerifyTarget {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return false;
-  }
-  const target = value as Record<string, unknown>;
-  return (
-    typeof target.path === "string" &&
-    (target.kind === "agent" || target.kind === "state") &&
-    typeof target.label === "string"
-  );
+function formatVerifyError(error: unknown): string {
+  const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  return `${message}${formatSqliteErrorCodeSuffix(error)}`;
 }
 
-/** Verify database files serially so large agent scans never compete for I/O. */
-export function verifyOpenClawDatabases(
-  targets: readonly OpenClawDatabaseVerifyTarget[],
-): OpenClawDatabaseVerifyResult[] {
-  const sqlite = requireNodeSqlite();
-  return targets.map((target) => {
-    let database: InstanceType<typeof sqlite.DatabaseSync> | undefined;
-    try {
-      database = new sqlite.DatabaseSync(target.path, { readOnly: true });
-      database.exec(`PRAGMA busy_timeout = ${OPENCLAW_SQLITE_BUSY_TIMEOUT_MS};`);
-      assertSqliteIntegrity(database, target.label);
-      return { path: target.path, ok: true };
-    } catch (error) {
-      const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-      const terminal = error instanceof Error && isTerminalSqliteIntegrityError(error);
-      return { path: target.path, ok: false, error: detail, terminal };
-    } finally {
-      database?.close();
-    }
+export async function verifyOpenClawDatabase(target: {
+  path: string;
+  label: string;
+  check: "quick" | "full";
+}): Promise<OpenClawDatabaseVerifyResult> {
+  const [integrity, source] = await Promise.all([
+    import("../infra/sqlite-integrity.js"),
+    import("../infra/sqlite-source-handle.js"),
+  ]);
+  const failed = (error: unknown): OpenClawDatabaseVerifyResult => ({
+    path: target.path,
+    ok: false,
+    error: formatVerifyError(error),
+    terminal: error instanceof Error && integrity.isTerminalSqliteIntegrityError(error),
   });
+  let result: OpenClawDatabaseVerifyResult = { path: target.path, ok: true };
+  try {
+    source.withSqliteSourceReadDatabase(target.path, "source", (reader) => {
+      try {
+        reader.exec(`PRAGMA busy_timeout = ${OPENCLAW_SQLITE_BUSY_TIMEOUT_MS}; BEGIN;`);
+        integrity.assertSqliteIntegrity(reader, target.label, { check: target.check });
+        reader.exec("ROLLBACK;");
+      } catch (error) {
+        result = failed(error);
+      }
+    });
+  } catch (error) {
+    if (result.ok) {
+      result = failed(error);
+    }
+  }
+  return result;
 }
 
-if (parentPort) {
-  const targets = Array.isArray(workerData) ? workerData.filter(isVerifyTarget) : [];
-  parentPort.postMessage(verifyOpenClawDatabases(targets), []);
+if (process.argv[2] === "--openclaw-database-verify-sync" && process.argv[3]) {
+  const pathname = process.argv[3];
+  void verifyOpenClawDatabase({ path: pathname, label: pathname, check: "full" })
+    .then((result) => {
+      process.exitCode = result.ok ? 0 : 1;
+    })
+    .catch(() => {
+      process.exitCode = 1;
+    });
 }

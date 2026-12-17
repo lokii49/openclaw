@@ -1,43 +1,23 @@
-// Zalouser plugin module implements status issues behavior.
 import type {
   ChannelAccountSnapshot,
   ChannelStatusIssue,
 } from "openclaw/plugin-sdk/channel-contract";
 import {
-  coerceStatusIssueAccountId,
-  readStatusIssueFields,
-} from "openclaw/plugin-sdk/extension-shared";
-import {
   standardDmPolicyOpenIssue,
   standardNotConfiguredIssue,
 } from "openclaw/plugin-sdk/status-helpers";
-
-const ZALOUSER_STATUS_FIELDS = [
-  "accountId",
-  "enabled",
-  "configured",
-  "dmPolicy",
-  "lastError",
-] as const;
 
 export function collectZalouserStatusIssues(
   accounts: ChannelAccountSnapshot[],
 ): ChannelStatusIssue[] {
   const issues: ChannelStatusIssue[] = [];
-  for (const entry of accounts) {
-    const account = readStatusIssueFields(entry, ZALOUSER_STATUS_FIELDS);
-    if (!account) {
-      continue;
-    }
-    const accountId = coerceStatusIssueAccountId(account.accountId) ?? "default";
-    const enabled = account.enabled !== false;
-    if (!enabled) {
+  for (const account of accounts) {
+    const { accountId } = account;
+    if (account.enabled === false) {
       continue;
     }
 
-    const configured = account.configured === true;
-
-    if (!configured) {
+    if (account.configured !== true || account.linked === false) {
       issues.push(
         standardNotConfiguredIssue({
           channel: "zalouser",

@@ -1,41 +1,35 @@
-import { expectDefined } from "../../packages/normalization-core/src/expect.js";
+import type { TranslationMap } from "../../ui/src/i18n/lib/types.ts";
 
-export interface TranslationMap {
-  [key: string]: string | TranslationMap;
-}
-
+export type { TranslationMap };
 export type LocaleEntry = {
-  exportName: string;
-  fileName: string;
-  languageKey: string;
   locale: string;
+  fileName: string;
+  exportName: string;
+  languageKey: string;
 };
 
-export type GlossaryEntry = {
-  source: string;
-  target: string;
-};
-
-export type TranslationMemoryEntry = {
-  cache_key: string;
-  model: string;
-  provider: string;
+export type TranslationMemoryRow = {
   segment_id: string;
+  segment_ids?: string[];
   source_path: string;
   src_lang: string;
   text: string;
-  text_hash: string;
   tgt_lang: string;
   translated: string;
   updated_at: string;
+  cache_key?: string;
+  text_hash?: string;
+};
+
+export type TranslationMemoryEntry = TranslationMemoryRow & {
+  cache_key: string;
+  text_hash: string;
 };
 
 export type LocaleMeta = {
   fallbackKeys: string[];
   generatedAt: string;
   locale: string;
-  model: string;
-  provider: string;
   sourceHash: string;
   totalKeys: number;
   translatedKeys: number;
@@ -43,11 +37,18 @@ export type LocaleMeta = {
 };
 
 export type TranslationBatchItem = {
-  cacheKey: string;
   key: string;
   text: string;
   textHash: string;
+  sourcePath?: string;
+  sourceContext?: string;
 };
+
+export function extractTranslationPlaceholders(text: string): string[] {
+  return [...new Set([...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1] ?? ""))]
+    .filter(Boolean)
+    .toSorted((left, right) => left.localeCompare(right));
+}
 
 export function flattenTranslations(
   value: TranslationMap,
@@ -65,27 +66,29 @@ export function flattenTranslations(
   return out;
 }
 
-export function shouldReuseExistingTranslation(options: {
-  allowTranslate: boolean;
-  force: boolean;
-  isFallback: boolean;
-}): boolean {
-  return !options.isFallback || (!options.allowTranslate && !options.force);
-}
-
-export function resolveLocaleMetaProvenance(options: {
-  didTranslate: boolean;
-  model: string;
-  previousMeta: LocaleMeta | null;
-  provider: string;
-}): { model: string; provider: string } {
-  if (options.didTranslate) {
-    return { model: options.model, provider: options.provider };
+export function indexControlUiTranslationSegments(
+  sourceFlat: ReadonlyMap<string, string>,
+  memory: ReadonlyMap<string, TranslationMemoryRow>,
+  hashText: (text: string) => string,
+) {
+  const bySegment = new Map<string, TranslationMemoryRow>();
+  for (const row of memory.values()) {
+    let textHash = row.text_hash;
+    for (const key of [row.segment_id, ...(row.segment_ids ?? [])]) {
+      if (key !== row.segment_id && bySegment.get(key)?.segment_id === key) {
+        continue;
+      }
+      const current = sourceFlat.get(key);
+      if (current === undefined) {
+        continue;
+      }
+      textHash ??= hashText(row.text);
+      if (hashText(current) === textHash) {
+        bySegment.set(key, row);
+      }
+    }
   }
-  return {
-    model: options.previousMeta?.model ?? options.model,
-    provider: options.previousMeta?.provider ?? options.provider,
-  };
+  return bySegment;
 }
 
 export function createControlUiLocaleSyncPlan(input: {
@@ -93,39 +96,62 @@ export function createControlUiLocaleSyncPlan(input: {
   cacheKeyFor: (key: string, textHash: string) => string;
   entry: LocaleEntry;
   existingFlat: ReadonlyMap<string, string>;
+  authoredFlat?: ReadonlyMap<string, string>;
   force: boolean;
+  refreshKeys?: ReadonlySet<string>;
   hashText: (text: string) => string;
   previousMeta: LocaleMeta | null;
   sourceFlat: ReadonlyMap<string, string>;
   sourceHash: string;
-  translationMemory: ReadonlyMap<string, TranslationMemoryEntry>;
+  sourcePath: string;
+  translationMemory: ReadonlyMap<string, TranslationMemoryRow>;
 }) {
+  for (const key of input.refreshKeys ?? []) {
+    if (!input.sourceFlat.has(key)) {
+      throw new Error(`unknown refresh key: ${key}`);
+    }
+  }
   const previousFallbackKeys = new Set(input.previousMeta?.fallbackKeys ?? []);
-  const translationMemory = new Map(input.translationMemory);
-  const translationMemoryByTextHash = new Map(
-    [...translationMemory.values()]
-      .filter(
-        (entry) =>
-          entry.tgt_lang === input.entry.locale && entry.text_hash && entry.translated.trim(),
-      )
-      .map((entry) => [entry.text_hash, entry]),
+  const bySegment = indexControlUiTranslationSegments(
+    input.sourceFlat,
+    input.translationMemory,
+    input.hashText,
   );
+  const byTextHash = new Map<string, TranslationMemoryRow>();
+  const reuseOrder = (row: TranslationMemoryRow, textHash: string) =>
+    row.cache_key ?? input.cacheKeyFor(row.segment_id, textHash);
+  for (const entry of input.translationMemory.values()) {
+    const textHash = entry.text_hash ?? input.hashText(entry.text);
+    const previous = byTextHash.get(textHash);
+    if (
+      entry.tgt_lang === input.entry.locale &&
+      textHash &&
+      entry.translated.trim() &&
+      (!previous || reuseOrder(previous, textHash) < reuseOrder(entry, textHash))
+    ) {
+      byTextHash.set(textHash, entry);
+    }
+  }
   const nextFlat = new Map<string, string>();
   const pending: TranslationBatchItem[] = [];
   const fallbackKeys: string[] = [];
 
   for (const [key, text] of input.sourceFlat.entries()) {
+    const authored = input.authoredFlat?.get(key);
+    if (authored !== undefined) {
+      nextFlat.set(key, authored);
+      continue;
+    }
     const textHash = input.hashText(text);
-    const segmentCacheKey = input.cacheKeyFor(key, textHash);
-    const cached = translationMemory.get(segmentCacheKey);
-    const cachedByText = translationMemoryByTextHash.get(textHash);
+    if ((input.force || input.refreshKeys?.has(key)) && input.allowTranslate) {
+      pending.push({ key, text, textHash });
+      continue;
+    }
+    const cached = bySegment.get(key);
+    const cachedByText = byTextHash.get(textHash);
     const existing = input.existingFlat.get(key);
     const shouldRefreshFallback = previousFallbackKeys.has(key);
-    const shouldReuse = shouldReuseExistingTranslation({
-      allowTranslate: input.allowTranslate,
-      force: input.force,
-      isFallback: shouldRefreshFallback,
-    });
+    const shouldReuse = !shouldRefreshFallback || (!input.allowTranslate && !input.force);
 
     if (cached && shouldReuse) {
       nextFlat.set(key, cached.translated);
@@ -137,12 +163,7 @@ export function createControlUiLocaleSyncPlan(input: {
 
     if (cachedByText && (shouldRefreshFallback || existing === undefined)) {
       nextFlat.set(key, cachedByText.translated);
-      translationMemory.set(segmentCacheKey, {
-        ...cachedByText,
-        cache_key: segmentCacheKey,
-        segment_id: key,
-        source_path: `ui/src/i18n/locales/${input.entry.fileName}`,
-      });
+      bySegment.set(key, { ...cachedByText, source_path: input.sourcePath });
       continue;
     }
 
@@ -154,7 +175,7 @@ export function createControlUiLocaleSyncPlan(input: {
       continue;
     }
 
-    pending.push({ cacheKey: segmentCacheKey, key, text, textHash });
+    pending.push({ key, text, textHash });
   }
 
   return {
@@ -164,8 +185,6 @@ export function createControlUiLocaleSyncPlan(input: {
       batch: readonly TranslationBatchItem[],
       translated: ReadonlyMap<string, string>,
       metadata: {
-        model: string;
-        provider: string;
         sourceLocale: string;
         updatedAt: () => string;
       },
@@ -176,29 +195,20 @@ export function createControlUiLocaleSyncPlan(input: {
           continue;
         }
         nextFlat.set(item.key, value);
-        translationMemory.set(item.cacheKey, {
-          cache_key: item.cacheKey,
-          model: metadata.model,
-          provider: metadata.provider,
+        const previous = bySegment.get(item.key);
+        bySegment.set(item.key, {
           segment_id: item.key,
-          source_path: `ui/src/i18n/locales/${input.entry.fileName}`,
+          source_path: input.sourcePath,
           src_lang: metadata.sourceLocale,
           text: item.text,
           text_hash: item.textHash,
           tgt_lang: input.entry.locale,
           translated: value,
-          updated_at: metadata.updatedAt(),
+          updated_at: previous?.translated === value ? previous.updated_at : metadata.updatedAt(),
         });
       }
     },
-    render(options: {
-      defaultGlossary: readonly GlossaryEntry[];
-      generatedAt: string;
-      glossary: readonly GlossaryEntry[];
-      model: string;
-      provider: string;
-      workflow: number;
-    }) {
+    render(options: { generatedAt: string; workflow: number }) {
       for (const item of pending) {
         if (nextFlat.has(item.key)) {
           continue;
@@ -224,8 +234,6 @@ export function createControlUiLocaleSyncPlan(input: {
         !previousMeta ||
         previousMeta.locale !== input.entry.locale ||
         previousMeta.sourceHash !== input.sourceHash ||
-        previousMeta.provider !== options.provider ||
-        previousMeta.model !== options.model ||
         previousMeta.totalKeys !== input.sourceFlat.size ||
         previousMeta.translatedKeys !== translatedKeys ||
         previousMeta.workflow !== options.workflow ||
@@ -234,89 +242,91 @@ export function createControlUiLocaleSyncPlan(input: {
         fallbackKeys: sortedFallbackKeys,
         generatedAt: semanticMetaChanged ? options.generatedAt : previousMeta.generatedAt,
         locale: input.entry.locale,
-        model: options.model,
-        provider: options.provider,
         sourceHash: input.sourceHash,
         totalKeys: input.sourceFlat.size,
         translatedKeys,
         workflow: options.workflow,
       };
-      const nextMap: TranslationMap = {};
-      for (const [key, value] of input.sourceFlat.entries()) {
-        setNestedValue(nextMap, key, nextFlat.get(key) ?? value);
-      }
-
       return {
         fallbackCount: sortedFallbackKeys.length,
-        glossary: renderJson(
-          options.glossary.length === 0 ? options.defaultGlossary : options.glossary,
-        ),
-        localeModule: renderLocaleModule(input.entry, nextMap),
         meta: renderJson(nextMeta),
         nextFlat,
-        translationMemory: renderTranslationMemory(translationMemory),
+        translationMemory: renderTranslationMemory(
+          bySegment,
+          input.sourceFlat,
+          nextFlat,
+          input.hashText,
+        ),
       };
     },
   };
 }
 
-export function compareStringArrays(left: string[], right: string[]): boolean {
+export function compareStringArrays(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
-function setNestedValue(root: TranslationMap, dottedKey: string, value: string): void {
-  const parts = dottedKey.split(".");
-  let cursor: TranslationMap = root;
-  for (let index = 0; index < parts.length - 1; index += 1) {
-    const key = expectDefined(parts[index], `translation key segment at index ${index}`);
-    const next = cursor[key];
-    if (!next || typeof next === "string") {
-      const replacement: TranslationMap = {};
-      cursor[key] = replacement;
-      cursor = replacement;
+function renderTranslationMemory(
+  bySegment: ReadonlyMap<string, TranslationMemoryRow>,
+  sourceFlat: ReadonlyMap<string, string>,
+  translatedFlat: ReadonlyMap<string, string>,
+  hashText: (text: string) => string,
+): string {
+  const canonical = new Map<string, TranslationMemoryRow>();
+
+  for (const [key, text] of sourceFlat) {
+    const source = bySegment.get(key);
+    if (!source || source.translated !== translatedFlat.get(key)) {
       continue;
     }
-    cursor = next;
+    const groupKey = JSON.stringify([source.text_hash ?? hashText(text), source.translated]);
+    const existing = canonical.get(groupKey);
+    if (existing) {
+      (existing.segment_ids ??= []).push(key);
+      continue;
+    }
+    canonical.set(groupKey, {
+      segment_id: key,
+      source_path: source.source_path,
+      src_lang: source.src_lang,
+      text,
+      tgt_lang: source.tgt_lang,
+      translated: source.translated,
+      updated_at: source.updated_at,
+    });
   }
-  cursor[expectDefined(parts.at(-1), "translation leaf key")] = value;
+
+  return serializeControlUiTranslationMemory(canonical.values());
 }
 
-function renderTranslationValue(value: string | TranslationMap, indent = 0): string {
-  if (typeof value === "string") {
-    return JSON.stringify(value);
-  }
-
-  const entries = Object.entries(value);
-  if (entries.length === 0) {
-    return "{}";
-  }
-
-  const pad = "  ".repeat(indent);
-  const innerPad = "  ".repeat(indent + 1);
-  return `{\n${entries
-    .map(([key, nested]) => {
-      const renderedKey = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? key : JSON.stringify(key);
-      return `${innerPad}${renderedKey}: ${renderTranslationValue(nested, indent + 1)},`;
-    })
-    .join("\n")}\n${pad}}`;
-}
-
-function renderLocaleModule(entry: LocaleEntry, value: TranslationMap): string {
-  return `// Generated locale bundle for Control UI translations.
-// Run \`pnpm ui:i18n:sync\` instead of editing this file directly.
-import type { TranslationMap } from "../lib/types.ts";
-
-export const ${entry.exportName}: TranslationMap = ${renderTranslationValue(value)};
-`;
-}
-
-function renderTranslationMemory(entries: ReadonlyMap<string, TranslationMemoryEntry>): string {
-  const ordered = [...entries.values()].toSorted((left, right) =>
-    left.cache_key.localeCompare(right.cache_key),
+export function serializeControlUiTranslationMemory(rows: Iterable<TranslationMemoryRow>): string {
+  const ordered = [...rows].toSorted((left, right) =>
+    left.segment_id < right.segment_id ? -1 : left.segment_id > right.segment_id ? 1 : 0,
   );
-  return ordered.length === 0
-    ? ""
-    : `${ordered.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+  const lines: string[] = [];
+  let previous: TranslationMemoryRow | undefined;
+  for (const row of ordered) {
+    const { source_path, src_lang, tgt_lang } = row;
+    if (
+      !previous ||
+      previous.source_path !== source_path ||
+      previous.src_lang !== src_lang ||
+      previous.tgt_lang !== tgt_lang
+    ) {
+      lines.push(JSON.stringify({ source_path, src_lang, tgt_lang }));
+    }
+    lines.push(
+      JSON.stringify([
+        row.segment_id,
+        row.text,
+        row.translated,
+        row.updated_at,
+        ...(row.segment_ids ?? []),
+      ]),
+    );
+    previous = row;
+  }
+  return lines.length ? `${lines.join("\n")}\n` : "";
 }
 
 function renderJson(value: unknown): string {

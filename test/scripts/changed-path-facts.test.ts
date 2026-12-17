@@ -17,7 +17,11 @@ describe("changed path facts", () => {
       ["test/scripts/changed-lanes.test.ts", "rootTest"],
       ["test-fixtures/sample.ts", "testFixture"],
       ["scripts/check-changed.mjs", "rootTooling"],
+      [".agents/skills/openclaw-pr-maintainer/scripts/github-activity.sh", "rootTooling"],
+      [".agents/skills/openclaw-pr-maintainer/SKILL.md", "docs"],
+      [".agents/skills/unknown/controller/run.mjs", "unknown"],
       [".github/workflows/ci.yml", "rootTooling"],
+      ["config/env-var-count-budget.txt", "rootTooling"],
       ["package.json", "rootGlobal"],
       ["assets/legacy.png", "legacyRootAsset"],
       [".crabbox.yaml", "unknown"],
@@ -29,7 +33,7 @@ describe("changed path facts", () => {
   });
 
   it("preserves test and native-only predicates independently from surfaces", () => {
-    expect(getChangedPathFacts("extensions/slack/src/index.test.ts")).toMatchObject({
+    expect(getChangedPathFacts("extensions/slack/src/index.test-support.ts")).toMatchObject({
       surface: "extension",
       isChangedLaneTest: true,
       isTestOnly: true,
@@ -37,6 +41,14 @@ describe("changed path facts", () => {
     });
     expect(getChangedPathFacts("test/helpers/fixture.ts")).toMatchObject({
       surface: "rootTest",
+      isChangedLaneTest: true,
+      isTestOnly: true,
+      isNativeOnly: false,
+    });
+    expect(
+      getChangedPathFacts("src/gateway/server.auth.control-ui.trusted-proxy.suite.ts"),
+    ).toMatchObject({
+      surface: "source",
       isChangedLaneTest: true,
       isTestOnly: true,
       isNativeOnly: false,
@@ -54,9 +66,14 @@ describe("changed path facts", () => {
   });
 
   it("keeps normalization separate from classification", () => {
-    expect(normalizeChangedPath("  .\\extensions\\slack\\src\\index.test.ts  ")).toBe(
+    expect(normalizeChangedPath("  .\\extensions\\slack\\src\\index.test.ts  ", "win32")).toBe(
       "extensions/slack/src/index.test.ts",
     );
+    expect(normalizeChangedPath(String.raw`.\extensions\slack\src\index.test.ts`, "darwin")).toBe(
+      String.raw`.\extensions\slack\src\index.test.ts`,
+    );
     expect(getChangedPathFacts("./src/config/defaults.ts").surface).toBe("unknown");
+    expect(getChangedPathFacts(" src/config/defaults.ts").surface).toBe("unknown");
+    expect(getChangedPathFacts(String.raw`src\config\defaults.ts`).surface).toBe("unknown");
   });
 });

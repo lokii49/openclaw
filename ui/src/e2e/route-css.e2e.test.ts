@@ -1,140 +1,152 @@
-// Control UI tests prove route-scoped CSS on fresh direct navigation.
-import { chromium, type Browser } from "playwright";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { Locator, Page } from "playwright";
+import { expect, it } from "vitest";
+import { installMockGateway } from "../test-helpers/control-ui-e2e.ts";
 import {
-  canRunPlaywrightChromium,
-  installMockGateway,
-  resolvePlaywrightChromiumExecutablePath,
-  startControlUiE2eServer,
-  type ControlUiE2eServer,
-} from "../test-helpers/control-ui-e2e.ts";
+  createControlUiE2eContextOptions,
+  createControlUiE2eSuite,
+} from "./control-ui-e2e-suite.test-support.ts";
 
-const chromiumExecutablePath = resolvePlaywrightChromiumExecutablePath(chromium.executablePath());
-const chromiumAvailable = canRunPlaywrightChromium(chromiumExecutablePath);
-const allowMissingChromium = process.env.OPENCLAW_UI_E2E_ALLOW_MISSING_CHROMIUM === "1";
-const describeControlUiE2e = chromiumAvailable || !allowMissingChromium ? describe : describe.skip;
+const suite = createControlUiE2eSuite({
+  name: "Control UI route CSS mocked Gateway E2E",
+  startServerBeforeBrowser: true,
+  unavailableMessage: (executablePath) => `Playwright Chromium is unavailable at ${executablePath}`,
+});
 
-let browser: Browser;
-let server: ControlUiE2eServer;
+async function probeStyles(
+  page: Page,
+  markup: string,
+  fields: [string, string][],
+  cssClass = "",
+  tagName: "div" | "article" = "div",
+) {
+  return page.evaluate(
+    ({ html, properties, className, tag }) => {
+      const probe = document.createElement(tag);
+      probe.className = className;
+      probe.innerHTML = html;
+      document.body.append(probe);
+      const styles = properties.map(([selector, property]) =>
+        getComputedStyle(probe.querySelector(selector)!).getPropertyValue(property),
+      );
+      probe.remove();
+      return styles;
+    },
+    { html: markup, properties: fields, className: cssClass, tag: tagName },
+  );
+}
 
-describeControlUiE2e("Control UI route CSS mocked Gateway E2E", () => {
-  beforeAll(async () => {
-    if (!chromiumAvailable) {
-      throw new Error(`Playwright Chromium is unavailable at ${chromiumExecutablePath}`);
-    }
-    server = await startControlUiE2eServer();
-    browser = await chromium.launch({ executablePath: chromiumExecutablePath });
-  });
-
-  afterAll(async () => {
-    await browser?.close();
-    await server?.close();
-  });
-
-  it("loads shared Markdown and session-link styles on direct Cron and Skills routes", async () => {
-    const context = await browser.newContext({
-      locale: "en-US",
-      serviceWorkers: "block",
-      viewport: { height: 900, width: 1280 },
-    });
-    const page = await context.newPage();
-    await installMockGateway(page, {
-      methodResponses: {
-        "cron.list": {
-          jobs: [],
-          total: 0,
-          offset: 0,
-          limit: 50,
-          hasMore: false,
-          nextOffset: null,
+suite.define(() => {
+  it("loads shared Markdown and session-link styles on direct Cron, Skills, and Chat routes", async () => {
+    await suite.withPage(createControlUiE2eContextOptions(), async ({ page }) => {
+      const openRoute = async (path: string, ready: Locator) => {
+        expect((await page.goto(`${suite.server.baseUrl}${path}`))?.status()).toBe(200);
+        await ready.waitFor();
+      };
+      const emptyPage = { total: 0, offset: 0, limit: 50, hasMore: false, nextOffset: null };
+      await installMockGateway(page, {
+        methodResponses: {
+          "cron.list": { ...emptyPage, jobs: [] },
+          "cron.runs": { ...emptyPage, entries: [] },
+          "cron.status": { enabled: true, jobs: 0, nextWakeAtMs: null },
+          "skills.status": {
+            workspaceDir: "/tmp/openclaw-e2e/workspace",
+            managedSkillsDir: "/tmp/openclaw-e2e/skills",
+            skills: [],
+          },
         },
-        "cron.runs": {
-          entries: [],
-          total: 0,
-          offset: 0,
-          limit: 50,
-          hasMore: false,
-          nextOffset: null,
-        },
-        "cron.status": { enabled: true, jobs: 0, nextWakeAtMs: null },
-        "skills.status": {
-          workspaceDir: "/tmp/openclaw-e2e/workspace",
-          managedSkillsDir: "/tmp/openclaw-e2e/skills",
-          skills: [],
-        },
-      },
-    });
+      });
 
-    try {
-      const cronResponse = await page.goto(`${server.baseUrl}cron`);
-      expect(cronResponse?.status()).toBe(200);
-      await page.locator(".cron-page").waitFor();
+      await openRoute("cron", page.locator(".cron-overview-empty"));
 
-      const cronStyles = await page.evaluate(() => {
-        const probe = document.createElement("div");
-        probe.innerHTML = `
-          <div class="chat-text"><ul><li>Item</li></ul><pre><code>code</code></pre></div>
+      const [padding, listGap, listFontSize, ...cronStyles] = await probeStyles(
+        page,
+        `
+          <div class="chat-text"><ul><li>First</li><li>Second</li></ul><pre><code>code</code></pre></div>
           <a class="session-link">session</a>
-        `;
-        document.body.append(probe);
-        const list = probe.querySelector("ul");
-        const pre = probe.querySelector("pre");
-        const link = probe.querySelector(".session-link");
-        if (!(list instanceof HTMLElement) || !(pre instanceof HTMLElement) || !link) {
-          throw new Error("Cron style probe did not render");
-        }
-        const result = {
-          listPadding: Number.parseFloat(getComputedStyle(list).paddingLeft),
-          preBorderStyle: getComputedStyle(pre).borderTopStyle,
-          preOverflow: getComputedStyle(pre).overflowX,
-          sessionFontWeight: getComputedStyle(link).fontWeight,
-          sessionTextDecoration: getComputedStyle(link).textDecorationLine,
-        };
-        probe.remove();
-        return result;
-      });
-      expect(cronStyles.listPadding).toBeGreaterThan(0);
-      expect(cronStyles.preBorderStyle).toBe("solid");
-      expect(cronStyles.preOverflow).toBe("auto");
-      expect(cronStyles.sessionFontWeight).toBe("500");
-      expect(cronStyles.sessionTextDecoration).toBe("none");
+        `,
+        [
+          ["ul", "padding-left"],
+          ["li + li", "margin-top"],
+          ["li + li", "font-size"],
+          ["pre", "border-top-style"],
+          ["pre", "overflow-x"],
+          [".session-link", "font-weight"],
+          [".session-link", "text-decoration-line"],
+        ],
+      );
+      expect(Number.parseFloat(padding!)).toBeGreaterThan(0);
+      expect(Number.parseFloat(listGap!) / Number.parseFloat(listFontSize!)).toBeCloseTo(0.4, 2);
+      expect(cronStyles).toEqual(["solid", "auto", "500", "none"]);
 
-      const skillsResponse = await page.goto(`${server.baseUrl}skills`);
-      expect(skillsResponse?.status()).toBe(200);
-      await page.locator(".settings-section__heading", { hasText: "ClawHub" }).waitFor();
+      await openRoute(
+        "skills",
+        page.getByRole("searchbox", { name: "Search skills", exact: true }),
+      );
+      const skillStyles = await probeStyles(
+        page,
+        '<h2>Heading</h2><ul><li class="task-list-item">Task</li></ul>' +
+          "<pre><code>code</code></pre><table><tbody><tr><td>Cell</td></tr></tbody></table>",
+        [
+          ["h2", "border-bottom-style"],
+          ["pre", "overflow-x"],
+          ["table", "display"],
+          [".task-list-item", "list-style-type"],
+        ],
+        "sidebar-markdown",
+        "article",
+      );
+      expect(skillStyles).toEqual(["solid", "auto", "block", "none"]);
 
-      const skillsStyles = await page.evaluate(() => {
-        const probe = document.createElement("article");
-        probe.className = "sidebar-markdown";
+      await openRoute("chat?session=main", page.locator("openclaw-chat-page"));
+
+      const chatMarkdownStyles = await page.evaluate(() => {
+        const probe = document.createElement("div");
+        probe.className = "chat-text";
+        probe.style.width = "900px";
         probe.innerHTML = `
-          <h2>Heading</h2>
-          <ul><li class="task-list-item">Task</li></ul>
-          <pre><code>code</code></pre>
-          <table><tbody><tr><td>Cell</td></tr></tbody></table>
+          <ol class="probe-list"><li>First</li></ol>
+          <blockquote class="probe-quote"><p>Quoted block</p></blockquote>
+          <table><thead><tr><th>Dimension</th><th>Sentiment signal</th></tr></thead>
+          <tbody><tr><td>Demographics</td><td>Experience-dependent sentiment.</td></tr></tbody></table>
+          <p class="probe-table-copy"><strong>Overall characterization:</strong> Pragmatic adoption under suspicion.</p>
+          <ul class="probe-task-list"><li class="task-list-item"><input class="task-list-item-checkbox" type="checkbox" disabled /> Task</li></ul>
+          <details class="probe-details"><summary>More details</summary><p>Body</p></details>
+          <ul class="probe-unordered"><li>Unordered</li></ul>
+          <ol class="probe-ordered"><li>Ordered</li></ol>
         `;
         document.body.append(probe);
-        const heading = probe.querySelector("h2");
-        const task = probe.querySelector(".task-list-item");
-        const pre = probe.querySelector("pre");
-        const table = probe.querySelector("table");
-        if (!heading || !task || !pre || !table) {
-          throw new Error("Skills style probe did not render");
-        }
+        const element = (selector: string) => probe.querySelector(selector)!;
+        const dimension = element("th:first-child");
+        const lineCount = (target: Element) => {
+          const range = document.createRange();
+          range.selectNodeContents(target);
+          return new Set(Array.from(range.getClientRects(), (rect) => Math.round(rect.top))).size;
+        };
+        const fontSize = Number.parseFloat(getComputedStyle(element(".probe-table-copy")).fontSize);
+        const adjacent = [
+          [".probe-list", ".probe-quote"],
+          ["table", ".probe-table-copy"],
+          [".probe-task-list", ".probe-details"],
+          [".probe-unordered", ".probe-ordered"],
+        ] as const;
         const result = {
-          headingBorderStyle: getComputedStyle(heading).borderBottomStyle,
-          preOverflow: getComputedStyle(pre).overflowX,
-          tableDisplay: getComputedStyle(table).display,
-          taskListStyle: getComputedStyle(task).listStyleType,
+          lines: [lineCount(dimension), lineCount(element("td:first-child"))],
+          firstColumnWidth: dimension.getBoundingClientRect().width,
+          gaps: adjacent.map(
+            ([before, after]) =>
+              (element(after).getBoundingClientRect().top -
+                element(before).getBoundingClientRect().bottom) /
+              fontSize,
+          ),
         };
         probe.remove();
         return result;
       });
-      expect(skillsStyles.headingBorderStyle).toBe("solid");
-      expect(skillsStyles.preOverflow).toBe("auto");
-      expect(skillsStyles.tableDisplay).toBe("block");
-      expect(skillsStyles.taskListStyle).toBe("none");
-    } finally {
-      await context.close();
-    }
+      expect(chatMarkdownStyles.lines).toEqual([1, 1]);
+      expect(chatMarkdownStyles.firstColumnWidth).toBeGreaterThanOrEqual(128);
+      for (const gap of chatMarkdownStyles.gaps) {
+        expect(gap).toBeCloseTo(1, 2);
+      }
+    });
   });
 });

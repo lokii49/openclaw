@@ -1,9 +1,11 @@
-// Mattermost plugin module owns raw WebSocket durable ingress mapping and draining.
 import {
+  createChannelIngressError,
   createChannelIngressMonitor,
   type ChannelIngressQueue,
   type ChannelIngressMonitorDeliveryResult,
+  type ChannelIngressMonitorLifecycle,
 } from "openclaw/plugin-sdk/channel-outbound";
+import { isRecord } from "openclaw/plugin-sdk/channel-secret-basic-runtime";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
 import { getMattermostRuntime } from "../runtime.js";
@@ -16,78 +18,8 @@ import {
 
 const MATTERMOST_INGRESS_PAYLOAD_VERSION = 1;
 const MATTERMOST_INGRESS_POLL_INTERVAL_MS = 1_000;
-const MATTERMOST_INGRESS_PRUNE_INTERVAL_MS = 60 * 60 * 1_000;
-const MATTERMOST_INGRESS_COMPLETED_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
-const MATTERMOST_INGRESS_COMPLETED_MAX_ENTRIES = 20_000;
-const MATTERMOST_INGRESS_FAILED_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
-const MATTERMOST_INGRESS_FAILED_MAX_ENTRIES = 20_000;
 
-export type MattermostIngressLifecycle = {
-  abortSignal: AbortSignal;
-  onAdopted: () => void | Promise<void>;
-  onDeferred: () => void;
-  onAdoptionFinalizing: () => void;
-  onAbandoned: () => void | Promise<void>;
-};
-
-/** Fan one merged Mattermost turn's adoption lifecycle across every source claim. */
-export function buildMattermostFlushIngressLifecycle(
-  entries: ReadonlyArray<{ turnAdoptionLifecycle?: MattermostIngressLifecycle }>,
-): {
-  lifecycle: MattermostIngressLifecycle | undefined;
-  settle: () => Promise<void>;
-} {
-  const lifecycles = entries
-    .map((entry) => entry.turnAdoptionLifecycle)
-    .filter((lifecycle) => lifecycle !== undefined);
-  const [firstLifecycle] = lifecycles;
-  if (!firstLifecycle) {
-    return { lifecycle: undefined, settle: async () => {} };
-  }
-  let handedOff = false;
-  const adoptAll = async () => {
-    for (const lifecycle of lifecycles) {
-      await lifecycle.onAdopted();
-    }
-  };
-  return {
-    lifecycle: {
-      abortSignal:
-        lifecycles.length === 1
-          ? firstLifecycle.abortSignal
-          : AbortSignal.any(lifecycles.map((lifecycle) => lifecycle.abortSignal)),
-      onAdopted: async () => {
-        handedOff = true;
-        await adoptAll();
-      },
-      onDeferred: () => {
-        handedOff = true;
-        for (const lifecycle of lifecycles) {
-          lifecycle.onDeferred();
-        }
-      },
-      onAdoptionFinalizing: () => {
-        for (const lifecycle of lifecycles) {
-          lifecycle.onAdoptionFinalizing();
-        }
-      },
-      onAbandoned: async () => {
-        handedOff = true;
-        await Promise.all(
-          lifecycles.map(async (lifecycle) => {
-            await lifecycle.onAbandoned();
-          }),
-        );
-      },
-    },
-    // Gated/no-dispatch turns are terminal and must not leave source claims deferred.
-    settle: async () => {
-      if (!handedOff) {
-        await adoptAll();
-      }
-    },
-  };
-}
+export type MattermostIngressLifecycle = Omit<ChannelIngressMonitorLifecycle, "admission">;
 
 type MattermostIngressPayload = {
   version: 1;
@@ -95,28 +27,20 @@ type MattermostIngressPayload = {
   rawEvent: string;
 };
 
-type MattermostIngressDispatchResult = ChannelIngressMonitorDeliveryResult;
+export type MattermostIngressPost = MattermostPost & { user_id: string };
 
 type MattermostIngressDispatch = (
-  post: MattermostPost,
+  post: MattermostIngressPost,
   payload: MattermostEventPayload,
   lifecycle: MattermostIngressLifecycle,
-) => Promise<MattermostIngressDispatchResult | void> | MattermostIngressDispatchResult | void;
+) =>
+  | Promise<ChannelIngressMonitorDeliveryResult | void>
+  | ChannelIngressMonitorDeliveryResult
+  | void;
 
-class MattermostIngressPermanentError extends Error {
-  constructor(
-    readonly reason: "invalid-event" | "mattermost-auth",
-    message: string,
-    options?: ErrorOptions,
-  ) {
-    super(message, options);
-    this.name = "MattermostIngressPermanentError";
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+const MattermostIngressPermanentError = createChannelIngressError<
+  "invalid-event" | "mattermost-auth"
+>("MattermostIngressPermanentError", { withReason: true });
 
 function parseRawObject(raw: string, subject: string): Record<string, unknown> {
   let parsed: unknown;
@@ -158,10 +82,7 @@ function requiredString(value: unknown, field: string): string {
   );
 }
 
-function inspectMattermostIngressEvent(rawEvent: string): {
-  eventId: string;
-  laneKey: string;
-} | null {
+function inspectMattermostIngressEvent(rawEvent: string) {
   const envelope = parseRawObject(rawEvent, "Mattermost WebSocket event");
   if (envelope.event !== "posted") {
     return null;
@@ -169,10 +90,7 @@ function inspectMattermostIngressEvent(rawEvent: string): {
   const data = isRecord(envelope.data) ? envelope.data : null;
   const post = parseRawPost(data?.post);
   const eventId = requiredString(post.id, "post.id");
-  // Mattermost can carry the channel id on the post, the event data, or the
-  // broadcast envelope (the monitor dispatch honors all three). Rejecting the
-  // envelope-level shapes as permanent would drop valid posts and tear the
-  // socket down for a storage failure that never happened.
+  requiredString(post.user_id, "post.user_id");
   const broadcast = isRecord(envelope.broadcast) ? envelope.broadcast : null;
   const channelId =
     typeof post.channel_id === "string" && post.channel_id.trim()
@@ -181,36 +99,6 @@ function inspectMattermostIngressEvent(rawEvent: string): {
         ? data.channel_id.trim()
         : requiredString(broadcast?.channel_id, "channel_id");
   return { eventId, laneKey: `channel:${channelId}` };
-}
-
-function parseClaimedEvent(
-  rawEvent: string,
-  eventId: string,
-): {
-  post: MattermostPost;
-  payload: MattermostEventPayload;
-} {
-  const payload = parseMattermostEventPayload(rawEvent);
-  if (!payload || payload.event !== "posted") {
-    throw new MattermostIngressPermanentError(
-      "invalid-event",
-      `Mattermost ingress row ${eventId} is not a posted event.`,
-    );
-  }
-  const post = parseMattermostPost(payload.data?.post);
-  // Channel id may live on the post, the event data, or the broadcast — the
-  // durable inspector accepted all three, so the claim-side check must too.
-  const claimedChannelId =
-    post?.channel_id?.trim() ||
-    payload.data?.channel_id?.trim() ||
-    payload.broadcast?.channel_id?.trim();
-  if (!post || post.id !== eventId || !claimedChannelId) {
-    throw new MattermostIngressPermanentError(
-      "invalid-event",
-      `Mattermost ingress row ${eventId} has invalid post identity.`,
-    );
-  }
-  return { post, payload };
 }
 
 function resolveMattermostIngressNonRetryableFailure(error: unknown) {
@@ -223,12 +111,6 @@ function resolveMattermostIngressNonRetryableFailure(error: unknown) {
     : null;
 }
 
-type MattermostIngressMonitor = {
-  receive: (rawEvent: string) => Promise<void>;
-  stop: () => Promise<void>;
-  waitForIdle: () => Promise<void>;
-};
-
 export function createMattermostIngressMonitor(options: {
   accountId: string;
   queue?: ChannelIngressQueue<MattermostIngressPayload>;
@@ -237,7 +119,7 @@ export function createMattermostIngressMonitor(options: {
   pollIntervalMs?: number;
   adoptionStallTimeoutMs?: number;
   abortSignal?: AbortSignal;
-}): MattermostIngressMonitor {
+}) {
   const monitor = createChannelIngressMonitor<
     string,
     Omit<MattermostIngressPayload, "version">,
@@ -249,7 +131,7 @@ export function createMattermostIngressMonitor(options: {
         getMattermostRuntime().state.openChannelIngressQueue<MattermostIngressPayload>({
           accountId: options.accountId,
         })),
-    inspect: (rawEvent) => inspectMattermostIngressEvent(rawEvent),
+    inspect: inspectMattermostIngressEvent,
     payload: {
       version: MATTERMOST_INGRESS_PAYLOAD_VERSION,
       serialize: (rawEvent, { receivedAt }) => ({ receivedAt, rawEvent }),
@@ -268,24 +150,33 @@ export function createMattermostIngressMonitor(options: {
         ),
     },
     deliver: async (rawEvent, lifecycle, claim) => {
-      const { post, payload } = parseClaimedEvent(rawEvent, claim.id);
-      return await options.dispatch(post, payload, lifecycle);
+      const payload = parseMattermostEventPayload(rawEvent);
+      if (!payload || payload.event !== "posted") {
+        throw new MattermostIngressPermanentError(
+          "invalid-event",
+          `Mattermost ingress row ${claim.id} is not a posted event.`,
+        );
+      }
+      const post = parseMattermostPost(payload.data?.post);
+      const claimedChannelId =
+        post?.channel_id?.trim() ||
+        payload.data?.channel_id?.trim() ||
+        payload.broadcast?.channel_id?.trim();
+      const senderId = post?.user_id?.trim();
+      if (!post || post.id !== claim.id || !senderId || !claimedChannelId) {
+        throw new MattermostIngressPermanentError(
+          "invalid-event",
+          `Mattermost ingress row ${claim.id} has invalid post identity.`,
+        );
+      }
+      return await options.dispatch({ ...post, user_id: senderId }, payload, lifecycle);
     },
     pollIntervalMs: options.pollIntervalMs ?? MATTERMOST_INGRESS_POLL_INTERVAL_MS,
-    // Preserve Mattermost's existing one-drain-at-a-time delivery cycle.
-    waitForDeliveryIdleBeforeRepump: true,
-    retention: {
-      pruneIntervalMs: MATTERMOST_INGRESS_PRUNE_INTERVAL_MS,
-      completedTtlMs: MATTERMOST_INGRESS_COMPLETED_TTL_MS,
-      completedMaxEntries: MATTERMOST_INGRESS_COMPLETED_MAX_ENTRIES,
-      failedTtlMs: MATTERMOST_INGRESS_FAILED_TTL_MS,
-      failedMaxEntries: MATTERMOST_INGRESS_FAILED_MAX_ENTRIES,
-    },
+    retention: "standard",
     drain: {
+      deferredLaneOccupancy: "release",
       resolveNonRetryableFailure: resolveMattermostIngressNonRetryableFailure,
-      ...(options.adoptionStallTimeoutMs === undefined
-        ? {}
-        : { adoptionStallTimeoutMs: options.adoptionStallTimeoutMs }),
+      adoptionStallTimeoutMs: options.adoptionStallTimeoutMs,
       onLog: (message) => options.runtime.log?.(`mattermost ${message}`),
     },
     ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
@@ -296,7 +187,19 @@ export function createMattermostIngressMonitor(options: {
   monitor.start();
 
   return {
-    receive: (rawEvent) => monitor.admit(rawEvent).then(() => undefined),
+    receive: async (rawEvent: string) => {
+      try {
+        await monitor.admit(rawEvent);
+      } catch (error) {
+        if (
+          !(error instanceof MattermostIngressPermanentError) ||
+          error.reason !== "invalid-event"
+        ) {
+          throw error;
+        }
+        options.runtime.error?.(`mattermost ingress rejected invalid event: ${error.message}`);
+      }
+    },
     stop: monitor.stop,
     waitForIdle: monitor.waitForIdle,
   };

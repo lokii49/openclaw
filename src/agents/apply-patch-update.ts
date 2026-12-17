@@ -1,101 +1,178 @@
-/**
- * Update-hunk application for the apply_patch parser.
- * Locates expected old lines with tolerant matching, applies chunks in order,
- * and returns normalized file contents with a trailing newline.
- */
-import fs from "node:fs/promises";
 import { formatErrorMessage } from "../infra/errors.js";
+import { getCandidateHint } from "./sessions/tools/edit-diff.js";
+import { ToolInputError } from "./tool-input-error.js";
 
 const DASH_PUNCTUATION = /[\u2010-\u2015\u2212]/g;
 const SINGLE_QUOTE_PUNCTUATION = /[\u2018-\u201B]/g;
 const DOUBLE_QUOTE_PUNCTUATION = /[\u201C-\u201F]/g;
-const SPACE_PUNCTUATION = /[\u00A0\u2002-\u200A\u202F\u205F\u3000]/g;
+const SPACE_PUNCTUATION = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
-type UpdateFileChunk = {
+export type UpdateFileChunk = {
   changeContext?: string;
   oldLines: string[];
   newLines: string[];
+  contextOldIndexes: Array<number | undefined>;
   isEndOfFile: boolean;
 };
 
-async function defaultReadFile(filePath: string): Promise<string> {
-  return fs.readFile(filePath, "utf8");
-}
+type LineEnding = "\r\n" | "\r" | "\n" | "";
 
-/** Apply parsed update chunks to one file and return the new file contents. */
+type SourceLine = {
+  text: string;
+  ending: LineEnding;
+};
+
+type SourceFile = {
+  bom: string;
+  lines: SourceLine[];
+  preferredEnding: Exclude<LineEnding, "">;
+  missingFinalEnding: boolean;
+};
+
+type Replacement = [number, number, SourceLine[]];
+
 export async function applyUpdateHunk(
   filePath: string,
   chunks: UpdateFileChunk[],
-  options?: { readFile?: (filePath: string) => Promise<string> },
+  options: { readFile: (filePath: string) => Promise<string>; staged?: boolean },
 ): Promise<string> {
-  const reader = options?.readFile ?? defaultReadFile;
-  const originalContents = await reader(filePath).catch((err: unknown) => {
+  const originalContents = await options.readFile(filePath).catch((err: unknown) => {
     throw new Error(`Failed to read file to update ${filePath}: ${formatErrorMessage(err)}`);
   });
 
-  const originalLines = originalContents.split("\n");
-  if (originalLines.length > 0 && originalLines[originalLines.length - 1] === "") {
-    originalLines.pop();
-  }
-
-  const replacements = computeReplacements(originalLines, filePath, chunks);
-  let newLines = applyReplacements(originalLines, replacements);
-  if (newLines.length === 0 || newLines[newLines.length - 1] !== "") {
-    newLines = [...newLines, ""];
-  }
-  return newLines.join("\n");
+  const source = parseSourceFile(originalContents);
+  const replacements = computeReplacements(source, filePath, chunks, options.staged !== true);
+  const newLines = applyReplacements(source.lines, replacements);
+  ensureInteriorEndings(newLines, source.preferredEnding);
+  return source.bom + newLines.map((line) => line.text + line.ending).join("");
 }
 
 function computeReplacements(
-  originalLines: string[],
+  source: SourceFile,
   filePath: string,
   chunks: UpdateFileChunk[],
-): Array<[number, number, string[]]> {
-  const replacements: Array<[number, number, string[]]> = [];
+  detectApplied: boolean,
+): Replacement[] {
+  const originalLines = source.lines.map((line) => line.text);
+  const replacements: Replacement[] = [];
   let lineIndex = 0;
 
   for (const chunk of chunks) {
     if (chunk.changeContext) {
-      const ctxIndex = seekSequence(originalLines, [chunk.changeContext], lineIndex, false);
-      if (ctxIndex === null) {
-        throw new Error(`Failed to find context '${chunk.changeContext}' in ${filePath}`);
+      const contextSearch = seekSequence(originalLines, [chunk.changeContext], lineIndex, false);
+      if (contextSearch.kind === "ambiguous") {
+        throw new ToolInputError(
+          `Found ${contextSearch.occurrences} occurrences of context '${chunk.changeContext}' in ${filePath} ${describeLines(contextSearch)}. The context must be unique; use a more specific @@ context line.`,
+        );
       }
-      lineIndex = ctxIndex + 1;
+      if (contextSearch.kind === "missing") {
+        throw new ToolInputError(`Failed to find context '${chunk.changeContext}' in ${filePath}`);
+      }
+      lineIndex = contextSearch.index + 1;
     }
 
     if (chunk.oldLines.length === 0) {
       const insertionIndex =
-        chunk.changeContext && !chunk.isEndOfFile
-          ? lineIndex
-          : originalLines.length > 0 && originalLines[originalLines.length - 1] === ""
-            ? originalLines.length - 1
-            : originalLines.length;
-      replacements.push([insertionIndex, 0, chunk.newLines]);
+        chunk.changeContext && !chunk.isEndOfFile ? lineIndex : source.lines.length;
+      const insertedLines = buildChangedLines({
+        sourceLines: source.lines,
+        startIndex: insertionIndex,
+        oldCount: 0,
+        newLines: chunk.newLines,
+        preferredEnding: source.preferredEnding,
+      });
+      const finalInsertedLine = insertedLines.at(-1);
+      if (
+        source.missingFinalEnding &&
+        insertionIndex === source.lines.length &&
+        finalInsertedLine
+      ) {
+        finalInsertedLine.ending = "";
+      }
+      replacements.push([insertionIndex, 0, insertedLines]);
       lineIndex = insertionIndex;
       continue;
     }
 
     let pattern = chunk.oldLines;
     let newSlice = chunk.newLines;
-    let found = seekSequence(originalLines, pattern, lineIndex, chunk.isEndOfFile);
+    let search = seekSequence(originalLines, pattern, lineIndex, chunk.isEndOfFile);
 
-    if (found === null && pattern[pattern.length - 1] === "") {
-      // Parsed hunks may carry an EOF sentinel as a blank trailing line. Retry
-      // without it so equivalent file contents still match.
+    if (search.kind === "missing" && pattern.length > 1 && pattern.at(-1) === "") {
       pattern = pattern.slice(0, -1);
       if (newSlice.length > 0 && newSlice[newSlice.length - 1] === "") {
         newSlice = newSlice.slice(0, -1);
       }
-      found = seekSequence(originalLines, pattern, lineIndex, chunk.isEndOfFile);
+      search = seekSequence(originalLines, pattern, lineIndex, chunk.isEndOfFile);
     }
 
-    if (found === null) {
-      throw new Error(
-        `Failed to find expected lines in ${filePath}:\n${chunk.oldLines.join("\n")}`,
+    if (search.kind === "ambiguous") {
+      throw new ToolInputError(
+        `Found ${search.occurrences} occurrences of these lines in ${filePath} ${describeLines(search)}. The lines must be unique; include more surrounding lines in the hunk or add an @@ context line:\n${chunk.oldLines.join("\n")}`,
       );
     }
+    if (search.kind === "missing") {
+      const applied =
+        detectApplied && chunk.contextOldIndexes.slice(0, newSlice.length).includes(undefined)
+          ? seekSequence(originalLines, newSlice, lineIndex, chunk.isEndOfFile, true)
+          : undefined;
+      const hintStart = chunk.isEndOfFile
+        ? Math.max(lineIndex, originalLines.length - pattern.length, 0)
+        : lineIndex;
+      const hint =
+        applied?.kind === "found"
+          ? `\nThe hunk's new lines already appear at line ${applied.index + 1}; this hunk may already be applied.`
+          : getCandidateHint(
+              originalLines.slice(hintStart).join("\n"),
+              chunk.oldLines.join("\n"),
+              hintStart + 1,
+            );
+      throw new ToolInputError(
+        `Failed to find expected lines in ${filePath}:\n${chunk.oldLines.join("\n")}${hint}`,
+      );
+    }
+    const found = search.index;
 
-    replacements.push([found, pattern.length, newSlice]);
+    const oldCount = pattern.length;
+    const contextOldIndexes = chunk.contextOldIndexes;
+    const replacementLines: SourceLine[] = [];
+    let oldStart = 0;
+    let newStart = 0;
+
+    for (const [newContext, oldContext] of contextOldIndexes.entries()) {
+      if (
+        oldContext === undefined ||
+        oldContext >= pattern.length ||
+        newContext >= newSlice.length
+      ) {
+        continue;
+      }
+      appendLines(
+        replacementLines,
+        buildChangedLines({
+          sourceLines: source.lines,
+          startIndex: found + oldStart,
+          oldCount: oldContext - oldStart,
+          newLines: newSlice.slice(newStart, newContext),
+          preferredEnding: source.preferredEnding,
+        }),
+      );
+      replacementLines.push(source.lines[found + oldContext]!);
+      oldStart = oldContext + 1;
+      newStart = newContext + 1;
+    }
+
+    appendLines(
+      replacementLines,
+      buildChangedLines({
+        sourceLines: source.lines,
+        startIndex: found + oldStart,
+        oldCount: pattern.length - oldStart,
+        newLines: newSlice.slice(newStart),
+        preferredEnding: source.preferredEnding,
+      }),
+    );
+    replacements.push([found, oldCount, replacementLines]);
     lineIndex = found + pattern.length;
   }
 
@@ -103,24 +180,89 @@ function computeReplacements(
   return replacements;
 }
 
-function applyReplacements(
-  lines: string[],
-  replacements: Array<[number, number, string[]]>,
-): string[] {
-  const result = [...lines];
-  // Apply from the end of the file backward so earlier replacement indexes stay
-  // stable while later replacements mutate the array.
-  for (const [startIndex, oldLen, newLines] of [...replacements].toReversed()) {
-    for (let i = 0; i < oldLen; i += 1) {
-      if (startIndex < result.length) {
-        result.splice(startIndex, 1);
-      }
+function appendLines(target: SourceLine[], items: SourceLine[]) {
+  for (const item of items) {
+    target.push(item);
+  }
+}
+
+function buildChangedLines(params: {
+  sourceLines: SourceLine[];
+  startIndex: number;
+  oldCount: number;
+  newLines: string[];
+  preferredEnding: Exclude<LineEnding, "">;
+}): SourceLine[] {
+  const { sourceLines, startIndex, oldCount, newLines, preferredEnding } = params;
+  const replacedLines = sourceLines.slice(startIndex, startIndex + oldCount);
+  const nearbyEnding =
+    replacedLines.find((line) => line.ending)?.ending ||
+    sourceLines.at(startIndex)?.ending ||
+    sourceLines.at(startIndex - 1)?.ending ||
+    preferredEnding;
+  return newLines.map((text, index) => {
+    let ending: LineEnding = nearbyEnding;
+    if (replacedLines.length === newLines.length) {
+      ending = replacedLines.at(index)?.ending ?? nearbyEnding;
+    } else if (index === newLines.length - 1 && replacedLines.length > 0) {
+      ending = replacedLines.at(-1)?.ending ?? nearbyEnding;
+    } else if (index < replacedLines.length - 1) {
+      ending = replacedLines.at(index)?.ending ?? nearbyEnding;
     }
-    for (const [i, line] of newLines.entries()) {
-      result.splice(startIndex + i, 0, line);
-    }
+    return { text, ending };
+  });
+}
+
+function applyReplacements(lines: SourceLine[], replacements: Replacement[]): SourceLine[] {
+  let result = lines;
+  for (const [startIndex, oldLen, newLines] of replacements.toReversed()) {
+    result = result.slice(0, startIndex).concat(newLines, result.slice(startIndex + oldLen));
   }
   return result;
+}
+
+function parseSourceFile(contents: string): SourceFile {
+  const bom = contents.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const text = bom ? contents.slice(1) : contents;
+  const rawLines = text.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+/g) ?? [];
+  const lines = rawLines.map(splitLineEnding);
+  const preferredEnding = lines.find((line) => line.ending)?.ending || "\n";
+  return {
+    bom,
+    lines,
+    preferredEnding,
+    missingFinalEnding: lines.length > 0 && lines.at(-1)?.ending === "",
+  };
+}
+
+function splitLineEnding(line: string): SourceLine {
+  for (const ending of ["\r\n", "\r", "\n"] as const) {
+    if (line.endsWith(ending)) {
+      return { text: line.slice(0, -ending.length), ending };
+    }
+  }
+  return { text: line, ending: "" };
+}
+
+function ensureInteriorEndings(
+  lines: SourceLine[],
+  preferredEnding: Exclude<LineEnding, "">,
+): void {
+  for (const line of lines.slice(0, -1)) {
+    line.ending ||= preferredEnding;
+  }
+}
+
+type SequenceSearch =
+  | { kind: "found"; index: number }
+  | { kind: "ambiguous"; occurrences: number; sample: number[] }
+  | { kind: "missing" };
+
+const AMBIGUOUS_SAMPLE_LIMIT = 10;
+
+function describeLines(search: { occurrences: number; sample: number[] }): string {
+  const shown = search.sample.map((index) => index + 1).join(", ");
+  return `at lines ${shown}${search.occurrences > search.sample.length ? ", ..." : ""}`;
 }
 
 function seekSequence(
@@ -128,38 +270,44 @@ function seekSequence(
   pattern: string[],
   start: number,
   eof: boolean,
-): number | null {
-  if (pattern.length === 0) {
-    return start;
-  }
-  if (pattern.length > lines.length) {
-    return null;
+  exact = false,
+): SequenceSearch {
+  if (pattern.length === 0 || pattern.length > lines.length) {
+    return { kind: "missing" };
   }
 
   const maxStart = lines.length - pattern.length;
-  const searchStart = eof && lines.length >= pattern.length ? maxStart : start;
+  const searchStart = eof ? Math.max(start, maxStart) : start;
   if (searchStart > maxStart) {
-    return null;
+    return { kind: "missing" };
   }
 
-  // Fall back through increasingly tolerant comparisons. This preserves normal
-  // exact matching while accepting whitespace/punctuation differences common in
-  // generated patch text.
   const normalizers = [
     (value: string) => value,
     (value: string) => value.trimEnd(),
     (value: string) => value.trim(),
     (value: string) => normalizePunctuation(value.trim()),
   ];
-  for (const normalize of normalizers) {
+  for (const normalize of exact ? normalizers.slice(0, 1) : normalizers) {
+    const sample: number[] = [];
+    let occurrences = 0;
     for (let i = searchStart; i <= maxStart; i += 1) {
       if (linesMatch(lines, pattern, i, normalize)) {
-        return i;
+        occurrences += 1;
+        if (sample.length < AMBIGUOUS_SAMPLE_LIMIT) {
+          sample.push(i);
+        }
       }
+    }
+    if (occurrences === 1) {
+      return { kind: "found", index: sample[0]! };
+    }
+    if (occurrences > 1) {
+      return { kind: "ambiguous", occurrences, sample };
     }
   }
 
-  return null;
+  return { kind: "missing" };
 }
 
 function linesMatch(

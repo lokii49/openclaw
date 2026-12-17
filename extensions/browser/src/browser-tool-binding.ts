@@ -1,3 +1,5 @@
+import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+
 type BrowserTabToolBinding = {
   kind: "tab";
   tabId: number;
@@ -7,65 +9,43 @@ type BrowserTabToolBinding = {
   targetId: string;
 };
 
-type BindingResult = { ok: true; binding: BrowserTabToolBinding } | { ok: false; error: string };
-
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-/** Validate the plugin-owned run binding before any browser route is resolved. */
-export function parseBrowserTabToolBinding(value: unknown): BindingResult {
+export function parseBrowserTabToolBinding(value: unknown): BrowserTabToolBinding {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return { ok: false, error: "browser tool binding must be an object" };
+    throw new Error("invalid browser run binding: browser tool binding must be an object");
   }
   const record = value as Record<string, unknown>;
   const target = record.target === "host" || record.target === "node" ? record.target : undefined;
-  const node = nonEmptyString(record.node);
-  const profile = nonEmptyString(record.profile);
-  const targetId = nonEmptyString(record.targetId);
+  const node = normalizeOptionalString(record.node);
+  const profile = normalizeOptionalString(record.profile);
+  const targetId = normalizeOptionalString(record.targetId);
   if (record.kind !== "tab") {
-    return { ok: false, error: 'browser tool binding kind must be "tab"' };
+    throw new Error('invalid browser run binding: browser tool binding kind must be "tab"');
   }
   if (!Number.isSafeInteger(record.tabId) || Number(record.tabId) < 0) {
-    return { ok: false, error: "browser tool binding tabId must be a non-negative integer" };
+    throw new Error(
+      "invalid browser run binding: browser tool binding tabId must be a non-negative integer",
+    );
   }
   if (!target || !profile || !targetId || (target === "node" && !node)) {
-    return { ok: false, error: "browser tool binding requires target, profile, and targetId" };
+    throw new Error(
+      "invalid browser run binding: browser tool binding requires target, profile, and targetId",
+    );
   }
   if (target === "host" && node) {
-    return { ok: false, error: "browser host binding cannot include node" };
+    throw new Error("invalid browser run binding: browser host binding cannot include node");
   }
   return {
-    ok: true,
-    binding: {
-      kind: "tab",
-      tabId: Number(record.tabId),
-      target,
-      ...(node ? { node } : {}),
-      profile,
-      targetId,
-    },
+    kind: "tab",
+    tabId: Number(record.tabId),
+    target,
+    ...(node ? { node } : {}),
+    profile,
+    targetId,
   };
 }
 
-const TAB_BOUND_ACTIONS = new Set([
-  "act",
-  "close",
-  "console",
-  "dialog",
-  "download",
-  "focus",
-  "navigate",
-  "pdf",
-  "screenshot",
-  "snapshot",
-  "tabs",
-  "upload",
-  "waitfordownload",
-]);
-
 function bindTargetId(record: Record<string, unknown>, targetId: string): Record<string, unknown> {
-  const requestedTargetId = nonEmptyString(record.targetId);
+  const requestedTargetId = normalizeOptionalString(record.targetId);
   if (requestedTargetId && requestedTargetId !== targetId) {
     throw new Error("browser action cannot override its run-bound tab target");
   }
@@ -79,26 +59,19 @@ function bindTargetId(record: Record<string, unknown>, targetId: string): Record
   return { ...record, targetId, ...(actions ? { actions } : {}) };
 }
 
-/** Pin model-supplied browser arguments to the trusted tab route for this run. */
 export function applyBrowserTabToolBinding(
   input: Record<string, unknown>,
   binding: BrowserTabToolBinding,
 ): Record<string, unknown> {
-  const action = nonEmptyString(input.action);
-  if (!action || !TAB_BOUND_ACTIONS.has(action)) {
-    throw new Error(`browser action ${JSON.stringify(action)} is unavailable in a tab-bound run`);
-  }
-  const requestedTarget = nonEmptyString(input.target);
-  const requestedNode = nonEmptyString(input.node);
-  const requestedProfile = nonEmptyString(input.profile);
-  if (requestedTarget && requestedTarget !== binding.target) {
-    throw new Error("browser action cannot override its run-bound target");
-  }
-  if (requestedNode && requestedNode !== binding.node) {
-    throw new Error("browser action cannot override its run-bound node");
-  }
-  if (requestedProfile && requestedProfile !== binding.profile) {
-    throw new Error("browser action cannot override its run-bound profile");
+  const requested = {
+    target: normalizeOptionalString(input.target),
+    node: normalizeOptionalString(input.node),
+    profile: normalizeOptionalString(input.profile),
+  };
+  for (const field of ["target", "node", "profile"] as const) {
+    if (requested[field] && requested[field] !== binding[field]) {
+      throw new Error(`browser action cannot override its run-bound ${field}`);
+    }
   }
   const bound = bindTargetId(input, binding.targetId);
   const request =

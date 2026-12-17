@@ -1,40 +1,37 @@
-// Signal plugin module implements send behavior.
+import type { MediaPlaceholderTextFact } from "openclaw/plugin-sdk/channel-inbound";
 import {
   createMessageReceiptFromOutboundResults,
   type MessageReceipt,
-  type MessageReceiptPartKind,
-  type MessageReceiptSourceResult,
 } from "openclaw/plugin-sdk/channel-outbound";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { resolveMarkdownTableMode } from "openclaw/plugin-sdk/markdown-table-runtime";
-import { kindFromMime } from "openclaw/plugin-sdk/media-runtime";
-import { resolveOutboundAttachmentFromUrl } from "openclaw/plugin-sdk/media-runtime";
+import {
+  kindFromMime,
+  type OutboundMediaAccess,
+  resolveOutboundAttachmentFromUrl,
+} from "openclaw/plugin-sdk/media-runtime";
 import { requireRuntimeConfig } from "openclaw/plugin-sdk/plugin-config-runtime";
 import {
+  asPositiveSafeInteger,
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalString,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { resolveSignalAccount } from "./accounts.js";
-import {
-  appendSignalApprovalReactionHintForOutboundMessage,
-  registerSignalApprovalReactionTargetForOutboundMessage,
-} from "./approval-reactions.js";
-import { signalRpcRequest } from "./client-adapter.js";
+import { signalRpcRequest, type SignalTransportKind } from "./client-adapter.js";
 import { markdownToSignalText, type SignalTextStyleRange } from "./format.js";
 import { normalizeSignalMessagingTarget } from "./normalize.js";
+import { isSignalQuoteMetadataRejection } from "./quote-rejection.js";
 import { registerSignalReplyContext } from "./reply-authors.js";
 import { resolveSignalRpcContext } from "./rpc-context.js";
 
 export type SignalSendOpts = {
   cfg: OpenClawConfig;
   baseUrl?: string;
+  transportKind?: SignalTransportKind;
   account?: string;
   accountId?: string;
   mediaUrl?: string;
-  mediaAccess?: {
-    localRoots?: readonly string[];
-    readFile?: (filePath: string) => Promise<Buffer>;
-  };
+  mediaAccess?: OutboundMediaAccess;
   mediaLocalRoots?: readonly string[];
   mediaReadFile?: (filePath: string) => Promise<Buffer>;
   maxBytes?: number;
@@ -44,6 +41,7 @@ export type SignalSendOpts = {
   replyToId?: string | null;
   replyToAuthor?: string | null;
   replyToBody?: string | null;
+  assertDirectAdapterHandoff?: () => void;
 };
 
 export type SignalSendResult = {
@@ -54,7 +52,7 @@ export type SignalSendResult = {
 
 export type SignalRpcOpts = Pick<
   SignalSendOpts,
-  "cfg" | "baseUrl" | "account" | "accountId" | "timeoutMs"
+  "cfg" | "baseUrl" | "transportKind" | "account" | "accountId" | "timeoutMs"
 >;
 
 export type SignalReceiptType = "read" | "viewed";
@@ -64,15 +62,48 @@ type SignalTarget =
   | { type: "group"; groupId: string }
   | { type: "username"; username: string };
 
-async function resolveSignalRpcAccountInfo(opts: SignalRpcOpts) {
-  if (opts.baseUrl?.trim() && opts.account?.trim()) {
-    return undefined;
+type SignalSendRpcResult = {
+  timestamp?: number;
+  results?: unknown;
+};
+
+function assertSignalRecipientDelivery(
+  result: SignalSendRpcResult | undefined,
+  target: SignalTarget,
+): void {
+  if (!Array.isArray(result?.results)) {
+    return;
   }
-  if (!opts.cfg) {
-    throw new Error(
-      "Signal RPC account resolution requires a resolved runtime config. Load and resolve config at the command or gateway boundary, then pass cfg through the runtime path.",
-    );
+  const failures: string[] = [];
+  let hasSuccessfulRecipient = false;
+  for (const entry of result.results) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    const record = entry as Record<string, unknown>;
+    const type = normalizeOptionalString(record.type);
+    if ((type && normalizeLowercaseStringOrEmpty(type) !== "success") || record.success === false) {
+      failures.push(
+        type ??
+          normalizeOptionalString(record.error) ??
+          normalizeOptionalString(record.message) ??
+          "recipient delivery failed",
+      );
+      continue;
+    }
+    if (normalizeLowercaseStringOrEmpty(type) === "success" || record.success === true) {
+      hasSuccessfulRecipient = true;
+    }
   }
+  if (failures.length === 0 || (target.type === "group" && hasSuccessfulRecipient)) {
+    return;
+  }
+  throw new Error(
+    `Signal send failed for ${failures.length} recipient${failures.length === 1 ? "" : "s"}: ${[...new Set(failures)].join(", ")}`,
+  );
+}
+
+function resolveSignalRpcAccountInfo(opts: SignalRpcOpts) {
   const cfg = requireRuntimeConfig(opts.cfg, "Signal RPC account resolution");
   return resolveSignalAccount({
     cfg,
@@ -85,150 +116,30 @@ function parseTarget(raw: string): SignalTarget {
   if (!value) {
     throw new Error("Signal recipient is required");
   }
-  const normalized = normalizeLowercaseStringOrEmpty(value);
-  if (normalized.startsWith("group:")) {
-    return { type: "group", groupId: value.slice("group:".length).trim() };
+  if (value.startsWith("group:")) {
+    return { type: "group", groupId: value.slice("group:".length) };
   }
-  if (normalized.startsWith("username:")) {
+  if (value.startsWith("username:")) {
     return {
       type: "username",
-      username: value.slice("username:".length).trim(),
+      username: value.slice("username:".length),
     };
   }
   return { type: "recipient", recipient: value };
 }
 
-type SignalTargetParams = {
-  recipient?: string[];
-  groupId?: string;
-  username?: string[];
-};
-
-type SignalTargetAllowlist = {
-  recipient?: boolean;
-  group?: boolean;
-  username?: boolean;
-};
-
-function buildTargetParams(
-  target: SignalTarget,
-  allow: SignalTargetAllowlist,
-): SignalTargetParams | null {
+function buildTargetParams(target: SignalTarget) {
   if (target.type === "recipient") {
-    if (!allow.recipient) {
-      return null;
-    }
     return { recipient: [target.recipient] };
   }
   if (target.type === "group") {
-    if (!allow.group) {
-      return null;
-    }
     return { groupId: target.groupId };
   }
-  if (target.type === "username") {
-    if (!allow.username) {
-      return null;
-    }
-    return { username: [target.username] };
-  }
-  return null;
+  return { username: [target.username] };
 }
 
-function createSignalSendReceipt(params: {
-  messageId: string;
-  timestamp?: number;
-  target: SignalTarget;
-  kind: MessageReceiptPartKind;
-  replyToId?: string;
-  nativeReplyStatus?: "sent" | "fallback";
-}): MessageReceipt {
-  const messageId = params.messageId.trim();
-  const results: MessageReceiptSourceResult[] =
-    messageId && messageId !== "unknown"
-      ? [
-          {
-            channel: "signal",
-            messageId,
-            meta: {
-              targetType: params.target.type,
-              ...(params.replyToId
-                ? {
-                    replyToId: params.replyToId,
-                    nativeReplyStatus: params.nativeReplyStatus ?? "sent",
-                  }
-                : {}),
-            },
-          },
-        ]
-      : [];
-  if (results[0]) {
-    if (params.timestamp != null) {
-      results[0].timestamp = params.timestamp;
-    }
-    if (params.target.type === "group") {
-      results[0].chatId = params.target.groupId;
-    } else if (params.target.type === "recipient") {
-      results[0].toJid = params.target.recipient;
-    } else {
-      results[0].toJid = params.target.username;
-    }
-  }
-  return createMessageReceiptFromOutboundResults({
-    results,
-    kind: params.kind,
-    ...(params.replyToId ? { replyToId: params.replyToId } : {}),
-  });
-}
-
-function parseSignalReplyTimestamp(raw: string | null | undefined): number | undefined {
-  const value = normalizeOptionalString(raw);
-  if (!value || !/^\d+$/.test(value)) {
-    return undefined;
-  }
-  const timestamp = Number(value);
-  if (!Number.isSafeInteger(timestamp) || timestamp <= 0) {
-    return undefined;
-  }
-  return timestamp;
-}
-
-function resolveSignalQuoteParams(opts: SignalSendOpts):
-  | {
-      replyToId: string;
-      params: Record<string, unknown>;
-    }
-  | undefined {
-  const timestamp = parseSignalReplyTimestamp(opts.replyToId);
-  const author = normalizeOptionalString(opts.replyToAuthor);
-  if (timestamp === undefined || !author) {
-    return undefined;
-  }
-  return {
-    replyToId: String(timestamp),
-    params: {
-      quoteTimestamp: timestamp,
-      quoteAuthor: author,
-      quoteMessage: opts.replyToBody ?? "",
-    },
-  };
-}
-
-function isSignalQuoteMetadataRejection(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  const normalized = normalizeLowercaseStringOrEmpty(message);
-  if (!normalized.includes("quote")) {
-    return false;
-  }
-  return (
-    normalized.includes("reject") ||
-    normalized.includes("invalid") ||
-    normalized.includes("unrecognized") ||
-    normalized.includes("unsupported") ||
-    normalized.includes("not found") ||
-    normalized.includes("no such") ||
-    normalized.includes("unknown")
-  );
+function resolveSignalMediaSendTimeoutMs(maxBytes: number): number {
+  return 30_000 + Math.ceil(maxBytes / (256 * 1024)) * 1000;
 }
 
 export async function sendMessageSignal(
@@ -237,7 +148,6 @@ export async function sendMessageSignal(
   opts: SignalSendOpts,
 ): Promise<SignalSendResult> {
   const cfg = requireRuntimeConfig(opts.cfg, "Signal send");
-  const apiMode = cfg.channels?.signal?.apiMode;
   const accountInfo = resolveSignalAccount({
     cfg,
     accountId: opts.accountId,
@@ -246,30 +156,13 @@ export async function sendMessageSignal(
   const target = parseTarget(to);
   const targetAuthor = normalizeOptionalString(account);
   const targetAuthorUuid = normalizeOptionalString(accountInfo.config.accountUuid);
-  const outboundText = appendSignalApprovalReactionHintForOutboundMessage({
-    cfg,
-    accountId: accountInfo.accountId,
-    to,
-    text: text ?? "",
-    targetAuthor,
-    targetAuthorUuid,
-  });
-  let message = outboundText;
-  let messageFromPlaceholder = false;
+  let message = text;
+  let outboundMedia: MediaPlaceholderTextFact | undefined;
   let textStyles: SignalTextStyleRange[] = [];
   const textMode = opts.textMode ?? "markdown";
-  const maxBytes = (() => {
-    if (typeof opts.maxBytes === "number") {
-      return opts.maxBytes;
-    }
-    if (typeof accountInfo.config.mediaMaxMb === "number") {
-      return accountInfo.config.mediaMaxMb * 1024 * 1024;
-    }
-    if (typeof cfg.agents?.defaults?.mediaMaxMb === "number") {
-      return cfg.agents.defaults.mediaMaxMb * 1024 * 1024;
-    }
-    return 8 * 1024 * 1024;
-  })();
+  const maxBytes =
+    opts.maxBytes ??
+    (accountInfo.config.mediaMaxMb ?? cfg.agents?.defaults?.mediaMaxMb ?? 8) * 1024 * 1024;
 
   let attachments: string[] | undefined;
   if (opts.mediaUrl?.trim()) {
@@ -279,15 +172,13 @@ export async function sendMessageSignal(
       readFile: opts.mediaReadFile,
     });
     attachments = [resolved.path];
-    const kind = kindFromMime(resolved.contentType ?? undefined);
-    if (!message && kind) {
-      // Avoid sending an empty body when only attachments exist.
-      message = kind === "image" ? "<media:image>" : `<media:${kind}>`;
-      messageFromPlaceholder = true;
-    }
+    outboundMedia = {
+      contentType: resolved.contentType,
+      kind: kindFromMime(resolved.contentType ?? undefined) ?? "unknown",
+    };
   }
 
-  if (message.trim() && !messageFromPlaceholder) {
+  if (message.trim()) {
     if (textMode === "plain") {
       textStyles = opts.textStyles ?? [];
     } else {
@@ -319,43 +210,51 @@ export async function sendMessageSignal(
     params.attachments = attachments;
   }
 
-  const targetParams = buildTargetParams(target, {
-    recipient: true,
-    group: true,
-    username: true,
-  });
-  if (!targetParams) {
-    throw new Error("Signal recipient is required");
-  }
-  Object.assign(params, targetParams);
+  Object.assign(params, buildTargetParams(target));
 
-  const quote = resolveSignalQuoteParams(opts);
+  const rawReplyToId = normalizeOptionalString(opts.replyToId);
+  const quoteTimestamp =
+    rawReplyToId && /^\d+$/.test(rawReplyToId)
+      ? asPositiveSafeInteger(Number(rawReplyToId))
+      : undefined;
+  const quoteAuthor = normalizeOptionalString(opts.replyToAuthor);
+  const quote =
+    quoteTimestamp !== undefined && quoteAuthor
+      ? {
+          replyToId: String(quoteTimestamp),
+          params: {
+            quoteTimestamp,
+            quoteAuthor,
+            quoteMessage: opts.replyToBody ?? "",
+          },
+        }
+      : undefined;
   const sendOpts = {
     baseUrl,
-    timeoutMs: opts.timeoutMs,
-    apiMode,
+    timeoutMs:
+      opts.timeoutMs ??
+      (attachments?.length ? resolveSignalMediaSendTimeoutMs(maxBytes) : undefined),
+    transportKind: opts.transportKind ?? accountInfo.transport.kind,
     maxAttachmentBytes: maxBytes,
+    assertDirectAdapterHandoff: opts.assertDirectAdapterHandoff,
   };
   let nativeReplyStatus: "sent" | "fallback" | undefined;
-  let result: { timestamp?: number } | undefined;
-  if (quote) {
-    try {
-      result = await signalRpcRequest<{ timestamp?: number }>(
-        "send",
-        { ...params, ...quote.params },
-        sendOpts,
-      );
-      nativeReplyStatus = "sent";
-    } catch (error) {
-      if (!isSignalQuoteMetadataRejection(error)) {
-        throw error;
-      }
-      result = await signalRpcRequest<{ timestamp?: number }>("send", params, sendOpts);
-      nativeReplyStatus = "fallback";
+  let result: SignalSendRpcResult | undefined;
+  try {
+    result = await signalRpcRequest<SignalSendRpcResult>(
+      "send",
+      quote ? { ...params, ...quote.params } : params,
+      sendOpts,
+    );
+    nativeReplyStatus = quote ? "sent" : undefined;
+  } catch (error) {
+    if (!quote || !isSignalQuoteMetadataRejection(error)) {
+      throw error;
     }
-  } else {
-    result = await signalRpcRequest<{ timestamp?: number }>("send", params, sendOpts);
+    result = await signalRpcRequest<SignalSendRpcResult>("send", params, sendOpts);
+    nativeReplyStatus = "fallback";
   }
+  assertSignalRecipientDelivery(result, target);
   const timestamp = result?.timestamp;
   const messageId = timestamp ? String(timestamp) : "unknown";
   const replyAuthor = targetAuthor ?? targetAuthorUuid;
@@ -366,27 +265,40 @@ export async function sendMessageSignal(
       replyToId: messageId,
       author: replyAuthor,
       body: message,
+      media: outboundMedia ? [outboundMedia] : undefined,
       sourceTimestamp: timestamp,
+      sentByOpenClaw:
+        target.type === "group" && asPositiveSafeInteger(timestamp) !== undefined
+          ? true
+          : undefined,
     });
   }
-  registerSignalApprovalReactionTargetForOutboundMessage({
-    cfg,
-    accountId: accountInfo.accountId,
-    to,
-    messageId,
-    text: outboundText,
-    targetAuthor,
-    targetAuthorUuid,
-  });
+  const receiptMessageId = messageId.trim();
   return {
     messageId,
     timestamp,
-    receipt: createSignalSendReceipt({
-      messageId,
-      target,
+    receipt: createMessageReceiptFromOutboundResults({
+      results:
+        receiptMessageId && receiptMessageId !== "unknown"
+          ? [
+              {
+                channel: "signal",
+                messageId: receiptMessageId,
+                ...(timestamp != null ? { timestamp } : {}),
+                ...(target.type === "group"
+                  ? { chatId: target.groupId }
+                  : { toJid: target.type === "recipient" ? target.recipient : target.username }),
+                meta: {
+                  targetType: target.type,
+                  ...(quote
+                    ? { replyToId: quote.replyToId, nativeReplyStatus: nativeReplyStatus ?? "sent" }
+                    : {}),
+                },
+              },
+            ]
+          : [],
       kind: attachments && attachments.length > 0 ? "media" : "text",
-      ...(quote ? { replyToId: quote.replyToId, nativeReplyStatus } : {}),
-      ...(timestamp != null ? { timestamp } : {}),
+      ...(quote ? { replyToId: quote.replyToId } : {}),
     }),
   };
 }
@@ -395,17 +307,13 @@ export async function sendTypingSignal(
   to: string,
   opts: SignalRpcOpts & { stop?: boolean },
 ): Promise<boolean> {
-  const accountInfo = await resolveSignalRpcAccountInfo(opts);
-  const cfg = requireRuntimeConfig(opts.cfg, "Signal typing");
+  const accountInfo = resolveSignalRpcAccountInfo(opts);
   const { baseUrl, account } = resolveSignalRpcContext(opts, accountInfo);
-  const targetParams = buildTargetParams(parseTarget(to), {
-    recipient: true,
-    group: true,
-  });
-  if (!targetParams) {
+  const target = parseTarget(to);
+  if (target.type === "username") {
     return false;
   }
-  const params: Record<string, unknown> = { ...targetParams };
+  const params: Record<string, unknown> = buildTargetParams(target);
   if (account) {
     params.account = account;
   }
@@ -415,7 +323,7 @@ export async function sendTypingSignal(
   await signalRpcRequest("sendTyping", params, {
     baseUrl,
     timeoutMs: opts.timeoutMs,
-    apiMode: cfg.channels?.signal?.apiMode,
+    transportKind: opts.transportKind ?? accountInfo.transport.kind,
   });
   return true;
 }
@@ -428,17 +336,14 @@ export async function sendReadReceiptSignal(
   if (!Number.isFinite(targetTimestamp) || targetTimestamp <= 0) {
     return false;
   }
-  const accountInfo = await resolveSignalRpcAccountInfo(opts);
-  const cfg = requireRuntimeConfig(opts.cfg, "Signal read receipt");
+  const accountInfo = resolveSignalRpcAccountInfo(opts);
   const { baseUrl, account } = resolveSignalRpcContext(opts, accountInfo);
-  const targetParams = buildTargetParams(parseTarget(to), {
-    recipient: true,
-  });
-  if (!targetParams) {
+  const target = parseTarget(to);
+  if (target.type !== "recipient") {
     return false;
   }
   const params: Record<string, unknown> = {
-    ...targetParams,
+    ...buildTargetParams(target),
     targetTimestamp,
     type: opts.type ?? "read",
   };
@@ -448,7 +353,7 @@ export async function sendReadReceiptSignal(
   await signalRpcRequest("sendReceipt", params, {
     baseUrl,
     timeoutMs: opts.timeoutMs,
-    apiMode: cfg.channels?.signal?.apiMode,
+    transportKind: opts.transportKind ?? accountInfo.transport.kind,
   });
   return true;
 }

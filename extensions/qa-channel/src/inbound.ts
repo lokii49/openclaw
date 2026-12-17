@@ -1,21 +1,25 @@
+import { isDeepStrictEqual } from "node:util";
+import { createAsyncLock } from "openclaw/plugin-sdk/async-lock-runtime";
 import {
-  buildChannelInboundEventContext,
-  resolveChannelInboundRouteEnvelope,
+  formatAgentEnvelope,
+  formatInboundMediaUnavailableText,
+  resolveEnvelopeFormatOptions,
+  toInboundMediaFactsWithMetadata,
+  type ChannelInboundTurnPlan,
 } from "openclaw/plugin-sdk/channel-inbound";
-// Qa Channel plugin module implements inbound behavior.
-import { resolveStableChannelMessageIngress } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import { resolveNativeCommandSessionTargets } from "openclaw/plugin-sdk/command-auth-native";
-import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { createDeferred } from "openclaw/plugin-sdk/concurrency-runtime";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
-import {
-  buildAgentMediaPayload,
-  saveMediaBuffer,
-  saveMediaSource,
-} from "openclaw/plugin-sdk/media-runtime";
+import { getAgentScopedMediaLocalRoots } from "openclaw/plugin-sdk/media-local-roots";
+import { saveMediaBuffer, saveMediaSource } from "openclaw/plugin-sdk/media-store";
+import { resolveOutboundMediaAccessForConfig } from "openclaw/plugin-sdk/outbound-media";
 import {
   sanitizeQaBusToolCallArguments,
   type QaBusToolCall,
 } from "openclaw/plugin-sdk/qa-channel-protocol";
+import type { GetReplyOptions } from "openclaw/plugin-sdk/reply-runtime";
+import { resolveAgentRoute, resolveThreadSessionKeys } from "openclaw/plugin-sdk/routing";
+import type { PluginRuntime } from "openclaw/plugin-sdk/runtime-store";
 import {
   buildQaTarget,
   deleteQaBusMessage,
@@ -23,6 +27,7 @@ import {
   sendQaBusMessage,
   type QaBusMessage,
 } from "./bus-client.js";
+import { collectQaMediaUrls, sendQaChannelMediaBatch, sendQaChannelText } from "./outbound.js";
 import { getQaChannelRuntime } from "./runtime.js";
 import type { CoreConfig, ResolvedQaChannelAccount } from "./types.js";
 
@@ -36,7 +41,7 @@ function isHttpMediaUrl(value: string): boolean {
 }
 
 function normalizeBase64ForCompare(value: string): string {
-  return value.replace(/=+$/u, "").replace(/-/gu, "+").replace(/_/gu, "/");
+  return value.replace(/[=]+$/u, "").replace(/-/gu, "+").replace(/_/gu, "/");
 }
 
 function decodeAttachmentBase64(value: string): Buffer | null {
@@ -47,58 +52,63 @@ function decodeAttachmentBase64(value: string): Buffer | null {
   return buffer;
 }
 
-async function resolveQaInboundMediaPayload(attachments: QaBusMessage["attachments"]) {
+async function resolveQaInboundMediaFacts(
+  attachments: QaBusMessage["attachments"],
+  maxBytes?: number,
+) {
+  let unavailableCount = 0;
   if (!Array.isArray(attachments) || attachments.length === 0) {
-    return {};
+    return { media: [], unavailableCount };
   }
-  const mediaList: Array<{ path: string; contentType?: string | null }> = [];
+  const mediaList: Array<{ path?: string; url?: string; contentType?: string | null }> = [];
   for (const attachment of attachments) {
-    if (!attachment?.mimeType) {
-      continue;
-    }
-    if (typeof attachment.contentBase64 === "string" && attachment.contentBase64.trim()) {
-      const buffer = decodeAttachmentBase64(attachment.contentBase64);
-      if (!buffer) {
-        console.warn("[qa-channel] inbound attachment contentBase64 rejected (invalid base64)");
-        continue;
+    try {
+      if (!attachment?.mimeType) {
+        throw new Error("attachment MIME type is missing");
       }
-      const saved = await saveMediaBuffer(
-        buffer,
-        attachment.mimeType,
-        "inbound",
-        undefined,
-        attachment.fileName,
-      );
-      mediaList.push({
-        path: saved.path,
-        contentType: saved.contentType,
-      });
-      continue;
-    }
-    if (typeof attachment.url === "string" && attachment.url.trim()) {
-      if (!isHttpMediaUrl(attachment.url)) {
-        console.warn(
-          `[qa-channel] inbound attachment URL rejected (non-http scheme): ${attachment.url}`,
+      if (typeof attachment.contentBase64 === "string" && attachment.contentBase64.trim()) {
+        const buffer = decodeAttachmentBase64(attachment.contentBase64);
+        if (!buffer) {
+          throw new Error("invalid base64");
+        }
+        const saved = await saveMediaBuffer(
+          buffer,
+          attachment.mimeType,
+          "inbound",
+          maxBytes,
+          attachment.fileName,
+        );
+        mediaList.push(
+          attachment.mediaFactCarrier === "media-store-url"
+            ? {
+                url: `media://inbound/${saved.id}`,
+                contentType: saved.contentType,
+              }
+            : {
+                path: saved.path,
+                contentType: saved.contentType,
+              },
         );
         continue;
       }
-      const saved = await saveMediaSource(attachment.url, undefined, "inbound");
-      mediaList.push({
-        path: saved.path,
-        contentType: saved.contentType,
-      });
+      if (typeof attachment.url === "string" && attachment.url.trim()) {
+        if (!isHttpMediaUrl(attachment.url)) {
+          throw new Error("attachment URL has a non-http scheme");
+        }
+        const saved = await saveMediaSource(attachment.url, undefined, "inbound", maxBytes);
+        mediaList.push({
+          path: saved.path,
+          contentType: saved.contentType,
+        });
+        continue;
+      }
+      throw new Error("attachment has no content");
+    } catch (error) {
+      unavailableCount++;
+      console.warn(`[qa-channel] inbound attachment unavailable: ${formatQaErrorForLog(error)}`);
     }
   }
-  return mediaList.length > 0 ? buildAgentMediaPayload(mediaList) : {};
-}
-
-function resolveQaGroupConfig(params: {
-  account: ResolvedQaChannelAccount;
-  conversationId: string;
-  target: string;
-}) {
-  const groups = params.account.config.groups;
-  return groups?.[params.conversationId] ?? groups?.[params.target] ?? groups?.["*"];
+  return { media: await toInboundMediaFactsWithMetadata(mediaList), unavailableCount };
 }
 
 function formatQaErrorForLog(error: unknown): string {
@@ -114,146 +124,180 @@ function formatQaErrorForLog(error: unknown): string {
   return escaped;
 }
 
-function createQaReplyPreview(params: {
-  account: ResolvedQaChannelAccount;
-  inbound: QaBusMessage;
-  target: string;
-  toolCalls: QaBusToolCall[];
-}) {
-  let messageId: string | null = null;
-  let currentText = "";
-  let pending = Promise.resolve();
-
-  const write = (text: string) => {
-    if (!text.trim() || text === currentText) {
-      return pending;
-    }
-    pending = pending.then(async () => {
-      if (messageId) {
-        await editQaBusMessage({
-          baseUrl: params.account.baseUrl,
-          accountId: params.account.accountId,
-          messageId,
-          text,
-        });
-      } else {
-        const response = await sendQaBusMessage({
-          baseUrl: params.account.baseUrl,
-          accountId: params.account.accountId,
-          to: params.target,
-          text,
-          senderId: params.account.botUserId,
-          senderName: params.account.botDisplayName,
-          threadId: params.inbound.threadId,
-          replyToId: params.inbound.id,
-          toolCalls: params.toolCalls,
-        });
-        messageId = response.message.id;
-      }
-      currentText = text;
-    });
-    return pending;
-  };
-
-  const clear = async () => {
-    await pending.catch(() => undefined);
-    if (!messageId) {
-      return;
-    }
-    await deleteQaBusMessage({
-      baseUrl: params.account.baseUrl,
-      accountId: params.account.accountId,
-      messageId,
-    });
-    messageId = null;
-    currentText = "";
-  };
-
-  const sendDurable = async (text: string) => {
-    if (!text.trim()) {
-      return;
-    }
-    await sendQaBusMessage({
-      baseUrl: params.account.baseUrl,
-      accountId: params.account.accountId,
-      to: params.target,
-      text,
-      senderId: params.account.botUserId,
-      senderName: params.account.botDisplayName,
-      threadId: params.inbound.threadId,
-      replyToId: params.inbound.id,
-      toolCalls: params.toolCalls,
-    });
-  };
-
-  return {
-    clear,
-    async deliver(text: string, kind: string) {
-      await pending;
-      if (kind === "final" && messageId && params.toolCalls.length === 0) {
-        await write(text);
-        return;
-      }
-      await clear();
-      await sendDurable(text);
-    },
-    update: write,
-  };
-}
-
 export async function handleQaInbound(params: {
   channelId: string;
   channelLabel: string;
   account: ResolvedQaChannelAccount;
   config: CoreConfig;
   message: QaBusMessage;
+  channelRuntime?: PluginRuntime["channel"];
+  turnAdoptionLifecycle?: ChannelInboundTurnPlan["turnAdoptionLifecycle"];
+  onFollowupQueued?: () => void;
 }) {
-  const runtime = getQaChannelRuntime();
+  const channelRuntime = params.channelRuntime ?? getQaChannelRuntime().channel;
   const inbound = params.message;
   const target = buildQaTarget({
     chatType: inbound.conversation.kind,
     conversationId: inbound.conversation.id,
-    threadId: inbound.threadId,
   });
   const toolCalls: QaBusToolCall[] = [];
-  const preview = createQaReplyPreview({
-    account: params.account,
-    inbound,
-    target,
-    toolCalls,
-  });
-  const { route, buildEnvelope } = resolveChannelInboundRouteEnvelope({
-    cfg: params.config as OpenClawConfig,
+  const route = resolveAgentRoute({
+    cfg: params.config,
     channel: params.channelId,
     accountId: params.account.accountId,
     peer: {
-      kind:
-        inbound.conversation.kind === "direct"
-          ? "direct"
-          : inbound.conversation.kind === "group"
-            ? "group"
-            : "channel",
+      kind: inbound.conversation.kind,
       id: target,
     },
   });
+  const config = params.config;
+  const account = params.account;
+  const mediaLocalRoots = getAgentScopedMediaLocalRoots(config, route.agentId);
+  let messageId: string | null = null;
+  let currentText = "";
+  let previewStopped = false;
+  let lastDurableText = "";
+  let lastDurableToolCalls: QaBusToolCall[] = [];
+  const withPreviewLock = createAsyncLock();
+
+  const write = async (text: string) => {
+    if (!text.trim() || text === currentText) {
+      return;
+    }
+    if (messageId) {
+      await editQaBusMessage({
+        baseUrl: account.baseUrl,
+        accountId: account.accountId,
+        messageId,
+        text,
+      });
+    } else {
+      const response = await sendQaBusMessage({
+        baseUrl: account.baseUrl,
+        accountId: account.accountId,
+        to: target,
+        text,
+        senderId: account.botUserId,
+        senderName: account.botDisplayName,
+        threadId: inbound.threadId,
+        replyToId: inbound.id,
+        toolCalls,
+      });
+      messageId = response.message.id;
+    }
+    currentText = text;
+  };
+
+  const clear = async () => {
+    if (!messageId) {
+      return;
+    }
+    await deleteQaBusMessage({
+      baseUrl: account.baseUrl,
+      accountId: account.accountId,
+      messageId,
+    });
+    messageId = null;
+    currentText = "";
+  };
+
+  const sendDurable = async (text: string, isError?: boolean, mediaUrls: string[] = []) => {
+    if (!text.trim() && mediaUrls.length === 0) {
+      return;
+    }
+    const durableToolCalls = [...toolCalls];
+    const message = {
+      cfg: config,
+      accountId: account.accountId,
+      to: target,
+      text,
+      isError,
+      threadId: inbound.threadId,
+      replyToId: inbound.id,
+      toolCalls: durableToolCalls,
+    };
+    if (mediaUrls.length > 0) {
+      await sendQaChannelMediaBatch({
+        ...message,
+        mediaUrls,
+        mediaLocalRoots,
+        mediaAccess: resolveOutboundMediaAccessForConfig(config),
+      });
+    } else {
+      await sendQaChannelText(message);
+    }
+    lastDurableText = text;
+    lastDurableToolCalls = durableToolCalls;
+  };
+
+  const preview = {
+    clear: () => {
+      previewStopped = true;
+      return withPreviewLock(clear);
+    },
+    deliver: (text: string, kind: string, isError?: boolean, mediaUrls: string[] = []) => {
+      if (kind === "final") {
+        previewStopped = true;
+      }
+      return withPreviewLock(async () => {
+        if (mediaUrls.length > 0 || isError === true) {
+          await clear();
+          await sendDurable(text, isError, mediaUrls);
+          return;
+        }
+        if (
+          kind === "final" &&
+          text === lastDurableText &&
+          isDeepStrictEqual(toolCalls, lastDurableToolCalls)
+        ) {
+          await clear();
+          return;
+        }
+        if (kind === "final" && messageId && toolCalls.length === 0) {
+          await write(text);
+          messageId = null;
+          currentText = "";
+          lastDurableText = text;
+          lastDurableToolCalls = [];
+          return;
+        }
+        await clear();
+        await sendDurable(text);
+      });
+    },
+    update: (text: string) =>
+      withPreviewLock(async () => {
+        if (!previewStopped) {
+          await write(text);
+        }
+      }),
+  };
   const isGroup = inbound.conversation.kind !== "direct";
+  const threadKeys = resolveThreadSessionKeys({
+    baseSessionKey: route.sessionKey,
+    threadId: inbound.threadId,
+    parentSessionKey: isGroup ? route.sessionKey : undefined,
+  });
   const wasMentioned = isGroup
-    ? runtime.channel.mentions.matchesMentionPatterns(
+    ? channelRuntime.mentions.matchesMentionPatterns(
         inbound.text,
-        runtime.channel.mentions.buildMentionRegexes(
-          params.config as OpenClawConfig,
-          route.agentId,
-        ),
+        channelRuntime.mentions.buildMentionRegexes(params.config, route.agentId),
       )
     : undefined;
-  const groupConfig = isGroup
-    ? resolveQaGroupConfig({
-        account: params.account,
-        conversationId: inbound.conversation.id,
-        target,
+  const groups = isGroup ? params.account.config.groups : undefined;
+  const groupConfig = groups?.[inbound.conversation.id] ?? groups?.[target] ?? groups?.["*"];
+  const nativeCommand = inbound.nativeCommand;
+  const commandTargets = nativeCommand
+    ? resolveNativeCommandSessionTargets({
+        agentId: route.agentId,
+        sessionPrefix: "qa-channel:slash",
+        userId: inbound.senderId,
+        targetSessionKey: threadKeys.sessionKey,
       })
     : undefined;
-  const access = await resolveStableChannelMessageIngress({
+  const sessionKey = commandTargets?.sessionKey ?? threadKeys.sessionKey;
+  const access = await channelRuntime.inbound.ingress.resolveStable({
+    cfg: params.config,
     channelId: params.channelId,
     accountId: params.account.accountId,
     identity: { key: "sender", entryIdPrefix: "qa-entry" },
@@ -264,6 +308,13 @@ export async function handleQaInbound(params: {
       id: inbound.conversation.id,
       threadId: inbound.threadId,
       title: inbound.conversation.title,
+    },
+    contextBinding: {
+      agentId: route.agentId,
+      sessionKey,
+      nativeChannelId: inbound.conversation.id,
+      messageId: inbound.id,
+      inboundEventKind: "user_request",
     },
     mentionFacts: isGroup
       ? {
@@ -287,26 +338,31 @@ export async function handleQaInbound(params: {
   if (access.ingress.admission !== "dispatch") {
     return;
   }
-  const body = buildEnvelope({
+  const { media, unavailableCount } = await resolveQaInboundMediaFacts(
+    inbound.attachments,
+    params.account.mediaMaxBytes,
+  );
+  const bodyForAgent = unavailableCount
+    ? formatInboundMediaUnavailableText({
+        body: inbound.text,
+        notice: `[${unavailableCount} QA attachment${unavailableCount === 1 ? "" : "s"} unavailable]`,
+      })
+    : inbound.text;
+  const previousTimestamp = await channelRuntime.session.readSessionUpdatedAtAsync({
+    storePath: channelRuntime.session.resolveStorePath(config.session?.store, {
+      agentId: route.agentId,
+    }),
+    sessionKey: threadKeys.sessionKey,
+  });
+  const body = formatAgentEnvelope({
     channel: params.channelLabel,
     from: inbound.senderName || inbound.senderId,
     timestamp: inbound.timestamp,
-    body: inbound.text,
+    previousTimestamp,
+    envelope: resolveEnvelopeFormatOptions(config),
+    body: bodyForAgent,
   });
-  const mediaPayload = await resolveQaInboundMediaPayload(inbound.attachments);
-  const nativeCommand = inbound.nativeCommand;
-  const commandTargets = nativeCommand
-    ? resolveNativeCommandSessionTargets({
-        agentId: route.agentId,
-        sessionPrefix: "qa-channel:slash",
-        userId: inbound.senderId,
-        targetSessionKey: route.sessionKey,
-      })
-    : undefined;
-  const commandBody = nativeCommand ? `/${nativeCommand.name}` : inbound.text;
-
-  const sessionKey = commandTargets?.sessionKey ?? route.sessionKey;
-  const ctxPayload = buildChannelInboundEventContext({
+  const ctxPayload = channelRuntime.inbound.buildContext({
     channel: params.channelId,
     accountId: route.accountId ?? params.account.accountId,
     messageId: inbound.id,
@@ -331,6 +387,7 @@ export async function handleQaInbound(params: {
       accountId: route.accountId,
       routeSessionKey: sessionKey,
       dispatchSessionKey: sessionKey,
+      parentSessionKey: threadKeys.parentSessionKey,
     },
     reply: {
       to: target,
@@ -339,13 +396,15 @@ export async function handleQaInbound(params: {
       messageThreadId: inbound.threadId,
       threadParentId: inbound.threadId ? inbound.conversation.id : undefined,
     },
-    message: { body, bodyForAgent: inbound.text, rawBody: inbound.text, commandBody },
+    message: { body, bodyForAgent, rawBody: inbound.text, commandBody: inbound.text },
+    media,
+    channelIngress: access,
     access: {
       commands: { authorized: true },
       mentions: { canDetectMention: isGroup, wasMentioned: Boolean(wasMentioned) },
     },
     command: nativeCommand
-      ? { kind: "native", name: nativeCommand.name, body: commandBody, authorized: true }
+      ? { kind: "native", name: nativeCommand.name, body: inbound.text, authorized: true }
       : undefined,
     extra: {
       CommandTargetSessionKey: commandTargets?.commandTargetSessionKey,
@@ -354,37 +413,73 @@ export async function handleQaInbound(params: {
         : undefined,
       GroupChannel: inbound.conversation.kind === "channel" ? inbound.conversation.id : undefined,
       ThreadLabel: inbound.threadTitle,
-      ...mediaPayload,
     },
   });
 
-  await runtime.channel.inbound.dispatch({
-    cfg: params.config as OpenClawConfig,
+  const clearPreview = () =>
+    preview.clear().catch((error: unknown) => {
+      console.warn(`[qa-channel] failed to clear reply preview: ${formatQaErrorForLog(error)}`);
+    });
+
+  const queuedDelivery = createDeferred<boolean>();
+  let queueDisposition:
+    | Parameters<NonNullable<GetReplyOptions["onFollowupQueueDisposition"]>>[0]
+    | undefined;
+  const turnAdoptionLifecycle = params.turnAdoptionLifecycle;
+  const dispatch = channelRuntime.inbound.dispatch({
+    turnAdoptionLifecycle: turnAdoptionLifecycle
+      ? {
+          ...turnAdoptionLifecycle,
+          onAbandoned: () => {
+            if (!queueDisposition) {
+              return turnAdoptionLifecycle.onAbandoned?.();
+            }
+            return undefined;
+          },
+        }
+      : undefined,
+    cfg: params.config,
     channel: params.channelId,
     accountId: params.account.accountId,
-    route: { agentId: route.agentId, dmScope: route.dmScope, sessionKey: route.sessionKey },
+    route: { agentId: route.agentId, dmScope: route.dmScope, sessionKey: threadKeys.sessionKey },
     ctxPayload,
     delivery: {
       deliver: async (payload, info) => {
-        const text =
-          payload && typeof payload === "object" && "text" in payload
-            ? ((payload as { text?: string }).text ?? "")
-            : "";
-        if (!text.trim()) {
+        const text = payload.text ?? "";
+        const mediaUrls = collectQaMediaUrls(payload.mediaUrl, ...(payload.mediaUrls ?? []));
+        if (!text.trim() && mediaUrls.length === 0) {
           return;
         }
-        await preview.deliver(text, info?.kind ?? "final");
+        await preview.deliver(text, info?.kind ?? "final", payload.isError, mediaUrls);
       },
       onError: (error) => {
-        void preview.clear().catch((clearError: unknown) => {
-          console.warn(
-            `[qa-channel] failed to clear reply preview after dispatch error: ${formatQaErrorForLog(clearError)}`,
-          );
-        });
+        void clearPreview();
         console.warn(`[qa-channel] reply dispatch failed: ${formatQaErrorForLog(error)}`);
       },
     },
+    dispatcherOptions: {
+      onSkip: (_payload, info) => {
+        if (info.kind === "final") {
+          void clearPreview();
+        }
+      },
+    },
     replyOptions: {
+      onFollowupQueueDisposition: (disposition) => {
+        queueDisposition = disposition;
+        queuedDelivery.resolve(false);
+      },
+      queuedDeliveryCorrelations: [
+        {
+          begin: () => (settlement) => {
+            if (settlement !== undefined) {
+              queuedDelivery.resolve(
+                settlement.completed === true && !settlement.failed && !settlement.transportPending,
+              );
+            }
+          },
+        },
+      ],
       allowToolLifecycleWhenProgressHidden: true,
       onPartialReply: async (payload) => {
         await preview.update(payload.text ?? "");
@@ -413,4 +508,52 @@ export async function handleQaInbound(params: {
       },
     },
   });
+  let dispatchFailed = false;
+  try {
+    const result = await dispatch;
+    if (!result.dispatched) {
+      return;
+    }
+    const { dispatchResult } = result;
+    if (dispatchResult.deferredToActiveRun === "followup") {
+      params.onFollowupQueued?.();
+      const delivered = await queuedDelivery.promise;
+      if (!delivered && !queueDisposition) {
+        throw new Error("QA queued reply did not complete delivery");
+      }
+    }
+    if (queueDisposition) {
+      await turnAdoptionLifecycle?.onAdopted();
+    } else if (dispatchResult.deferredToActiveRun === "followup") {
+      return;
+    }
+    const receipt = dispatchResult.settledReceipt;
+    if (receipt) {
+      const { final, block, tool } = receipt.counts;
+      const failedFinal = final.failedBeforeSend + final.failedAfterSend > 0;
+      const failedProgress =
+        block.failedBeforeSend +
+          block.failedAfterSend +
+          tool.failedBeforeSend +
+          tool.failedAfterSend >
+        0;
+      if (
+        receipt.hasPendingDelivery ||
+        (failedFinal &&
+          !(final.delivered > 0 && dispatchResult.noVisibleReplyFallbackDelivered === true)) ||
+        (failedProgress && final.delivered === 0)
+      ) {
+        throw new Error("QA reply did not complete delivery");
+      }
+    }
+  } catch (error) {
+    dispatchFailed = true;
+    throw error;
+  } finally {
+    if (dispatchFailed) {
+      await clearPreview();
+    } else {
+      await preview.clear();
+    }
+  }
 }

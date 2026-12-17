@@ -1,102 +1,120 @@
-// Fetches the gateway signals behind the Model Providers settings page.
-// Each source degrades independently: a missing usage hook or an older
-// gateway must not blank the provider list.
 import type { UsageSummary } from "../../../../src/infra/provider-usage.types.js";
-import type { SessionModelUsage } from "../../../../src/infra/session-cost-usage.types.js";
 import type { GatewayBrowserClient } from "../../api/gateway.ts";
-import type { ConfigSnapshot, ModelAuthStatusResult, ModelCatalogEntry } from "../../api/types.ts";
-import { resolveEditableSnapshotConfig } from "../../lib/config/index.ts";
-import {
-  formatMissingOperatorReadScopeMessage,
-  isMissingOperatorReadScopeError,
-} from "../../lib/gateway-errors.ts";
+import type {
+  ModelAuthStatusResult,
+  ModelCatalogProviderOutcome,
+  ModelCatalogResult,
+} from "../../api/types.ts";
+import { providerDisplayLabel } from "../../components/provider-icon-data.ts";
+import { t } from "../../i18n/index.ts";
+import { registerSettingsEnglish } from "../../i18n/locales/en-settings.ts";
+import { formatUiError } from "../../lib/format-error.ts";
+import { isMissingOperatorReadScopeError } from "../../lib/gateway-errors.ts";
 import { loadModelAuthStatus } from "../../lib/model-auth.ts";
-import { requestSessionUsage } from "../../lib/sessions/index.ts";
-import { loadModels } from "../chat/models.ts";
+import { loadModelCatalog } from "../../lib/model-catalog-store.ts";
+import { formatMissingOperatorReadScopeMessage } from "../../lib/permission-error.ts";
 
-/** Local session-spend window shown on each card. */
-export const MODEL_PROVIDERS_COST_DAYS = 30;
+registerSettingsEnglish();
 
 export type ModelProvidersData = {
   authStatus: ModelAuthStatusResult | null;
-  models: ModelCatalogEntry[] | null;
-  catalogModels: ModelCatalogEntry[] | null;
-  config: Record<string, unknown> | null;
+  providerOutcomes: ModelCatalogProviderOutcome[];
+  pendingProviders: readonly string[];
+  catalogRequestFailed: boolean;
+  catalogError: string | null;
   providerUsage: UsageSummary | null;
-  costByProvider: SessionModelUsage[] | null;
+  providerUsageFailed: boolean;
   updatedAt: number | null;
   error: string | null;
 };
 
+type RequestResult<T> = { ok: true; result: T } | { ok: false; error: unknown };
+
 export const EMPTY_MODEL_PROVIDERS_DATA: ModelProvidersData = {
   authStatus: null,
-  models: null,
-  catalogModels: null,
-  config: null,
+  providerOutcomes: [],
+  pendingProviders: [],
+  catalogRequestFailed: false,
+  catalogError: null,
   providerUsage: null,
-  costByProvider: null,
+  providerUsageFailed: false,
   updatedAt: null,
   error: null,
 };
-
-function localDate(daysAgo: number): string {
-  const date = new Date();
-  date.setDate(date.getDate() - daysAgo);
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
 
 function errorMessage(error: unknown): string {
   if (isMissingOperatorReadScopeError(error)) {
     return formatMissingOperatorReadScopeMessage("model providers");
   }
-  if (error instanceof Error && error.message.trim()) {
-    return error.message;
-  }
-  return typeof error === "string" ? error : "request failed";
+  return formatUiError(error, "request failed");
 }
 
-export async function loadModelProvidersData(
+function settleRequest<T>(promise: Promise<T>): Promise<RequestResult<T>> {
+  return promise.then(
+    (result) => ({ ok: true, result }),
+    (error: unknown) => ({ ok: false, error }),
+  );
+}
+
+export function startModelProvidersData(
   client: GatewayBrowserClient,
-  opts?: { refresh?: boolean },
-): Promise<ModelProvidersData> {
-  const [authStatus, models, catalogModels, config, providerUsage, costByProvider] =
-    await Promise.all([
-      loadModelAuthStatus(client, opts).then(
-        (result) => ({ ok: true as const, result }),
-        (error: unknown) => ({ ok: false as const, error }),
-      ),
-      loadModels(client, opts).catch(() => null),
-      client
-        .request<{ models?: ModelCatalogEntry[] }>("models.list", {
-          view: "all",
-          includeProviderCapabilities: true,
-        })
-        .then((result) => result?.models ?? null)
-        .catch(() => null),
-      client
-        .request<ConfigSnapshot>("config.get", {})
-        .then((snapshot) => resolveEditableSnapshotConfig(snapshot))
-        .catch(() => null),
-      client.request<UsageSummary>("usage.status").catch(() => null),
-      requestSessionUsage(client, {
-        startDate: localDate(MODEL_PROVIDERS_COST_DAYS - 1),
-        endDate: localDate(0),
-        scope: "family",
-        timeZone: "local",
-      })
-        .then((result) => result?.aggregates?.byProvider ?? null)
-        .catch(() => null),
-    ]);
-  return {
+  opts: { agentId: string; refresh?: boolean; signal?: AbortSignal },
+) {
+  const loadConfiguredCatalog = (refresh = false) =>
+    settleRequest(
+      loadModelCatalog(client, {
+        agentId: opts.agentId,
+        ...(refresh ? { refresh: true } : {}),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      }),
+    );
+  const authStatusLoad = settleRequest(loadModelAuthStatus(client, opts));
+  const catalogRefresh = opts.refresh
+    ? authStatusLoad.then(() => loadConfiguredCatalog(true))
+    : undefined;
+  const catalogLoad = catalogRefresh
+    ? catalogRefresh.then((refreshResult) =>
+        refreshResult.ok ? refreshResult : loadConfiguredCatalog(),
+      )
+    : loadConfiguredCatalog();
+  const auth = authStatusLoad.then((authStatus) => ({
     authStatus: authStatus.ok ? authStatus.result : null,
-    models,
-    catalogModels,
-    config,
-    providerUsage,
-    costByProvider,
     updatedAt: Date.now(),
-    // Auth status is the primary provider list; its failure is the only one
-    // worth surfacing as a page-level error.
-    error: authStatus.ok ? null : errorMessage(authStatus.error),
-  };
+    error: authStatus.ok
+      ? (authStatus.result.unavailable?.message ?? null)
+      : errorMessage(authStatus.error),
+  }));
+  const catalog = Promise.all([catalogLoad, catalogRefresh ?? Promise.resolve(undefined)]).then(
+    ([result, refreshResult]): ModelProvidersCatalogData => ({
+      providerOutcomes: result.ok ? (result.result.providerOutcomes ?? []) : [],
+      pendingProviders: result.ok ? (result.result.pendingProviders ?? []) : [],
+      catalogRequestFailed: !result.ok || (refreshResult !== undefined && !refreshResult.ok),
+      catalogError:
+        refreshResult && !refreshResult.ok
+          ? errorMessage(refreshResult.error)
+          : result.ok
+            ? catalogDiscoveryError(result.result)
+            : errorMessage(result.error),
+    }),
+  );
+  return { auth, catalog };
+}
+
+export type ModelProvidersCatalogData = Pick<
+  ModelProvidersData,
+  "providerOutcomes" | "pendingProviders" | "catalogRequestFailed" | "catalogError"
+>;
+
+export function catalogDiscoveryError(result: ModelCatalogResult): string | null {
+  if (!result.refreshFailed) {
+    return null;
+  }
+  const failed = new Set(
+    (result.providerOutcomes ?? [])
+      .filter((outcome) => outcome.status === "unavailable")
+      .map((outcome) => providerDisplayLabel(outcome.provider)),
+  );
+  return failed.size
+    ? t("modelProviders.defaults.discoverFailedFor", { providers: [...failed].join(", ") })
+    : t("modelProviders.defaults.discoverFailed");
 }

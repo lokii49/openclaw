@@ -1,148 +1,59 @@
-// Stateful progress-draft compositor for channel streaming previews.
-// It merges status, tool, reasoning, and commentary updates until the final reply replaces them.
+import type {
+  ChannelProgressDraftCompositorLine,
+  ChannelProgressDraftCompositorSnapshot,
+  ChannelProgressDraftCompositorParams,
+  ChannelProgressDraftNoteOptions,
+} from "./progress-draft-compositor.types.js";
+import {
+  createProgressDraftDiffStatTracker,
+  formatChannelProgressDraftDiffStat,
+} from "./progress-draft-diffstat.js";
+import {
+  createChannelProgressDraftEventHandlers,
+  routePreparedProgressItem,
+} from "./progress-draft-events.js";
+import { createChannelProgressDraftGate } from "./progress-draft-gate.js";
 import { removeChannelProgressDraftLine } from "./progress-draft-lines.js";
 import {
+  createProgressDraftSnapshotState,
+  snapshotProgressDraftState,
+} from "./progress-draft-snapshot.js";
+import {
   formatReasoningProgressDisplayLine,
-  mergeReasoningProgressText,
+  createReasoningProgressAccumulator,
   normalizeCommentaryProgressText,
-  normalizeReasoningProgressLine,
+  resolveCommentaryLineId,
   sanitizeProgressStatusText,
 } from "./progress-draft-status-text.js";
+import { createProgressDraftToolRuns } from "./progress-draft-tool-runs.js";
+import { projectChannelWorkStatus } from "./progress-draft-work-status.js";
+import { settleProgressVisibilityCallbackResult } from "./progress-visibility.js";
 import {
-  createChannelProgressDraftGate,
   type AgentPlanStep,
   type ChannelProgressDraftLine,
-  formatChannelProgressDraftText,
+  formatChannelProgressDraftTextForStreaming,
+  isChannelProgressAttentionLine,
+  isChannelProgressPriorityLine,
   isChannelProgressDraftWorkToolName,
-  mergeChannelProgressDraftLine,
+  mergeChannelProgressDraftLineForStreaming,
   normalizeChannelProgressDraftLineIdentity,
   resolveChannelProgressDraftMaxLineChars,
   resolveChannelProgressDraftMaxLines,
   resolveChannelStreamingProgressCommentary,
-  resolveChannelStreamingPreviewToolProgress,
+  readChannelStreamingToolProgress,
   resolveChannelStreamingSuppressDefaultToolProgressMessages,
-  type StreamingCompatEntry,
-  type StreamingMode,
 } from "./streaming.js";
 
-// A recent model preamble remains the primary status; utility narration fills
-// the slot only after the model has been quiet for this interval. Exported for
-// the narrator, deliberately not re-exported through the SDK barrels.
+export { createChannelProgressWorkCounter } from "./progress-work-counter.js";
+
 export const PROGRESS_STATUS_PREAMBLE_FRESH_MS = 20_000;
 
-// Composes transient channel progress drafts from tool, reasoning, and
-// commentary updates. It owns draft lifecycle state before the final reply wins.
-type ChannelProgressDraftMode = StreamingMode;
-export type ChannelProgressDraftCompositorLine = string | ChannelProgressDraftLine;
-export type ChannelProgressDraftCompositorSnapshot = Readonly<{
-  lines: readonly ChannelProgressDraftCompositorLine[];
-  statusHeadline?: string;
-  plan?: readonly AgentPlanStep[];
-  planExplanation?: string;
-}>;
+export type {
+  ChannelProgressDraftCompositorLine,
+  ChannelProgressDraftCompositorSnapshot,
+} from "./progress-draft-compositor.types.js";
 
-/** Tracks per-turn activity for compact progress receipts. */
-export function createChannelProgressReceiptTracker(params?: { now?: () => number }) {
-  const now = params?.now ?? Date.now;
-  let startedAt = now();
-  let reasoningSteps = 0;
-  let toolCalls = 0;
-  let commentaryNotes = 0;
-  let reasoningOpen = false;
-  const seenCommentaryIds = new Set<string>();
-  let lastCommentaryText = "";
-
-  const closeReasoning = () => {
-    if (!reasoningOpen) {
-      return;
-    }
-    reasoningOpen = false;
-    reasoningSteps += 1;
-  };
-
-  const reset = () => {
-    startedAt = now();
-    reasoningSteps = 0;
-    toolCalls = 0;
-    commentaryNotes = 0;
-    reasoningOpen = false;
-    seenCommentaryIds.clear();
-    lastCommentaryText = "";
-  };
-
-  return {
-    noteReasoning() {
-      reasoningOpen = true;
-    },
-    closeReasoning,
-    noteToolCall(toolName?: string) {
-      closeReasoning();
-      if (isChannelProgressDraftWorkToolName(toolName)) {
-        toolCalls += 1;
-      }
-    },
-    noteCommentary(itemId?: string, text?: string) {
-      const trimmed = text?.trim();
-      if (!trimmed) {
-        return;
-      }
-      if (itemId) {
-        if (!seenCommentaryIds.has(itemId)) {
-          seenCommentaryIds.add(itemId);
-          commentaryNotes += 1;
-        }
-        return;
-      }
-      if (trimmed !== lastCommentaryText) {
-        lastCommentaryText = trimmed;
-        commentaryNotes += 1;
-      }
-    },
-    reset,
-    buildSummaryLine() {
-      closeReasoning();
-      const seconds = Math.max(1, Math.round((now() - startedAt) / 1000));
-      return [
-        ...(reasoningSteps > 0
-          ? [`🧠 ${reasoningSteps} thought${reasoningSteps === 1 ? "" : "s"}`]
-          : []),
-        ...(commentaryNotes > 0
-          ? [`💬 ${commentaryNotes} note${commentaryNotes === 1 ? "" : "s"}`]
-          : []),
-        ...(toolCalls > 0 ? [`🛠️ ${toolCalls} tool call${toolCalls === 1 ? "" : "s"}`] : []),
-        `⏱️ ${seconds}s`,
-      ].join(" · ");
-    },
-  };
-}
-
-type ChannelProgressDraftUpdateOptions = {
-  flush?: boolean;
-  lines?: readonly ChannelProgressDraftCompositorLine[];
-};
-
-/** Creates a stateful compositor for one streaming channel reply. */
-export function createChannelProgressDraftCompositor(params: {
-  entry: StreamingCompatEntry | null | undefined;
-  mode: ChannelProgressDraftMode;
-  active: boolean;
-  seed: string;
-  update: (text: string, options?: ChannelProgressDraftUpdateOptions) => Promise<void> | void;
-  deleteCurrent?: () => Promise<void> | void;
-  tryNativeUpdate?: (text: string) => Promise<boolean> | boolean;
-  /** Publish when structured lines change even if the rendered text does not. */
-  updateOnLineChange?: boolean;
-  formatLine?: (line: string) => string;
-  isEmptyLine?: (line: ChannelProgressDraftCompositorLine | undefined) => boolean;
-  shouldStartNow?: (line: ChannelProgressDraftCompositorLine | undefined) => boolean;
-  reasoningLinePrefix?: string;
-  commentaryLinePrefix?: string;
-  reasoningGate?: boolean;
-  commentaryItalics?: boolean;
-  now?: () => number;
-  setTimeoutFn?: typeof setTimeout;
-  clearTimeoutFn?: typeof clearTimeout;
-}) {
+export function createChannelProgressDraftCompositor(params: ChannelProgressDraftCompositorParams) {
   const now = params.now ?? Date.now;
   const setTimeoutFn = params.setTimeoutFn ?? setTimeout;
   const clearTimeoutFn = params.clearTimeoutFn ?? clearTimeout;
@@ -154,45 +65,66 @@ export function createChannelProgressDraftCompositor(params: {
       .split("\n")
       .map((line) => line.replace(/^_(.*)_$/su, "$1"))
       .join("\n");
-  const previewToolProgressEnabled =
-    params.active && resolveChannelStreamingPreviewToolProgress(params.entry);
+  const toolProgress = readChannelStreamingToolProgress(params.entry, params.mode);
+  const previewToolProgressEnabled = params.active && (toolProgress ?? params.mode !== "progress");
+  const quietProgress = params.presentation === "summary" || !previewToolProgressEnabled;
   const commentaryProgressEnabled =
-    params.active && resolveChannelStreamingProgressCommentary(params.entry);
-  const thinkingProgressEnabled =
-    params.active && (params.reasoningGate ?? previewToolProgressEnabled);
+    params.active && resolveChannelStreamingProgressCommentary(params.entry, false, params.mode);
+  const thinkingProgressEnabled = params.active && (params.reasoningGate ?? true);
   const suppressDefaultToolProgressMessages =
     params.active &&
     resolveChannelStreamingSuppressDefaultToolProgressMessages(params.entry, {
       draftStreamActive: true,
+      mode: params.mode,
       previewToolProgressEnabled,
     });
+  let {
+    displayEntry,
+    transferredStatus,
+    transferredDiffStat,
+    lines,
+    planSteps,
+    planExplanation,
+    planExplanationFormat,
+  } = createProgressDraftSnapshotState(params);
   let progressSuppressed = false;
-  let lines: ChannelProgressDraftCompositorLine[] = [];
   let lastRenderedText = "";
+  let lastRenderedStatusFormat: "plain" | undefined;
   let lastRenderedLines = lines;
-  let reasoningRawText = "";
+  let lastRenderedDiffStat: ChannelProgressDraftCompositorSnapshot["diffStat"] | null = null;
+  const hasDiffStatChanged = (next: ChannelProgressDraftCompositorSnapshot["diffStat"]) =>
+    lastRenderedDiffStat === null ||
+    next?.files !== lastRenderedDiffStat?.files ||
+    next?.added !== lastRenderedDiffStat?.added ||
+    next?.removed !== lastRenderedDiffStat?.removed;
+  const reasoningProgress = createReasoningProgressAccumulator();
   let lastReasoningLine: string | undefined;
-  // Model preambles and narration share the status slot while tool lines keep
-  // accumulating underneath for turns where neither source is available.
+  let lastReasoningSnapshot: { text: string; normalized: string } | undefined;
+  let reasoningBeforeWork: typeof lastReasoningSnapshot;
+  let lastIdLessCommentaryId: string | undefined;
+  let lastIdLessCommentaryBare = "";
   let preambleText = "";
   let preambleItemId: string | undefined;
   let preambleAt: number | undefined;
   let narrationText = "";
-  let planSteps: AgentPlanStep[] | undefined;
-  let planExplanation = "";
+  let modelWaitText = "";
   let finalReplyStarted = false;
-  let finalReplyDelivered = false;
+  const isTurnActive = () => params.active && !finalReplyStarted;
+  const canUpdateProgress = () =>
+    isTurnActive() && params.mode === "progress" && !progressSuppressed;
+  const diffStatTracker = createProgressDraftDiffStatTracker({
+    canStage: () => canUpdateProgress() && !transferredDiffStat,
+  });
   let preambleExpiryTimer: ReturnType<typeof setTimeout> | undefined;
-
-  const mergeReasoningProgress = (text?: string, options?: { snapshot?: boolean }): string => {
-    if (!text) {
-      return "";
-    }
-    reasoningRawText = mergeReasoningProgressText(reasoningRawText, text, {
-      snapshot: options?.snapshot === true,
+  let lastStartRendered = false;
+  const mergeUncompactedLine = (
+    currentLines: ChannelProgressDraftCompositorLine[],
+    line: ChannelProgressDraftCompositorLine,
+  ) =>
+    mergeChannelProgressDraftLineForStreaming(currentLines, line, {
+      maxLines: resolveChannelProgressDraftMaxLines(params.entry),
     });
-    return normalizeReasoningProgressLine(reasoningRawText);
-  };
+  const toolRuns = createProgressDraftToolRuns(params, quietProgress, mergeUncompactedLine);
 
   const clearPreambleExpiryTimer = () => {
     if (preambleExpiryTimer !== undefined) {
@@ -201,64 +133,148 @@ export function createChannelProgressDraftCompositor(params: {
     }
   };
 
-  const resolveStatusText = () => {
+  const resolveStatusText = (): { text: string; format?: "plain" } => {
+    if (modelWaitText) {
+      return { text: modelWaitText, format: "plain" };
+    }
+    if (transferredStatus) {
+      return transferredStatus;
+    }
     const preambleIsFresh =
       preambleAt !== undefined && now() - preambleAt < PROGRESS_STATUS_PREAMBLE_FRESH_MS;
-    const effectiveNarration = narrationText || planExplanation;
-    return preambleText && (preambleIsFresh || !effectiveNarration)
-      ? preambleText
-      : effectiveNarration;
+    if (preambleText && (preambleIsFresh || !(narrationText || planExplanation))) {
+      return { text: preambleText };
+    }
+    return narrationText
+      ? { text: narrationText }
+      : { text: planExplanation, format: planExplanationFormat };
   };
 
-  const formatDraftText = (draftLines = lines, options?: { formatted?: boolean }) =>
-    formatChannelProgressDraftText({
-      entry: params.entry,
-      lines: draftLines,
+  const formatDraftText = (
+    draftLines = lines,
+    options?: {
+      formatted?: boolean;
+      onPreparedBlocks?: (blocks: Array<{ text: string; format: "plain" | "markdown" }>) => void;
+    },
+  ) => {
+    const status = resolveStatusText();
+    const narration = status.text || undefined;
+    const linesRenderedByChannel =
+      params.rendersRollingLinesNatively === true && Boolean(narration || planSteps?.length);
+    return formatChannelProgressDraftTextForStreaming({
+      presentation: params.presentation,
+      entry: displayEntry,
+      lines: linesRenderedByChannel ? [] : draftLines,
       seed: params.seed,
       formatLine: options?.formatted === false ? undefined : params.formatLine,
-      narration: resolveStatusText() || undefined,
+      formatPlainText: options?.formatted === false ? (text) => text : params.formatPlainText,
+      onPreparedBlocks: options?.onPreparedBlocks,
+      narration,
+      narrationFormat: status.format,
       plan: planSteps,
+      diffStat: resolveDiffStat(),
     });
-
-  const getSnapshot = (): ChannelProgressDraftCompositorSnapshot => {
-    const statusHeadline = resolveStatusText();
-    return {
-      lines: lines.map((line) => (typeof line === "string" ? line : { ...line })),
-      ...(statusHeadline ? { statusHeadline } : {}),
-      ...(planSteps ? { plan: planSteps.map((entry) => ({ ...entry })) } : {}),
-      ...(planExplanation ? { planExplanation } : {}),
-    };
   };
 
-  const clearProgressState = (suppressed: boolean) => {
+  const resolveDiffStat = () => transferredDiffStat ?? diffStatTracker.resolve();
+
+  const getSnapshot = (): ChannelProgressDraftCompositorSnapshot =>
+    snapshotProgressDraftState({
+      entry: displayEntry,
+      seed: params.seed,
+      status: resolveStatusText(),
+      lines,
+      plan: planSteps,
+      planExplanation,
+      planExplanationFormat,
+      diffStat: resolveDiffStat(),
+    });
+
+  const clearActivityState = (suppressed: boolean) => {
     clearPreambleExpiryTimer();
     progressSuppressed = suppressed;
+    displayEntry = params.entry;
+    transferredStatus = undefined;
+    transferredDiffStat = undefined;
     lines = [];
+    toolRuns?.reset();
     lastRenderedText = "";
+    lastRenderedStatusFormat = undefined;
     lastRenderedLines = lines;
-    reasoningRawText = "";
+    lastRenderedDiffStat = null;
+    reasoningProgress.reset();
     lastReasoningLine = undefined;
+    lastReasoningSnapshot = undefined;
+    reasoningBeforeWork = undefined;
+    lastIdLessCommentaryId = undefined;
+    lastIdLessCommentaryBare = "";
     preambleText = "";
     preambleItemId = undefined;
     preambleAt = undefined;
     narrationText = "";
+    modelWaitText = "";
+    diffStatTracker.reset();
+    lastStartRendered = false;
+  };
+  const clearProgressState = (suppressed: boolean) => {
+    clearActivityState(suppressed);
     planSteps = undefined;
     planExplanation = "";
+    planExplanationFormat = undefined;
+  };
+
+  const publish = async (options?: { flush?: boolean }): Promise<boolean> => {
+    if (!params.update) {
+      return false;
+    }
+    let blocks: Array<{ text: string; format: "plain" | "markdown" }> = [];
+    const text = formatDraftText(lines, {
+      onPreparedBlocks: (prepared) => {
+        blocks = prepared;
+      },
+    });
+    const statusFormat = resolveStatusText().format;
+    const diffStat = resolveDiffStat();
+    const structuredStateChanged =
+      params.updateOnLineChange === true &&
+      (lines !== lastRenderedLines || hasDiffStatChanged(diffStat));
+    if (
+      !text ||
+      (text === lastRenderedText &&
+        statusFormat === lastRenderedStatusFormat &&
+        !structuredStateChanged)
+    ) {
+      return false;
+    }
+    const renderedDiffStat = diffStat && {
+      files: diffStat.files,
+      added: diffStat.added,
+      removed: diffStat.removed,
+    };
+    const observed = await settleProgressVisibilityCallbackResult(
+      params.update(text, {
+        ...options,
+        lines,
+        snapshot: {
+          ...getSnapshot(),
+          ...(blocks.some((block) => block.format === "plain") ? { preparedBlocks: blocks } : {}),
+        },
+      }),
+    );
+    if (observed.visible) {
+      lastRenderedText = text;
+      lastRenderedStatusFormat = statusFormat;
+      lastRenderedLines = lines;
+      lastRenderedDiffStat = renderedDiffStat;
+    }
+    return observed.visible;
   };
 
   const render = async (options?: { flush?: boolean }): Promise<boolean> => {
-    if (!params.active || params.mode !== "progress" || finalReplyStarted || finalReplyDelivered) {
+    if (!isTurnActive() || params.mode !== "progress") {
       return false;
     }
-    const text = formatDraftText();
-    const linesChanged = params.updateOnLineChange === true && lines !== lastRenderedLines;
-    if (!text || (text === lastRenderedText && !linesChanged)) {
-      return false;
-    }
-    lastRenderedText = text;
-    lastRenderedLines = lines;
-    await params.update(text, { ...options, lines: [...lines] });
-    return true;
+    return await publish(options);
   };
 
   const schedulePreambleExpiryRefresh = () => {
@@ -267,9 +283,8 @@ export function createChannelProgressDraftCompositor(params: {
       !preambleText ||
       !narrationText ||
       preambleAt === undefined ||
-      !gate.hasStarted ||
-      finalReplyStarted ||
-      finalReplyDelivered
+      !gate?.hasStarted ||
+      finalReplyStarted
     ) {
       return;
     }
@@ -285,38 +300,73 @@ export function createChannelProgressDraftCompositor(params: {
     }, remaining);
   };
 
-  const gate = createChannelProgressDraftGate({
-    onStart: async () => {
-      await render({ flush: true });
-      schedulePreambleExpiryRefresh();
-    },
-    setTimeoutFn,
-    clearTimeoutFn,
-  });
+  const gate =
+    params.update &&
+    createChannelProgressDraftGate({
+      onStart: async () => {
+        lastStartRendered = await render({ flush: true });
+        schedulePreambleExpiryRefresh();
+      },
+      setTimeoutFn,
+      clearTimeoutFn,
+    });
 
-  const clearLine = async (lineId: string) => {
-    const nextLines = removeChannelProgressDraftLine(lines, lineId);
-    if (nextLines === lines) {
-      return;
+  const startAndRender = async (options?: { flush?: boolean }): Promise<boolean> => {
+    const alreadyStarted = gate?.hasStarted;
+    if (!alreadyStarted) {
+      lastStartRendered = false;
     }
-    lines = nextLines;
-    if (!gate.hasStarted) {
-      return;
+    await gate?.startNow();
+    if (!gate?.hasStarted) {
+      return false;
     }
-    const text = formatDraftText();
-    if (text) {
-      await render();
-      return;
+    return alreadyStarted ? await render(options) : lastStartRendered;
+  };
+
+  const noteWorkAndRender = async (): Promise<boolean> => {
+    const alreadyStarted = gate?.hasStarted;
+    const progressActive = await gate?.noteWork();
+    return (alreadyStarted || progressActive) && gate?.hasStarted ? await render() : false;
+  };
+
+  const renderAfterRetraction = async (): Promise<boolean> => {
+    if (!isTurnActive() || !params.update || (params.mode === "progress" && !gate?.hasStarted)) {
+      return false;
+    }
+    if (
+      lines.length ||
+      resolveStatusText().text ||
+      planSteps?.length ||
+      formatChannelProgressDraftDiffStat(resolveDiffStat())
+    ) {
+      return await publish();
+    }
+    if (!params.deleteCurrent) {
+      return lastRenderedText ? await publish() : false;
     }
     lastRenderedText = "";
-    await params.deleteCurrent?.();
+    await params.deleteCurrent();
+    return true;
   };
+
+  const clearLine = async (lineId: string) => {
+    const nextLines =
+      toolRuns?.remove(lines, lineId) ?? removeChannelProgressDraftLine(lines, lineId);
+    if (nextLines === lines) {
+      return false;
+    }
+    lines = nextLines;
+    return await renderAfterRetraction();
+  };
+
+  const mergeLine = (line: ChannelProgressDraftCompositorLine) =>
+    toolRuns ? toolRuns.merge(lines, line) : mergeUncompactedLine(lines, line);
 
   const noteProgress = async (
     line?: ChannelProgressDraftCompositorLine,
-    options?: { toolName?: string; startImmediately?: boolean },
+    options?: ChannelProgressDraftNoteOptions,
   ) => {
-    if (!params.active || finalReplyStarted || finalReplyDelivered) {
+    if (!isTurnActive()) {
       return false;
     }
     if (options?.toolName !== undefined && !isChannelProgressDraftWorkToolName(options.toolName)) {
@@ -332,26 +382,34 @@ export function createChannelProgressDraftCompositor(params: {
     if (params.mode !== "progress" && !previewToolProgressEnabled) {
       return false;
     }
-    const progressLine = typeof line === "object" && line !== undefined ? line : normalized;
-    const shouldStoreLine = previewToolProgressEnabled;
-    const nextLines = shouldStoreLine
-      ? mergeChannelProgressDraftLine(lines, progressLine, {
-          maxLines: resolveChannelProgressDraftMaxLines(params.entry),
-        })
-      : lines;
-    if (shouldStoreLine && nextLines === lines) {
+    const progressLine = typeof line === "object" ? line : normalized;
+    const shouldStoreLine =
+      !quietProgress ||
+      options?.reasoningLine === true ||
+      (typeof progressLine === "object" &&
+        (progressLine.kind === "approval" ||
+          (toolProgress !== false &&
+            (progressLine.kind === "operation-status" ||
+              progressLine.kind === "subagent-status"))));
+    const needsAttention =
+      shouldStoreLine &&
+      (isChannelProgressPriorityLine(progressLine) ||
+        (typeof progressLine === "object" && progressLine.status?.toLowerCase() === "failed"));
+    const shouldStartImmediately = shouldStoreLine && isChannelProgressAttentionLine(progressLine);
+    const nextLines = shouldStoreLine ? mergeLine(progressLine) : lines;
+    const lineChanged = nextLines !== lines;
+    const hasUnconfirmedRender = params.update && formatDraftText(nextLines) !== lastRenderedText;
+    const diffStatChanged =
+      params.updateOnLineChange === true && hasDiffStatChanged(resolveDiffStat());
+    if (shouldStoreLine && !lineChanged && !hasUnconfirmedRender && !diffStatChanged) {
       return false;
     }
-    // A work line lands between reasoning bursts: commit the current thinking
-    // line so the next thought appends as its own line, interleaved with tools
-    // in arrival order, instead of replacing the prior thought.
-    if (shouldStoreLine) {
-      reasoningRawText = "";
+    if (!options?.reasoningLine && (quietProgress || (shouldStoreLine && lineChanged))) {
+      reasoningBeforeWork = lastReasoningSnapshot;
+      reasoningProgress.reset();
       lastReasoningLine = undefined;
     }
-    if (shouldStoreLine && params.tryNativeUpdate) {
-      // Native draft updates get unformatted text; if the channel accepts it,
-      // keep local state aligned without sending a generic draft message.
+    if (shouldStoreLine && params.update && params.tryNativeUpdate) {
       const text = formatDraftText(nextLines, { formatted: false });
       if (text && (await params.tryNativeUpdate(text))) {
         lines = nextLines;
@@ -362,35 +420,26 @@ export function createChannelProgressDraftCompositor(params: {
     }
     lines = nextLines;
     if (params.mode !== "progress") {
-      if (!shouldStoreLine) {
-        return false;
-      }
-      const text = formatDraftText();
-      if (!text || text === lastRenderedText) {
-        return false;
-      }
-      lastRenderedText = text;
-      lastRenderedLines = lines;
-      await params.update(text, { lines: [...lines] });
-      return true;
+      return shouldStoreLine ? await publish() : false;
     }
-    if (options?.startImmediately || params.shouldStartNow?.(line)) {
-      const alreadyStarted = gate.hasStarted;
-      await gate.startNow();
-      if (!gate.hasStarted) {
-        return false;
-      }
-      return alreadyStarted ? await render() : true;
+    if (options?.startImmediately || params.shouldStartNow?.(line) || shouldStartImmediately) {
+      const flush = options?.flush === true || needsAttention;
+      return await startAndRender(flush ? { flush: true } : undefined);
     }
-    const alreadyStarted = gate.hasStarted;
-    const progressActive = await gate.noteWork();
-    if ((alreadyStarted || progressActive) && gate.hasStarted) {
-      return await render();
-    }
-    return false;
+    return await noteWorkAndRender();
   };
 
-  return {
+  const progressEventHandlers = createChannelProgressDraftEventHandlers({
+    entry: params.entry,
+    preparedItems: params.preparedItems,
+    toolIcons: params.toolIcons,
+    pushLine: noteProgress,
+    onTool: diffStatTracker.stageToolEvent,
+    onItem: diffStatTracker.commitItemEvent,
+    ...(params.buildProgressEventLine ? { buildLine: params.buildProgressEventLine } : {}),
+  });
+
+  const compositor = {
     get previewToolProgressEnabled() {
       return previewToolProgressEnabled;
     },
@@ -401,131 +450,152 @@ export function createChannelProgressDraftCompositor(params: {
       return suppressDefaultToolProgressMessages;
     },
     get hasStarted() {
-      return gate.hasStarted;
+      return gate?.hasStarted ?? false;
     },
     get isVisible() {
-      return gate.hasStarted && !finalReplyStarted && !finalReplyDelivered;
+      return Boolean(lastRenderedText) && !finalReplyStarted;
     },
     get hasStatusHeadline() {
-      return Boolean(resolveStatusText());
+      return Boolean(resolveStatusText().text);
     },
     get hasPlanProgress() {
       return Boolean(planSteps?.length);
     },
     getSnapshot,
+    getText: () => formatDraftText(),
     markFinalReplyStarted() {
       finalReplyStarted = true;
-      // Final delivery must disarm the delayed start before async delivery work.
-      // Queued turns reopen the gate through beginNewTurn().
-      gate.cancel();
+      modelWaitText = "";
+      gate?.cancel();
       clearPreambleExpiryTimer();
     },
     markFinalReplyDelivered() {
-      finalReplyDelivered = true;
+      finalReplyStarted = true;
+      modelWaitText = "";
       clearPreambleExpiryTimer();
     },
-    // Authoritative queued admission may force reset after a silent turn;
-    // ordinary assistant boundaries still require a settled final.
     beginNewTurn(options?: { force?: boolean }) {
-      if (options?.force !== true && !finalReplyStarted && !finalReplyDelivered) {
+      if (options?.force !== true && !finalReplyStarted) {
         return false;
       }
       finalReplyStarted = false;
-      finalReplyDelivered = false;
-      gate.reset();
+      gate?.reset();
       clearProgressState(false);
       return true;
     },
     reset() {
       clearProgressState(false);
     },
-    resetReasoningProgress() {
-      reasoningRawText = "";
+    resetActivity(options?: { suppressed?: boolean }) {
+      clearActivityState(options?.suppressed === true);
     },
-    mergeReasoningProgress,
+    beginAssistantMessage() {
+      if (progressSuppressed) {
+        clearActivityState(false);
+      }
+      reasoningProgress.reset();
+    },
+    resetReasoningProgress(this: void) {
+      reasoningProgress.reset();
+    },
+    mergeReasoningProgress: reasoningProgress.merge,
     suppress() {
       clearProgressState(true);
     },
     cancel() {
-      gate.cancel();
+      modelWaitText = "";
+      gate?.cancel();
       clearPreambleExpiryTimer();
     },
-    start() {
-      return gate.startNow();
+    async start() {
+      await gate?.startNow();
     },
     async noteActivity(options?: { startImmediately?: boolean }) {
-      if (
-        !params.active ||
-        params.mode !== "progress" ||
-        progressSuppressed ||
-        finalReplyStarted ||
-        finalReplyDelivered
-      ) {
+      if (!canUpdateProgress()) {
         return false;
       }
       if (options?.startImmediately) {
-        await gate.startNow();
-        return gate.hasStarted ? await render({ flush: true }) : false;
+        return await startAndRender({ flush: true });
       }
-      const alreadyStarted = gate.hasStarted;
-      const progressActive = await gate.noteWork();
-      if ((alreadyStarted || progressActive) && gate.hasStarted) {
-        return await render();
-      }
-      return false;
+      return await noteWorkAndRender();
     },
     pushToolProgress: noteProgress,
-    async pushPlanProgress(
-      steps?: AgentPlanStep[],
-      options?: { explanation?: string },
-    ): Promise<boolean> {
-      if (
-        !params.active ||
-        params.mode !== "progress" ||
-        progressSuppressed ||
-        finalReplyStarted ||
-        finalReplyDelivered
-      ) {
-        return false;
-      }
-      planSteps = steps && steps.length > 0 ? steps.map((entry) => ({ ...entry })) : undefined;
-      planExplanation = options?.explanation?.replace(/\s+/g, " ").trim() ?? "";
-      if (!planSteps && !planExplanation) {
-        if (!gate.hasStarted) {
+    ...progressEventHandlers,
+    pushItemEvent: async (payload: Parameters<typeof progressEventHandlers.pushItemEvent>[0]) => {
+      if (payload.kind === "model-wait") {
+        if (!canUpdateProgress()) {
           return false;
         }
-        const rendered = await render();
-        if (rendered || formatDraftText()) {
-          return rendered;
-        }
-        lastRenderedText = "";
-        await params.deleteCurrent?.();
-        return true;
+        modelWaitText = payload.phase === "end" ? "" : (payload.progressText ?? "");
+        return modelWaitText
+          ? await startAndRender({ flush: true })
+          : await renderAfterRetraction();
       }
-      const alreadyStarted = gate.hasStarted;
-      await gate.startNow();
-      if (!gate.hasStarted) {
+      if (params.showWorkStatus && quietProgress && canUpdateProgress()) {
+        const status = projectChannelWorkStatus(payload, { toolIcons: params.toolIcons });
+        const current = lines.find(
+          (line) => typeof line === "object" && line.kind === "operation-status",
+        );
+        if (
+          status &&
+          (payload.kind === "subagent" ||
+            payload.phase !== "end" ||
+            !current ||
+            (typeof current === "object" && current.id === status.id))
+        ) {
+          diffStatTracker.commitItemEvent(payload);
+          if (current && payload.kind !== "subagent") {
+            lines = lines.filter(
+              (line) => typeof line !== "object" || line.kind !== "operation-status",
+            );
+          }
+          return await noteProgress(status);
+        }
+      }
+      return await routePreparedProgressItem({
+        payload,
+        progressMode: params.mode === "progress",
+        commentary: commentaryProgressEnabled,
+        handlers: progressEventHandlers,
+        clearLine,
+        pushCommentary: (text, options) => compositor.pushCommentaryProgress(text, options),
+        pushHeadline: (text, options) => compositor.pushPreambleHeadline(text, options),
+      });
+    },
+    async pushApprovalEvent(
+      payload: Parameters<typeof progressEventHandlers.pushApprovalEvent>[0],
+    ) {
+      if (payload.phase === "resolved" && payload.approvalId) {
+        toolRuns?.breakRun();
+        return await clearLine(`approval:${payload.approvalId}`);
+      }
+      return await progressEventHandlers.pushApprovalEvent(payload);
+    },
+    async pushPlanProgress(
+      steps?: AgentPlanStep[],
+      options?: { explanation?: string; explanationFormat?: "plain" },
+    ): Promise<boolean> {
+      if (!isTurnActive() || progressSuppressed) {
         return false;
       }
-      if (alreadyStarted) {
-        await render();
+      if (params.mode !== "progress" && !previewToolProgressEnabled) {
+        return false;
       }
-      return true;
+      transferredStatus = undefined;
+      toolRuns?.breakRun();
+      planSteps = steps?.length ? steps : undefined;
+      planExplanation = (options?.explanation ?? "").replace(/\s+/g, " ").trim();
+      planExplanationFormat = options?.explanationFormat;
+      if (!planSteps && !planExplanation) {
+        return await renderAfterRetraction();
+      }
+      return params.mode === "progress" ? await startAndRender() : await publish({ flush: true });
     },
     async pushPreambleHeadline(text?: string, options?: { itemId?: string }) {
-      if (!params.active || params.mode !== "progress" || progressSuppressed) {
+      if (!canUpdateProgress()) {
         return false;
       }
-      // The opt-in commentary lane already renders every preamble as an
-      // interleaved 💬 line; letting the headline also consume it would
-      // replace those documented lines with a duplicate status paragraph.
-      // Deliberate: the headline itself is default-on presentation of the
-      // typed preamble (owner decision, #105872); `commentary` only picks the
-      // interleaved-lane presentation, it is not a preamble kill switch.
       if (commentaryProgressEnabled) {
-        return false;
-      }
-      if (finalReplyStarted || finalReplyDelivered) {
         return false;
       }
       const itemId = options?.itemId?.trim() || undefined;
@@ -533,8 +603,6 @@ export function createChannelProgressDraftCompositor(params: {
         .replace(/\s+/g, " ")
         .trim();
       if (!normalized) {
-        // Retractions must identify the currently displayed preamble. A late
-        // retraction for an older item must not clear a newer headline.
         if (!itemId || itemId !== preambleItemId) {
           return false;
         }
@@ -542,70 +610,52 @@ export function createChannelProgressDraftCompositor(params: {
         preambleItemId = undefined;
         preambleAt = undefined;
         clearPreambleExpiryTimer();
-        if (!gate.hasStarted) {
-          return false;
-        }
-        const rendered = await render();
-        if (rendered || formatDraftText()) {
-          return rendered;
-        }
-        lastRenderedText = "";
-        await params.deleteCurrent?.();
-        return true;
+        return await renderAfterRetraction();
       }
       const isNewPreambleItem = Boolean(itemId && itemId !== preambleItemId);
-      if (isNewPreambleItem) {
-        preambleItemId = itemId;
-      } else if (!itemId) {
-        preambleItemId = undefined;
-      }
+      preambleItemId = itemId;
       if (normalized === preambleText && !isNewPreambleItem) {
         return false;
       }
+      transferredStatus = undefined;
+      toolRuns?.breakRun();
       preambleText = normalized;
       preambleAt = now();
       schedulePreambleExpiryRefresh();
-      // Work activity owns the delayed start gate. Retain preambles from fast
-      // turns without making their draft visible.
-      return gate.hasStarted ? await render() : false;
+      return gate?.hasStarted ? await render() : false;
     },
     async pushNarrationProgress(text?: string) {
-      if (!params.active || params.mode !== "progress" || progressSuppressed) {
+      if (!canUpdateProgress()) {
         return false;
       }
-      if (finalReplyStarted || finalReplyDelivered) {
-        return false;
-      }
-      const normalized = text?.replace(/\s+/g, " ").trim() ?? "";
+      const normalized = (text ?? "").replace(/\s+/g, " ").trim();
       if (normalized === narrationText) {
         return false;
       }
+      transferredStatus = undefined;
       if (!normalized) {
-        // Release stopped narration without retracting the model's headline;
-        // raw tool lines return only when no preamble remains.
         narrationText = "";
         clearPreambleExpiryTimer();
         return await render();
       }
       narrationText = normalized;
       schedulePreambleExpiryRefresh();
-      // Tool activity owns the delayed start gate. Narration may arrive while
-      // that timer is pending; retain the newest text without flashing a draft
-      // for a turn that finishes inside the grace period.
-      return gate.hasStarted ? await render() : false;
+      return gate?.hasStarted ? await render() : false;
     },
     async pushReasoningProgress(text?: string, options?: { snapshot?: boolean }) {
-      if (
-        !params.active ||
-        params.mode !== "progress" ||
-        !text ||
-        progressSuppressed ||
-        finalReplyDelivered ||
-        !thinkingProgressEnabled
-      ) {
+      if (!canUpdateProgress() || !text || !thinkingProgressEnabled) {
         return false;
       }
-      const normalized = mergeReasoningProgress(text, options);
+      let normalized = reasoningProgress.merge(text, options);
+      lastReasoningSnapshot = options?.snapshot ? { text, normalized } : undefined;
+      if (
+        options?.snapshot &&
+        reasoningBeforeWork &&
+        (text === reasoningBeforeWork.text || text.startsWith(`${reasoningBeforeWork.text}\n\n`)) &&
+        normalized.startsWith(reasoningBeforeWork.normalized)
+      ) {
+        normalized = normalized.slice(reasoningBeforeWork.normalized.length).trimStart();
+      }
       if (!normalized) {
         return false;
       }
@@ -617,28 +667,31 @@ export function createChannelProgressDraftCompositor(params: {
         return false;
       }
       const displayLine = `${reasoningLinePrefix}${compactLine}`;
-      // Reasoning streams usually arrive as deltas. Replace the previous
-      // reasoning line so the draft stays compact instead of appending noise.
       const priorIndex =
         lastReasoningLine === undefined ? -1 : lines.lastIndexOf(lastReasoningLine);
-      if (priorIndex >= 0) {
+      if (params.presentation === "summary") {
+        lines = mergeLine({
+          id: "reasoning",
+          kind: "item",
+          text: stripLaneItalics(compactLine),
+          label: "Reasoning",
+          prefix: false,
+        });
+      } else if (priorIndex >= 0) {
         lines = [...lines];
         lines[priorIndex] = displayLine;
       } else {
-        lines = [...lines, displayLine].slice(-resolveChannelProgressDraftMaxLines(params.entry));
+        lines = mergeLine(displayLine);
       }
       lastReasoningLine = displayLine;
-      const progressActive = await gate.noteWork();
-      if (progressActive && gate.hasStarted) {
+      const progressActive = await gate?.noteWork();
+      if (progressActive && gate?.hasStarted) {
         return await render();
       }
       return false;
     },
-    async pushCommentaryProgress(text?: string, options?: { itemId?: string }) {
-      if (!params.active || params.mode !== "progress" || !commentaryProgressEnabled) {
-        return false;
-      }
-      if (finalReplyStarted || finalReplyDelivered) {
+    async pushCommentaryProgress(text?: string, options?: { itemId?: string; complete?: boolean }) {
+      if (!isTurnActive() || params.mode !== "progress" || !commentaryProgressEnabled) {
         return false;
       }
       const itemId = options?.itemId?.trim();
@@ -646,10 +699,15 @@ export function createChannelProgressDraftCompositor(params: {
         return false;
       }
       const normalized = normalizeCommentaryProgressText(text ?? "");
-      const lineId = itemId ? `commentary:${itemId}` : normalized ? `commentary:${normalized}` : "";
+      const bareNormalized = stripLaneItalics(normalized);
+      const lineId = resolveCommentaryLineId({
+        itemId,
+        normalized,
+        bareNormalized,
+        lastIdLessCommentaryId,
+        lastIdLessCommentaryBare,
+      });
       if (!normalized) {
-        // Empty commentary with an item id means the producer retracted that
-        // item; remove its draft line if it was already rendered.
         if (lineId) {
           await clearLine(lineId);
         }
@@ -657,27 +715,19 @@ export function createChannelProgressDraftCompositor(params: {
       }
       const line: ChannelProgressDraftLine = {
         id: lineId,
-        // The lane marker (💬, matching 🧠 thinking / 🛠️ tools) is a per-channel
-        // presentation choice supplied via commentaryLinePrefix; default none.
-        text: `${commentaryLinePrefix}${commentaryItalics ? normalized : stripLaneItalics(normalized)}`,
+        text: `${commentaryLinePrefix}${commentaryItalics ? normalized : bareNormalized}`,
         kind: "item",
         label: "Commentary",
         prefix: false,
+        ...(options?.complete !== undefined ? { complete: options.complete } : {}),
       };
-      lines = mergeChannelProgressDraftLine(lines, line, {
-        maxLines: resolveChannelProgressDraftMaxLines(params.entry),
-      });
-      const alreadyStarted = gate.hasStarted;
-      await gate.startNow();
-      if (!gate.hasStarted) {
-        return false;
+      lines = mergeLine(line);
+      if (!itemId) {
+        lastIdLessCommentaryId = lineId;
+        lastIdLessCommentaryBare = bareNormalized;
       }
-      if (alreadyStarted) {
-        await render();
-      }
-      // True means the sanitized commentary was accepted into the visible
-      // lane. A first item renders inside gate.onStart, not this call site.
-      return true;
+      return await startAndRender();
     },
   };
+  return compositor;
 }

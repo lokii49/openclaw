@@ -1,21 +1,41 @@
+import type {
+  RuntimeTargetIssue,
+  WorkerSlotSummary,
+} from "../../packages/gateway-protocol/src/schema/environments.js";
 import type { NodePluginToolDescriptor } from "../../packages/gateway-protocol/src/schema/nodes.js";
+import type { ComputerUseCapabilityDescriptor } from "../plugins/computer-use-contract.js";
+import type { NodeHostStats } from "./node-host-stats.js";
 
-/** Node record returned by gateway node-list endpoints. */
-export type NodeListNode = {
+export type NodeWorkerBundleStatus =
+  | { status: "installed"; version: string }
+  | { status: "missing" };
+
+type NodeIdentityMetadata = {
   nodeId: string;
   displayName?: string;
   platform?: string;
   version?: string;
   coreVersion?: string;
   uiVersion?: string;
+  remoteIp?: string;
+};
+
+export type NodeListNode = NodeIdentityMetadata & {
   clientId?: string;
   clientMode?: string;
-  remoteIp?: string;
+  gatewayLocal?: boolean;
   deviceFamily?: string;
   modelIdentifier?: string;
   pathEnv?: string;
   caps?: string[];
   commands?: string[];
+  computerUse?: ComputerUseCapabilityDescriptor;
+  sessionHost?: boolean;
+  workerHost?: { deviceFolders?: true; requesterProcessStop?: boolean };
+  workerSlots?: WorkerSlotSummary;
+  hostStats?: NodeHostStats;
+  workerBundle?: NodeWorkerBundleStatus;
+  issues?: readonly RuntimeTargetIssue[];
   nodePluginTools?: NodePluginToolDescriptor[];
   permissions?: Record<string, boolean>;
   approvalState?: "approved" | "pending-approval" | "pending-reapproval" | "unapproved";
@@ -26,6 +46,8 @@ export type NodeListNode = {
   paired?: boolean;
   connected?: boolean;
   connectedAtMs?: number;
+  lastConnectedAtMs?: number;
+  lastDisconnectedAtMs?: number;
   lastActiveAtMs?: number;
   presenceUpdatedAtMs?: number;
   active?: boolean;
@@ -34,30 +56,15 @@ export type NodeListNode = {
   approvedAtMs?: number;
 };
 
-/** Pending pairing/access request shown to operators. */
-export type PendingRequest = {
+export type PendingRequest = NodeIdentityMetadata & {
   requestId: string;
-  nodeId: string;
-  displayName?: string;
-  platform?: string;
-  version?: string;
-  coreVersion?: string;
-  uiVersion?: string;
-  remoteIp?: string;
   ts: number;
   commands?: string[];
   requiredApproveScopes?: Array<"operator.pairing" | "operator.write" | "operator.admin">;
 };
 
-/** Persisted paired node entry with permission metadata. */
-export type PairedNode = {
-  nodeId: string;
-  displayName?: string;
-  platform?: string;
-  version?: string;
-  coreVersion?: string;
-  uiVersion?: string;
-  remoteIp?: string;
+export type PairedNode = NodeIdentityMetadata & {
+  commands?: string[];
   permissions?: Record<string, boolean>;
   createdAtMs?: number;
   approvedAtMs?: number;
@@ -66,7 +73,6 @@ export type PairedNode = {
   lastSeenReason?: string;
 };
 
-/** Combined pairing list result used by CLI/UI node approval surfaces. */
 export type PairingList = {
   pending: PendingRequest[];
   paired: PairedNode[];

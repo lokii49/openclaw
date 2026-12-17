@@ -1,8 +1,11 @@
-// Line plugin module implements monitor behavior.
-import type { webhook } from "@line/bot-sdk";
+import { resolveHumanDelayConfig } from "openclaw/plugin-sdk/agent-runtime";
+import type { ChannelAccountSnapshot } from "openclaw/plugin-sdk/channel-contract";
 import { hasFinalInboundReplyDispatch } from "openclaw/plugin-sdk/channel-inbound";
+import { resolveChannelStreamingBlockEnabled } from "openclaw/plugin-sdk/channel-outbound";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import { chunkMarkdownText } from "openclaw/plugin-sdk/reply-runtime";
+import { channelReadyPatch, channelStoppedPatch } from "openclaw/plugin-sdk/gateway-runtime";
+import { getAgentScopedMediaLocalRoots } from "openclaw/plugin-sdk/media-local-roots";
+import { resolveSendableOutboundReplyParts } from "openclaw/plugin-sdk/reply-payload";
 import {
   danger,
   logVerbose,
@@ -10,38 +13,23 @@ import {
   type RuntimeEnv,
 } from "openclaw/plugin-sdk/runtime-env";
 import {
-  isRequestBodyLimitError,
-  normalizePluginHttpPath,
-  normalizeWebhookPath,
+  canonicalizeWebhookRouteKey,
   registerWebhookTargetWithPluginRoute,
-  requestBodyErrorToText,
-  resolveSingleWebhookTarget,
+  resolveWebhookPath,
 } from "openclaw/plugin-sdk/webhook-ingress";
 import {
   beginWebhookRequestPipelineOrReject,
   createWebhookInFlightLimiter,
 } from "openclaw/plugin-sdk/webhook-request-guards";
-import { resolveDefaultLineAccountId } from "./accounts.js";
+import { resolveDefaultLineAccountId, resolveLineAccount } from "./accounts.js";
 import { deliverLineAutoReply } from "./auto-reply-delivery.js";
 import { createLineBot } from "./bot.js";
-import { processLineMessage } from "./markdown-to-line.js";
-import { resolveLineDurableReplyOptions } from "./monitor-durable.js";
-import { buildLineMediaMessage } from "./outbound-media.js";
+import { prepareLineReplyPayload } from "./rich-messages.js";
 import { getLineRuntime } from "./runtime.js";
-import {
-  createFlexMessage,
-  createLocationMessage,
-  createQuickReplyItems,
-  getUserDisplayName,
-  pushMessagesLine,
-  replyMessageLine,
-  showLoadingAnimation,
-} from "./send.js";
-import { buildTemplateMessageFromPayload } from "./template-messages.js";
-import type { LineChannelData, ResolvedLineAccount } from "./types.js";
-import { createLineNodeWebhookHandler, readLineWebhookRequestBody } from "./webhook-node.js";
+import { showLoadingAnimation } from "./send.js";
+import type { LineChannelData } from "./types.js";
+import { createLineNodeWebhookHandler } from "./webhook-node.js";
 import { LineWebhookTerminalDeliveryError } from "./webhook-spool.js";
-import { parseLineWebhookBody, validateLineSignature } from "./webhook-utils.js";
 
 interface MonitorLineProviderOptions {
   channelAccessToken: string;
@@ -50,19 +38,11 @@ interface MonitorLineProviderOptions {
   config: OpenClawConfig;
   runtime: RuntimeEnv;
   abortSignal?: AbortSignal;
-  webhookUrl?: string;
   webhookPath?: string;
-}
-
-interface LineProviderMonitor {
-  account: ResolvedLineAccount;
-  handleWebhook: (body: webhook.CallbackRequest) => Promise<void>;
-  stop: () => Promise<void>;
+  statusSink?: (patch: Omit<ChannelAccountSnapshot, "accountId">) => void;
 }
 
 const lineWebhookInFlightLimiter = createWebhookInFlightLimiter();
-const LINE_WEBHOOK_PREAUTH_MAX_BODY_BYTES = 64 * 1024;
-const LINE_WEBHOOK_PREAUTH_BODY_TIMEOUT_MS = 5_000;
 
 type LineWebhookTarget = {
   accountId: string;
@@ -74,43 +54,7 @@ type LineWebhookTarget = {
 
 const lineWebhookTargets = new Map<string, LineWebhookTarget[]>();
 
-function startLineLoadingKeepalive(params: {
-  cfg: OpenClawConfig;
-  userId: string;
-  accountId?: string;
-  intervalMs?: number;
-  loadingSeconds?: number;
-}): () => void {
-  const intervalMs = params.intervalMs ?? 18_000;
-  const loadingSeconds = params.loadingSeconds ?? 20;
-  let stopped = false;
-
-  const trigger = () => {
-    if (stopped) {
-      return;
-    }
-    void showLoadingAnimation(params.userId, {
-      cfg: params.cfg,
-      accountId: params.accountId,
-      loadingSeconds,
-    }).catch(() => {});
-  };
-
-  trigger();
-  const timer = setInterval(trigger, intervalMs);
-
-  return () => {
-    if (stopped) {
-      return;
-    }
-    stopped = true;
-    clearInterval(timer);
-  };
-}
-
-export async function monitorLineProvider(
-  opts: MonitorLineProviderOptions,
-): Promise<LineProviderMonitor> {
+export async function monitorLineProvider(opts: MonitorLineProviderOptions) {
   const {
     channelAccessToken,
     channelSecret,
@@ -119,6 +63,7 @@ export async function monitorLineProvider(
     runtime,
     abortSignal,
     webhookPath,
+    statusSink,
   } = opts;
   const resolvedAccountId = accountId ?? resolveDefaultLineAccountId(config);
   const token = channelAccessToken.trim();
@@ -132,37 +77,46 @@ export async function monitorLineProvider(
   }
 
   const bot = createLineBot({
-    channelAccessToken: token,
-    channelSecret: secret,
     accountId,
     runtime,
     config,
     onMessage: async (ctx, deliveryControl) => {
-      if (!ctx) {
-        return;
-      }
-
       const { ctxPayload, replyToken, route } = ctx;
+      const turnConfig = deliveryControl.cfg;
+      const userId = ctx.isGroup ? undefined : ctx.userId;
+      const replyPipeline = userId
+        ? {
+            typing: {
+              start: () =>
+                showLoadingAnimation(userId, { cfg: turnConfig, accountId: ctx.accountId }),
+              keepaliveIntervalMs: 18_000,
+              maxDurationMs: 0,
+              onStartError: () => {},
+            },
+          }
+        : {};
 
-      const shouldShowLoading = Boolean(ctx.userId && !ctx.isGroup);
-
-      const displayNamePromise = ctx.userId
-        ? getUserDisplayName(ctx.userId, { cfg: config, accountId: ctx.accountId })
-        : Promise.resolve(ctxPayload.From);
-
-      const stopLoading = shouldShowLoading
-        ? startLineLoadingKeepalive({
-            cfg: config,
-            userId: ctx.userId!,
-            accountId: ctx.accountId,
-          })
-        : null;
-
-      const displayName = await displayNamePromise;
-      logVerbose(`line: received message from ${displayName} (${ctxPayload.From})`);
       let replyTokenUsed = false;
       let turnAdopted = false;
       const ingressLifecycle = deliveryControl.turnAdoptionLifecycle;
+      const turnAbortSignal = ingressLifecycle?.abortSignal;
+      const skillFilter = ctx.skillFilter;
+      const blockStreaming =
+        resolveChannelStreamingBlockEnabled(
+          resolveLineAccount({ cfg: turnConfig, accountId: route.accountId }).config,
+        ) ?? resolveChannelStreamingBlockEnabled(turnConfig.channels?.line);
+      const disableBlockStreaming =
+        typeof blockStreaming === "boolean" ? !blockStreaming : undefined;
+      const { pendingGroupHistory } = deliveryControl;
+      const replyOptions =
+        turnAbortSignal || skillFilter || disableBlockStreaming !== undefined || pendingGroupHistory
+          ? {
+              ...(pendingGroupHistory ? { pendingGroupHistory } : {}),
+              ...(turnAbortSignal ? { abortSignal: turnAbortSignal } : {}),
+              ...(skillFilter ? { skillFilter } : {}),
+              ...(disableBlockStreaming !== undefined ? { disableBlockStreaming } : {}),
+            }
+          : undefined;
 
       try {
         const textLimit = 5000;
@@ -185,34 +139,38 @@ export async function monitorLineProvider(
               rawText: ctxPayload.RawBody ?? ctxPayload.BodyForAgent ?? "",
             }),
             resolveTurn: () => ({
-              cfg: config,
+              cfg: turnConfig,
               channel: "line",
               accountId: route.accountId,
               route: { agentId: route.agentId, sessionKey: route.sessionKey },
               ctxPayload,
               record: ctx.turn.record,
-              replyPipeline: {},
-              ...(ingressLifecycle?.abortSignal
-                ? { replyOptions: { abortSignal: ingressLifecycle.abortSignal } }
-                : {}),
+              replyPipeline,
+              dispatcherOptions: {
+                humanDelay: resolveHumanDelayConfig(turnConfig, route.agentId),
+              },
+              ...(replyOptions ? { replyOptions } : {}),
               delivery: {
-                durable: (payload, info) =>
-                  resolveLineDurableReplyOptions({
-                    payload,
-                    infoKind: info.kind,
-                    to: ctxPayload.From,
-                    replyToken,
-                    replyTokenUsed,
-                  }),
+                preparePayload: (payload) => prepareLineReplyPayload(payload, ctxPayload.From),
+                durable: (payload, info) => {
+                  if (info.kind !== "final") {
+                    return false;
+                  }
+                  if (replyToken && !replyTokenUsed) {
+                    return false;
+                  }
+                  const lineData = payload.channelData?.line;
+                  if (lineData && Object.keys(lineData).length > 0) {
+                    return false;
+                  }
+                  const reply = resolveSendableOutboundReplyParts(payload);
+                  if (reply.hasMedia || !reply.hasText) {
+                    return false;
+                  }
+                  return { to: ctxPayload.From };
+                },
                 deliver: async (payload) => {
                   const lineData = (payload.channelData?.line as LineChannelData | undefined) ?? {};
-
-                  if (ctx.userId && !ctx.isGroup) {
-                    void showLoadingAnimation(ctx.userId, {
-                      cfg: config,
-                      accountId: ctx.accountId,
-                    }).catch(() => {});
-                  }
 
                   const deliveryResult = await deliverLineAutoReply({
                     payload,
@@ -221,32 +179,20 @@ export async function monitorLineProvider(
                     replyToken,
                     replyTokenUsed,
                     accountId: ctx.accountId,
-                    cfg: config,
+                    cfg: turnConfig,
+                    mediaAccess: {
+                      localRoots: getAgentScopedMediaLocalRoots(turnConfig, route.agentId),
+                    },
                     textLimit,
-                    deps: {
-                      buildTemplateMessageFromPayload,
-                      processLineMessage,
-                      chunkMarkdownText,
-                      replyMessageLine,
-                      createQuickReplyItems,
-                      pushMessagesLine,
-                      createFlexMessage,
-                      buildMediaMessage: buildLineMediaMessage,
-                      createLocationMessage,
-                      onReplyError: (replyErr) => {
-                        logVerbose(
-                          `line: reply token failed, falling back to push: ${String(replyErr)}`,
-                        );
-                      },
+                    onReplyError: (replyErr) => {
+                      logVerbose(
+                        `line: reply token failed, falling back to push: ${String(replyErr)}`,
+                      );
                     },
                   });
                   replyTokenUsed = deliveryResult.replyTokenUsed;
 
                   if (deliveryResult.status === "partial") {
-                    // Text reached the user but a rich/media bubble did not.
-                    // Surface the tagged partial failure after adopting the
-                    // consumed reply-token state so later blocks in this turn
-                    // route correctly without retrying text the user already saw.
                     throw deliveryResult.error;
                   }
 
@@ -272,154 +218,77 @@ export async function monitorLineProvider(
           );
         }
         throw err;
-      } finally {
-        stopLoading?.();
       }
     },
   });
 
-  const normalizedPath = normalizeWebhookPath(
-    normalizePluginHttpPath(webhookPath, "/line/webhook") ?? "/line/webhook",
-  );
-  const createScopedLineWebhookHandler = (target: LineWebhookTarget) =>
-    createLineNodeWebhookHandler({
-      channelSecret: target.channelSecret,
-      bot: target.bot,
-      runtime: target.runtime,
-    });
-  const { unregister: unregisterHttp } = registerWebhookTargetWithPluginRoute({
-    targetsByPath: lineWebhookTargets,
-    target: {
-      accountId: resolvedAccountId,
-      bot,
-      channelSecret: secret,
-      path: normalizedPath,
-      runtime,
-    },
-    route: {
-      auth: "plugin",
-      pluginId: "line",
-      accountId: resolvedAccountId,
-      log: (msg) => logVerbose(msg),
-      handler: async (req, res) => {
-        const targets = lineWebhookTargets.get(normalizedPath) ?? [];
-        const firstTarget = targets[0];
-        if (req.method !== "POST") {
-          if (!firstTarget) {
-            res.statusCode = 404;
-            res.end("Not Found");
-            return;
-          }
-          await createScopedLineWebhookHandler(firstTarget)(req, res);
-          return;
-        }
-
-        const requestLifecycle = beginWebhookRequestPipelineOrReject({
-          req,
-          res,
-          inFlightLimiter: lineWebhookInFlightLimiter,
-          inFlightKey: `line:${normalizedPath}`,
-        });
-        if (!requestLifecycle.ok) {
-          return;
-        }
-
-        try {
-          const signatureHeader = req.headers["x-line-signature"];
-          const signature =
-            typeof signatureHeader === "string"
-              ? signatureHeader.trim()
-              : Array.isArray(signatureHeader)
-                ? (signatureHeader[0] ?? "").trim()
-                : "";
-
-          if (!signature) {
-            logVerbose("line: webhook missing X-Line-Signature header");
-            res.statusCode = 400;
-            res.setHeader("Content-Type", "application/json");
-            res.end(JSON.stringify({ error: "Missing X-Line-Signature header" }));
-            return;
-          }
-
-          const rawBody = await readLineWebhookRequestBody(
-            req,
-            LINE_WEBHOOK_PREAUTH_MAX_BODY_BYTES,
-            LINE_WEBHOOK_PREAUTH_BODY_TIMEOUT_MS,
-          );
-          const match = resolveSingleWebhookTarget(targets, (target) =>
-            validateLineSignature(rawBody, signature, target.channelSecret),
-          );
-          if (match.kind === "none") {
-            logVerbose("line: webhook signature validation failed");
-            res.statusCode = 401;
-            res.setHeader("Content-Type", "application/json");
-            res.end(JSON.stringify({ error: "Invalid signature" }));
-            return;
-          }
-          if (match.kind === "ambiguous") {
-            logVerbose("line: webhook signature matched multiple accounts");
-            res.statusCode = 401;
-            res.setHeader("Content-Type", "application/json");
-            res.end(JSON.stringify({ error: "Ambiguous webhook target" }));
-            return;
-          }
-
-          const body = parseLineWebhookBody(rawBody);
-          if (!body) {
-            res.statusCode = 400;
-            res.setHeader("Content-Type", "application/json");
-            res.end(JSON.stringify({ error: "Invalid webhook payload" }));
-            return;
-          }
-
-          if (body.events && body.events.length > 0) {
-            logVerbose(`line: received ${body.events.length} webhook events`);
-            await match.target.bot.handleWebhook(body);
-          }
-          res.statusCode = 200;
-          res.setHeader("Content-Type", "application/json");
-          res.end(JSON.stringify({ status: "ok" }));
-        } catch (err) {
-          if (isRequestBodyLimitError(err, "PAYLOAD_TOO_LARGE")) {
-            res.statusCode = 413;
-            res.setHeader("Content-Type", "application/json");
-            res.end(JSON.stringify({ error: "Payload too large" }));
-            return;
-          }
-          if (isRequestBodyLimitError(err, "REQUEST_BODY_TIMEOUT")) {
-            res.statusCode = 408;
-            res.setHeader("Content-Type", "application/json");
-            res.end(JSON.stringify({ error: requestBodyErrorToText("REQUEST_BODY_TIMEOUT") }));
-            return;
-          }
-          runtime.error?.(danger(`line webhook error: ${String(err)}`));
-          if (!res.headersSent) {
-            res.statusCode = 500;
-            res.setHeader("Content-Type", "application/json");
-            res.end(JSON.stringify({ error: "Internal server error" }));
-          }
-        } finally {
-          requestLifecycle.release();
-        }
-      },
-    },
+  const defaultPath = "/line/webhook";
+  const normalizedPath = resolveWebhookPath({ webhookPath, defaultPath }) ?? defaultPath;
+  const webhookRouteKey = canonicalizeWebhookRouteKey(normalizedPath);
+  const handleWebhook = createLineNodeWebhookHandler({
+    getTargets: () => lineWebhookTargets.get(webhookRouteKey) ?? [],
+    runtime,
   });
+  let unregisterHttp: () => void;
+  try {
+    ({ unregister: unregisterHttp } = registerWebhookTargetWithPluginRoute({
+      targetsByPath: lineWebhookTargets,
+      target: {
+        accountId: resolvedAccountId,
+        bot,
+        channelSecret: secret,
+        path: normalizedPath,
+        runtime,
+      },
+      route: {
+        auth: "plugin",
+        pluginId: "line",
+        source: "line-webhook",
+        accountId: resolvedAccountId,
+        log: (msg) => logVerbose(msg),
+        throwOnFailure: true,
+        handler: async (req, res) => {
+          if (req.method !== "POST") {
+            await handleWebhook(req, res);
+            return;
+          }
+
+          const requestLifecycle = beginWebhookRequestPipelineOrReject({
+            req,
+            res,
+            inFlightLimiter: lineWebhookInFlightLimiter,
+            inFlightKey: `line:${webhookRouteKey}`,
+          });
+          if (!requestLifecycle.ok) {
+            return;
+          }
+
+          try {
+            await handleWebhook(req, res);
+          } finally {
+            requestLifecycle.release();
+          }
+        },
+      },
+    }));
+  } catch (error) {
+    await Promise.allSettled([bot.stop()]);
+    throw error;
+  }
 
   logVerbose(`line: registered webhook handler at ${normalizedPath}`);
+  statusSink?.(channelReadyPatch());
 
-  let stopped = false;
   let stopPromise: Promise<void> | undefined;
   const stopHandler = (): Promise<void> => {
     if (stopPromise) {
       return stopPromise;
     }
-    if (stopped) {
-      return Promise.resolve();
-    }
-    stopped = true;
     logVerbose(`line: stopping provider for account ${resolvedAccountId}`);
     unregisterHttp();
-    stopPromise = bot.stop();
+    stopPromise = bot.stop().finally(() => {
+      statusSink?.(channelStoppedPatch());
+    });
     return stopPromise;
   };
   const stopOnAbort = () => void stopHandler();

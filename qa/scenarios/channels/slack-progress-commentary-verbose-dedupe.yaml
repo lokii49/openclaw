@@ -3,15 +3,23 @@ scenario:
   id: slack-progress-commentary-verbose-dedupe
   surface: channels
   coverage:
-    primary: [channels.streaming]
+    primary:
+      - agent-runtime.streaming-replies
+  gatewayConfigPatch:
+    tools:
+      allow: [exec]
+      codeMode: false
+      toolSearch: false
   execution:
     kind: flow
     channel: slack
     timeoutMs: 90000
     retryCount: 1
     suiteIsolation: isolated
-    config: { slackScenarioId: slack-progress-commentary-verbose-dedupe }
+    isolationReason: Checks the redacted summary of the same direct shell exec as the full-verbosity scenario.
 flow:
   module: ./live-transports/slack/scenario-runtime.js
-  call: runSlackProgressCommentaryVerboseDedupeScenario
-  args: [{ expr: slackScenarioContext }]
+  call: runSlackScenario
+  args:
+    - { expr: slackScenarioContext }
+    - { moduleExport: slackQaProgressCommentaryVerboseDedupeScenario }

@@ -3,13 +3,6 @@ import type { PluginConfigUiHint } from "./manifest-types.js";
 
 type PluginConfigValidation = { ok: true; value?: unknown } | { ok: false; errors: string[] };
 
-/**
- * Config schema contract accepted by plugin manifests and runtime registration.
- *
- * Plugins can provide a Zod-like parser, a lightweight `validate(...)`
- * function, or both. `uiHints` and `jsonSchema` are optional extras for docs,
- * forms, and config UIs.
- */
 export type OpenClawPluginConfigSchema = {
   safeParse?: (value: unknown) => {
     success: boolean;
@@ -20,6 +13,11 @@ export type OpenClawPluginConfigSchema = {
   };
   parse?: (value: unknown) => unknown;
   validate?: (value: unknown) => PluginConfigValidation;
+  /**
+   * @deprecated Declare config presentation metadata in the plugin's
+   * `openclaw.plugin.json` manifest via top-level `uiHints`. The host reads
+   * manifest hints and does not consume runtime config-schema hints.
+   */
   uiHints?: Record<string, PluginConfigUiHint>;
   jsonSchema?: JsonSchemaObject;
 };

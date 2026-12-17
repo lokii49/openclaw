@@ -1,62 +1,237 @@
-import { selectSessionTranscriptLeafControlledPath } from "../../config/sessions/transcript-tree.js";
-import { CURRENT_SESSION_VERSION } from "../../config/sessions/version.js";
-import { logWarn } from "../../logger.js";
+import { isProxy } from "node:util/types";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { buildSessionContext as buildCoreSessionContext } from "../../../packages/agent-core/src/harness/session/session.js";
+import { bindCacheTtlProjectionPrefixes } from "../../config/sessions/session-cache-ttl-prefix.js";
 import {
-  buildSessionContext as buildCoreSessionContext,
-  type SessionTreeEntry as CoreSessionTreeEntry,
-} from "../runtime/index.js";
+  isIndexedSessionEntry,
+  partitionSessionFileEntries,
+} from "../../config/sessions/session-entry-codec.js";
+import { isOwnedTranscriptPayload } from "../../config/sessions/transcript-json.js";
+import {
+  cloneTranscriptView,
+  freezeTranscriptEvents,
+} from "../../config/sessions/transcript-snapshot.js";
+import { selectSessionTranscriptLeafControlledPath } from "../../config/sessions/transcript-tree.js";
+import { MIN_READABLE_SESSION_VERSION } from "../../config/sessions/version.js";
+import { freezeJsonSnapshot } from "../../shared/immutable-data.js";
+import { projectModelContextMessages } from "../../shared/model-context-message.js";
+import { isOpenClawSubagentCompletionMirrorAssistantMessage } from "../../shared/transcript-only-openclaw-assistant.js";
+import type { SessionTreeEntry as CoreSessionTreeEntry } from "../runtime/index.js";
 import { generateSessionEntryId } from "./session-manager-id.js";
 import type {
   CompactionEntry,
   FileEntry,
   SessionContext,
   SessionEntry,
-  SessionHeader,
+  PreservedOpaqueFileEntry,
+  SessionTreeNode,
 } from "./session-manager-types.js";
+import type { SessionManagerBoundedView } from "./session-manager-view-types.js";
+import { shareSessionSystemPrompt } from "./system-prompt-pool.js";
 
-function migrateV1ToV2(
-  entries: FileEntry[],
-  entriesByOriginalIndex?: readonly (FileEntry | undefined)[],
-): void {
-  const ids = new Set<string>();
-  let previousId: string | null = null;
+export {
+  classifySessionFileEntry,
+  isIndexedSessionEntry,
+  parseOpaqueLeafEntry,
+  parseParentLinkedOpaqueEntry,
+} from "../../config/sessions/session-entry-codec.js";
 
-  for (const entry of entries) {
-    if (entry.type === "session") {
-      entry.version = 2;
-      continue;
+export function prepareSessionManagerEntries(entries: readonly unknown[]) {
+  const partitioned = partitionSessionFileEntries(entries);
+  const ownerSealed = isOwnedTranscriptPayload(entries);
+  const pendingWritableTranscriptEntries = new Set<object>();
+  const entriesFrozen = Object.isFrozen(entries);
+  const ownEnvelope = <T>(entry: T, shared = entriesFrozen || Object.isFrozen(entry)): T => {
+    if (!entry || typeof entry !== "object" || !shared) {
+      return entry;
     }
+    const container: object = Array.isArray(entry) ? entry.slice() : {};
+    const envelope = Object.assign(container, ownerSealed ? entry : freezeJsonSnapshot(entry));
+    pendingWritableTranscriptEntries.add(envelope);
+    return envelope;
+  };
+  let fileIndex = 0;
+  for (const [index, entry] of partitioned.fileEntriesByOriginalIndex.entries()) {
+    if (entry) {
+      const envelope = ownEnvelope(
+        shareSessionSystemPrompt(entry),
+        entriesFrozen || Object.isFrozen(entry),
+      );
+      partitioned.fileEntries[fileIndex++] = envelope;
+      partitioned.fileEntriesByOriginalIndex[index] = envelope;
+    }
+  }
+  if (
+    (partitioned.fileEntries.find((entry) => entry.type === "session")?.version ?? 1) <
+    MIN_READABLE_SESSION_VERSION
+  ) {
+    ownSessionTranscriptEntries(partitioned.fileEntries, pendingWritableTranscriptEntries);
+  }
+  for (const entry of partitioned.opaqueEntries) {
+    entry.record = ownEnvelope(entry.record);
+  }
+  return { ...partitioned, pendingWritableTranscriptEntries };
+}
 
-    entry.id = generateSessionEntryId(ids);
-    ids.add(entry.id);
-    entry.parentId = previousId;
-    previousId = entry.id;
+export function ownSessionTranscriptEntries(
+  entries: readonly unknown[],
+  pending: Set<object>,
+): boolean {
+  let detached = false;
+  for (const entry of entries) {
+    if (entry && typeof entry === "object" && pending.has(entry)) {
+      Object.assign(entry, cloneTranscriptView(entry, { shareImmutablePayloads: false }));
+      pending.delete(entry);
+      detached = true;
+    }
+  }
+  return detached;
+}
 
-    if (entry.type === "compaction") {
-      const compaction = entry as CompactionEntry & { firstKeptEntryIndex?: number };
-      if (typeof compaction.firstKeptEntryIndex === "number") {
-        const targetEntry =
-          entriesByOriginalIndex?.[compaction.firstKeptEntryIndex] ??
-          entries[compaction.firstKeptEntryIndex];
-        if (targetEntry && targetEntry.type !== "session") {
-          compaction.firstKeptEntryId = targetEntry.id;
-        }
-        delete compaction.firstKeptEntryIndex;
+export function prepareSessionManagerBoundedIndexes(
+  bounded: SessionManagerBoundedView,
+  entriesByOriginalIndex: readonly (FileEntry | undefined)[],
+  readBranch: () => readonly SessionEntry[],
+  byId: ReadonlyMap<string, SessionEntry>,
+) {
+  const boundedFirstKeptById = new Map<string, string>();
+  for (const [boundaryId, range] of bounded.firstKeptRanges) {
+    let firstKeptEntryId = boundaryId;
+    for (let index = range.startIndex; index < range.endIndex; index++) {
+      const entry = entriesByOriginalIndex[index];
+      if (isIndexedSessionEntry(entry)) {
+        firstKeptEntryId = entry.id;
+        break;
       }
     }
+    boundedFirstKeptById.set(boundaryId, firstKeptEntryId);
+  }
+  const cacheTtlProjectionPrefixes = bindCacheTtlProjectionPrefixes(bounded, {
+    getBranch: readBranch,
+    getEntry: (id) => byId.get(id),
+  });
+  return { boundedFirstKeptById, cacheTtlProjectionPrefixes };
+}
+
+export function interleaveSessionFileEntries(
+  fileEntries: FileEntry[],
+  opaqueEntries: PreservedOpaqueFileEntry[],
+): unknown[] {
+  const entries: unknown[] = [];
+  let opaqueIndex = 0;
+  for (let index = 0; index <= fileEntries.length; index++) {
+    while (opaqueEntries[opaqueIndex]?.index === index) {
+      entries.push(opaqueEntries[opaqueIndex++]?.record);
+    }
+    if (fileEntries[index]) {
+      entries.push(fileEntries[index]);
+    }
+  }
+  while (opaqueIndex < opaqueEntries.length) {
+    entries.push(opaqueEntries[opaqueIndex++]?.record);
+  }
+  return entries;
+}
+
+export function clampOpaqueSessionEntryIndexes(
+  entries: PreservedOpaqueFileEntry[],
+  length: number,
+): void {
+  let previous = 0;
+  for (const entry of entries) {
+    entry.index = Math.max(previous, Math.min(entry.index, length));
+    previous = entry.index;
   }
 }
 
-function migrateV2ToV3(entries: FileEntry[]): void {
+export function collectSessionEntryChildren(
+  entries: Iterable<SessionEntry>,
+  parentId: string,
+  normalize: (entry: SessionEntry) => SessionEntry,
+): SessionEntry[] {
+  const children: SessionEntry[] = [];
   for (const entry of entries) {
+    const normalized = normalize(entry);
+    if (normalized.parentId === parentId) {
+      children.push(normalized);
+    }
+  }
+  return children;
+}
+
+export function isOutOfTurnHistoryEntry(entry: SessionEntry): boolean {
+  return (
+    isTalkRealtimeVoiceEntry(entry) ||
+    (entry.type === "message" && isOpenClawSubagentCompletionMirrorAssistantMessage(entry.message))
+  );
+}
+
+function isTalkRealtimeVoiceEntry(entry: SessionEntry): boolean {
+  if (
+    entry.type !== "message" ||
+    (entry.message.role !== "user" && entry.message.role !== "assistant")
+  ) {
+    return false;
+  }
+  const provenance: unknown = Reflect.get(entry.message, "provenance");
+  return (
+    isRecord(provenance) &&
+    provenance.kind === "realtime_voice" &&
+    provenance.sourceChannel === "talk"
+  );
+}
+
+export function isSessionContextMetadataEntry(entry: SessionEntry): boolean {
+  return (
+    entry.type === "thinking_level_change" ||
+    entry.type === "model_change" ||
+    entry.type === "custom" ||
+    entry.type === "label" ||
+    entry.type === "session_info"
+  );
+}
+
+export type SessionFileEntryMigrationState = {
+  createEntryId: (originalIndex: number) => string;
+  previousId: string | null;
+  resolveOriginalEntryId?: (originalIndex: number) => string | undefined;
+  sourceVersion: number;
+};
+
+export function migrateSessionFileEntryToCurrentVersion(
+  entry: FileEntry,
+  originalIndex: number,
+  state: SessionFileEntryMigrationState,
+): void {
+  if (state.sourceVersion < 2) {
+    if (entry.type === "session") {
+      entry.version = 2;
+    } else {
+      entry.id = state.createEntryId(originalIndex);
+      entry.parentId = state.previousId;
+      state.previousId = entry.id;
+
+      if (entry.type === "compaction") {
+        const compaction = entry as CompactionEntry & { firstKeptEntryIndex?: number };
+        if (typeof compaction.firstKeptEntryIndex === "number") {
+          const firstKeptEntryId = state.resolveOriginalEntryId?.(compaction.firstKeptEntryIndex);
+          if (firstKeptEntryId) {
+            compaction.firstKeptEntryId = firstKeptEntryId;
+          }
+          delete compaction.firstKeptEntryIndex;
+        }
+      }
+    }
+  }
+
+  if (state.sourceVersion < 3) {
     if (entry.type === "session") {
       entry.version = 3;
-      continue;
-    }
-    if (entry.type === "message" && entry.message) {
-      const message = entry.message as { role: string };
+    } else if (entry.type === "message" && entry.message) {
+      const message = entry.message as { role: string; customType?: string };
       if (message.role === "hookMessage") {
         message.role = "custom";
+        message.customType ||= "hook";
       }
     }
   }
@@ -68,14 +243,22 @@ export function migrateToCurrentVersion(
 ): boolean {
   const header = entries.find((entry) => entry.type === "session");
   const version = header?.version ?? 1;
-  if (version >= CURRENT_SESSION_VERSION) {
+  if (version >= MIN_READABLE_SESSION_VERSION) {
     return false;
   }
-  if (version < 2) {
-    migrateV1ToV2(entries, entriesByOriginalIndex);
-  }
-  if (version < 3) {
-    migrateV2ToV3(entries);
+  const state: SessionFileEntryMigrationState = {
+    createEntryId: generateSessionEntryId,
+    previousId: null,
+    resolveOriginalEntryId: (originalIndex) => {
+      const targetEntry = entriesByOriginalIndex
+        ? entriesByOriginalIndex[originalIndex]
+        : entries[originalIndex];
+      return targetEntry && targetEntry.type !== "session" ? targetEntry.id : undefined;
+    },
+    sourceVersion: version,
+  };
+  for (const [index, entry] of entries.entries()) {
+    migrateSessionFileEntryToCurrentVersion(entry, index, state);
   }
   return true;
 }
@@ -84,17 +267,106 @@ export function migrateSessionEntries(entries: FileEntry[]): void {
   migrateToCurrentVersion(entries);
 }
 
-export function parseSessionEntries(content: string): FileEntry[] {
-  return parseJsonlEntries(content);
+export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEntry | null {
+  const boundary = entries.findLast(
+    (entry) => entry.type === "reset" || entry.type === "compaction",
+  );
+  return boundary?.type === "compaction" ? boundary : null;
 }
 
-export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEntry | null {
-  for (const entry of entries.toReversed()) {
-    if (entry.type === "compaction") {
-      return entry;
+export function projectSessionModelContextData(branch: readonly SessionEntry[]): SessionEntry[] {
+  const events = [...branch];
+  for (let index = 0; index < events.length; index++) {
+    const entry = events[index]!;
+    if (entry.type === "message") {
+      const message = projectModelContextMessages([entry.message])[0]!;
+      if (message !== entry.message) {
+        events[index] = { ...entry, message };
+      }
     }
   }
-  return null;
+  return events;
+}
+
+export function projectSessionModelContextEntries(branch: readonly SessionEntry[]): SessionEntry[] {
+  return cloneTranscriptView(projectSessionModelContextData(branch), { freeze: true });
+}
+
+export function reuseResidentSessionEntryStrings(
+  entries: readonly FileEntry[],
+  residentEntries: ReadonlyMap<string, SessionEntry>,
+): void {
+  const samePayload = <T>(left: T, right: unknown): right is T => {
+    if (Object.is(left, right)) {
+      return true;
+    }
+    if (!left || !right || typeof left !== "object" || typeof right !== "object") {
+      return false;
+    }
+    const keys = Object.keys(left);
+    const otherKeys = Object.keys(right);
+    return (
+      Array.isArray(left) === Array.isArray(right) &&
+      keys.length === otherKeys.length &&
+      keys.every(
+        (key, index) =>
+          key === otherKeys[index] && samePayload(Reflect.get(left, key), Reflect.get(right, key)),
+      )
+    );
+  };
+  const reuse = (target: object, source: unknown): void => {
+    if (target === source || source === null || typeof source !== "object" || isProxy(source)) {
+      return;
+    }
+    for (const key of Object.keys(target)) {
+      const value: unknown = Reflect.get(target, key);
+      if (typeof value !== "string" && (value === null || typeof value !== "object")) {
+        continue;
+      }
+      const resident: unknown = Object.getOwnPropertyDescriptor(source, key)?.value;
+      if (typeof value === "string" && value === resident) {
+        Reflect.set(target, key, resident);
+      } else if (value !== null && typeof value === "object") {
+        reuse(value, resident);
+      }
+    }
+  };
+  for (const entry of entries) {
+    const resident = entry.type === "message" && residentEntries.get(entry.id);
+    if (!resident || isProxy(resident) || entry.type !== "message") {
+      continue;
+    }
+    const residentMessage: unknown = Object.getOwnPropertyDescriptor(resident, "message")?.value;
+    if (entry.message === residentMessage) {
+      continue;
+    }
+    if (
+      isOwnedTranscriptPayload(entry.message) &&
+      residentMessage !== null &&
+      typeof residentMessage === "object" &&
+      isOwnedTranscriptPayload(residentMessage) &&
+      samePayload(entry.message, residentMessage)
+    ) {
+      entry.message = residentMessage;
+      continue;
+    }
+    if (Object.isFrozen(entry.message)) {
+      entry.message = cloneTranscriptView(entry.message, { shareImmutablePayloads: false });
+    }
+    reuse(entry, resident);
+  }
+}
+
+export function buildInitialContext(
+  branch: SessionEntry[],
+  residentEntries?: ReadonlyMap<string, SessionEntry>,
+  restore: (entries: SessionEntry[]) => SessionContext = buildCoreSessionContext,
+): SessionContext {
+  if (residentEntries) {
+    reuseResidentSessionEntryStrings(branch, residentEntries);
+    return restore(freezeTranscriptEvents(projectSessionModelContextData(branch)));
+  }
+  return restore(projectSessionModelContextEntries(branch));
 }
 
 export function buildSessionContext(
@@ -112,13 +384,7 @@ export function buildSessionContext(
     }
   }
 
-  let byId = contextById;
-  if (!byId) {
-    byId = new Map<string, SessionEntry>();
-    for (const entry of contextEntries) {
-      byId.set(entry.id, entry);
-    }
-  }
+  const byId = contextById ?? new Map(contextEntries.map((entry) => [entry.id, entry]));
 
   if (leafId === null) {
     return { messages: [], thinkingLevel: "off", model: null };
@@ -130,8 +396,10 @@ export function buildSessionContext(
   }
 
   const path: SessionEntry[] = [];
+  const seen = new Set<string>();
   let current: SessionEntry | undefined = leaf;
-  while (current) {
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
     path.push(current);
     current = current.parentId ? byId.get(current.parentId) : undefined;
   }
@@ -139,30 +407,43 @@ export function buildSessionContext(
   return buildCoreSessionContext(path as CoreSessionTreeEntry[]) as SessionContext;
 }
 
-export function parseJsonlEntries(content: string): FileEntry[] {
-  const entries: FileEntry[] = [];
-  let skipped = 0;
-  for (const line of content.trim().split("\n")) {
-    if (!line.trim()) {
-      continue;
-    }
-    try {
-      entries.push(normalizeLoadedFileEntry(JSON.parse(line) as FileEntry));
-    } catch {
-      skipped += 1;
+export function buildSessionTree(
+  entries: readonly SessionEntry[],
+  labelsById: ReadonlyMap<string, string>,
+  labelTimestampsById: ReadonlyMap<string, SessionEntry["timestamp"]>,
+  resolveParentId: (parentId: string | null) => string | null,
+): SessionTreeNode[] {
+  const nodeMap = new Map<string, SessionTreeNode>();
+  const roots: SessionTreeNode[] = [];
+  for (const entry of entries) {
+    nodeMap.set(entry.id, {
+      entry,
+      children: [],
+      label: labelsById.get(entry.id),
+      labelTimestamp: labelTimestampsById.get(entry.id),
+    });
+  }
+  for (const entry of entries) {
+    const node = nodeMap.get(entry.id)!;
+    const parentId = resolveParentId(entry.parentId);
+    const parent = parentId !== null && parentId !== entry.id ? nodeMap.get(parentId) : undefined;
+    if (parent) {
+      parent.children.push(node);
+    } else {
+      roots.push(node);
     }
   }
-  if (skipped > 0) {
-    logWarn(
-      `parseJsonlEntries: skipped ${skipped} malformed JSONL line(s) — ` +
-        `${entries.length} valid entries were loaded`,
+  for (const node of nodeMap.values()) {
+    node.children.sort(
+      (left, right) =>
+        new Date(left.entry.timestamp).getTime() - new Date(right.entry.timestamp).getTime(),
     );
   }
-  return entries;
+  return roots;
 }
 
 export function normalizeLoadedFileEntry(entry: FileEntry): FileEntry {
-  if (!isJsonRecord(entry) || entry.type !== "message" || !isJsonRecord(entry.message)) {
+  if (!isRecord(entry) || entry.type !== "message" || !isRecord(entry.message)) {
     return entry;
   }
   const message: Record<string, unknown> = entry.message;
@@ -171,129 +452,8 @@ export function normalizeLoadedFileEntry(entry: FileEntry): FileEntry {
     typeof message.content === "string"
   ) {
     message.content = [{ type: "text", text: message.content }];
-  } else if (message.role === "toolResult" && isJsonRecord(message.content)) {
+  } else if (message.role === "toolResult" && isRecord(message.content)) {
     message.content = [message.content];
   }
   return entry;
-}
-
-export function hasReadableSessionHeader(entries: FileEntry[]): boolean {
-  const header = entries[0];
-  return header?.type === "session" && typeof (header as { id?: unknown }).id === "string";
-}
-
-export function isJsonRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isSessionEntryType(type: unknown): boolean {
-  switch (type) {
-    case "message":
-    case "thinking_level_change":
-    case "model_change":
-    case "compaction":
-    case "branch_summary":
-    case "custom":
-    case "custom_message":
-    case "label":
-    case "session_info":
-      return true;
-    default:
-      return false;
-  }
-}
-
-export function isIndexedSessionEntry(entry: unknown): entry is SessionEntry {
-  return (
-    isJsonRecord(entry) &&
-    isSessionEntryType(entry.type) &&
-    typeof entry.id === "string" &&
-    entry.id.length > 0
-  );
-}
-
-export function parseParentLinkedOpaqueEntry(
-  record: unknown,
-): { id: string; parentId: string | null } | undefined {
-  if (
-    !isJsonRecord(record) ||
-    record.type === "session" ||
-    record.type === "leaf" ||
-    typeof record.id !== "string" ||
-    record.id.length === 0 ||
-    (record.parentId !== null && typeof record.parentId !== "string")
-  ) {
-    return undefined;
-  }
-  return { id: record.id, parentId: record.parentId };
-}
-
-export function parseOpaqueLeafEntry(record: unknown):
-  | {
-      id: string;
-      parentId: string | null;
-      targetId: string | null;
-      appendParentId?: string | null;
-      appendMode?: "side";
-    }
-  | undefined {
-  if (
-    !isJsonRecord(record) ||
-    record.type !== "leaf" ||
-    typeof record.id !== "string" ||
-    record.id.length === 0 ||
-    (record.parentId !== null && typeof record.parentId !== "string") ||
-    (record.targetId !== null && typeof record.targetId !== "string") ||
-    (record.appendParentId !== undefined &&
-      record.appendParentId !== null &&
-      typeof record.appendParentId !== "string") ||
-    (record.appendMode !== undefined && record.appendMode !== "side")
-  ) {
-    return undefined;
-  }
-  return {
-    id: record.id,
-    parentId: record.parentId,
-    targetId: record.targetId,
-    ...(record.appendParentId !== undefined ? { appendParentId: record.appendParentId } : {}),
-    ...(record.appendMode === "side" ? { appendMode: record.appendMode } : {}),
-  };
-}
-
-export function partitionSessionFileEntries(entries: readonly FileEntry[]): {
-  fileEntries: FileEntry[];
-  opaqueEntries: Array<{ index: number; record: unknown }>;
-  fileEntriesByOriginalIndex: Array<FileEntry | undefined>;
-} {
-  const fileEntries: FileEntry[] = [];
-  const opaqueEntries: Array<{ index: number; record: unknown }> = [];
-  const fileEntriesByOriginalIndex: Array<FileEntry | undefined> = [];
-  const header = entries.find(
-    (entry) => isJsonRecord(entry) && entry.type === "session" && typeof entry.id === "string",
-  ) as SessionHeader | undefined;
-  const acceptsLegacyEntries = (header?.version ?? 1) < 2;
-  let hasHeader = false;
-  for (const [originalIndex, entry] of entries.entries()) {
-    if (
-      !hasHeader &&
-      isJsonRecord(entry) &&
-      entry.type === "session" &&
-      typeof entry.id === "string"
-    ) {
-      fileEntries.push(entry as unknown as SessionHeader);
-      fileEntriesByOriginalIndex[originalIndex] = entry;
-      hasHeader = true;
-      continue;
-    }
-    if (
-      isIndexedSessionEntry(entry) ||
-      (acceptsLegacyEntries && isJsonRecord(entry) && isSessionEntryType(entry.type))
-    ) {
-      fileEntries.push(entry);
-      fileEntriesByOriginalIndex[originalIndex] = entry;
-      continue;
-    }
-    opaqueEntries.push({ index: fileEntries.length, record: entry });
-  }
-  return { fileEntries, opaqueEntries, fileEntriesByOriginalIndex };
 }

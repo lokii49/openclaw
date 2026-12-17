@@ -1,114 +1,55 @@
 import crypto from "node:crypto";
+import { callGatewayTool } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
+import { safeParseJson, truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
+import {
+  BROWSER_PROXY_COMMAND,
+  BROWSER_PROXY_UPLOAD_COMMAND,
+  browserProxyUploadUnavailableMessage,
+} from "./browser-node-commands.js";
 import { isBrowserControlHostUnavailableError } from "./browser-node-fallback.js";
+import type { BrowserNodeTarget } from "./browser-node-routing.js";
 import {
   BROWSER_PROXY_ERROR_ENVELOPE,
+  BROWSER_PROXY_OWNED_TAB_CLOSE_PATH,
   parseBrowserProxyFailure,
+  parseBrowserProxyRoute,
   type BrowserProxyEnvelope,
-  type BrowserProxySuccess,
+  type BrowserProxyRoute,
 } from "./browser-proxy-envelope.js";
+import { resolveBrowserProxyTimeouts } from "./browser-proxy-timeouts.js";
 import {
-  applyBrowserProxyPaths,
-  callGatewayTool,
-  fetchBrowserJson,
-  persistBrowserProxyFiles,
-} from "./browser-tool.runtime.js";
-import { BrowserServiceError } from "./browser/client-fetch.js";
+  isBrowserProxyUploadRequest,
+  prepareBrowserProxyUploadRequest,
+} from "./browser-proxy-upload.js";
+import { BrowserServiceError, fetchBrowserJson } from "./browser/client-fetch.js";
+import { persistBrowserProxyResultFiles } from "./browser/proxy-files.js";
+import {
+  parseBrowserSessionTabCloseResult,
+  type BrowserSessionTabRoute,
+} from "./browser/session-tab-route.js";
 
 const logger = createSubsystemLogger("browser");
-const DEFAULT_BROWSER_PROXY_TIMEOUT_MS = 20_000;
-const BROWSER_PROXY_GATEWAY_TIMEOUT_SLACK_MS = 5_000;
 
-class BrowserNodeControlHostUnavailableError extends Error {
-  constructor(cause: unknown) {
-    super("auto-selected browser node control host unavailable", { cause });
-    this.name = "BrowserNodeControlHostUnavailableError";
+class BrowserNodeSafeFallbackError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = "BrowserNodeSafeFallbackError";
   }
 }
 
-type BrowserProxyRequest = ((params: {
+export type BrowserProxyRequest = ((params: {
   method: string;
   path: string;
   query?: Record<string, string | number | boolean | undefined>;
   body?: unknown;
   timeoutMs?: number;
   profile?: string;
+  signal?: AbortSignal;
 }) => Promise<unknown>) & {
   isHostFallbackActive: () => boolean;
+  route: () => BrowserProxyRoute | undefined;
 };
-
-function unwrapBrowserProxyPayload(
-  payload: { payload?: unknown; payloadJSON?: unknown } | null,
-): BrowserProxyEnvelope | null {
-  if (payload?.payload !== undefined) {
-    return payload.payload as BrowserProxyEnvelope;
-  }
-  if (typeof payload?.payloadJSON !== "string" || !payload.payloadJSON.trim()) {
-    return null;
-  }
-  try {
-    return JSON.parse(payload.payloadJSON) as BrowserProxyEnvelope;
-  } catch {
-    return null;
-  }
-}
-
-async function callBrowserProxy(params: {
-  nodeId: string;
-  markControlHostUnavailable: boolean;
-  method: string;
-  path: string;
-  query?: Record<string, string | number | boolean | undefined>;
-  body?: unknown;
-  timeoutMs?: number;
-  profile?: string;
-}): Promise<BrowserProxySuccess> {
-  const proxyTimeoutMs =
-    typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
-      ? Math.max(1, Math.floor(params.timeoutMs))
-      : DEFAULT_BROWSER_PROXY_TIMEOUT_MS;
-  const gatewayTimeoutMs = proxyTimeoutMs + BROWSER_PROXY_GATEWAY_TIMEOUT_SLACK_MS;
-  let payload: { payload?: unknown; payloadJSON?: unknown } | null;
-  try {
-    payload = await callGatewayTool<{ payload?: unknown; payloadJSON?: unknown }>(
-      "node.invoke",
-      { timeoutMs: gatewayTimeoutMs },
-      {
-        nodeId: params.nodeId,
-        command: "browser.proxy",
-        // node.invoke owns a separate watchdog from browser.proxy. Keep both
-        // bounded, with enough outer slack for the proxy result to cross back.
-        timeoutMs: gatewayTimeoutMs,
-        params: {
-          method: params.method,
-          path: params.path,
-          query: params.query,
-          body: params.body,
-          timeoutMs: proxyTimeoutMs,
-          profile: params.profile,
-          errorEnvelope: BROWSER_PROXY_ERROR_ENVELOPE,
-        },
-        idempotencyKey: crypto.randomUUID(),
-      },
-      { scopes: ["operator.admin"] },
-    );
-  } catch (error) {
-    if (params.markControlHostUnavailable && isBrowserControlHostUnavailableError(error)) {
-      throw new BrowserNodeControlHostUnavailableError(error);
-    }
-    throw error;
-  }
-  const parsed = unwrapBrowserProxyPayload(payload);
-  const failure = parseBrowserProxyFailure(parsed);
-  if (failure) {
-    const { status, body } = failure.error;
-    throw new BrowserServiceError(body.error, "reason" in body ? body : undefined, status);
-  }
-  if (!parsed || typeof parsed !== "object" || !("result" in parsed)) {
-    throw new Error("browser proxy failed");
-  }
-  return parsed;
-}
 
 async function callLocalBrowserControl(params: Parameters<BrowserProxyRequest>[0]) {
   const url = new URL(params.path, "http://localhost");
@@ -124,44 +65,160 @@ async function callLocalBrowserControl(params: Parameters<BrowserProxyRequest>[0
     method: params.method,
     body: params.body === undefined ? undefined : JSON.stringify(params.body),
     timeoutMs: params.timeoutMs,
+    signal: params.signal,
   });
 }
 
 export function createBrowserNodeProxyRequest(params: {
-  nodeTarget: { nodeId: string; label?: string };
+  nodeTarget: BrowserNodeTarget;
   allowAutomaticHostFallback: boolean;
+  signal?: AbortSignal;
 }): BrowserProxyRequest {
-  let hostFallbackActive = false;
+  let target: "auto" | "node" | "host" = params.allowAutomaticHostFallback ? "auto" : "node";
+  let route: BrowserProxyRoute | undefined;
   const dispatch = async (request: Parameters<BrowserProxyRequest>[0]) => {
-    if (hostFallbackActive) {
-      return await callLocalBrowserControl(request);
+    const requestWithSignal =
+      request.signal || params.signal
+        ? { ...request, signal: request.signal ?? params.signal }
+        : request;
+    if (target === "host") {
+      return await callLocalBrowserControl(requestWithSignal);
     }
     try {
-      const proxy = await callBrowserProxy({
+      const proxyParams = {
         nodeId: params.nodeTarget.nodeId,
-        markControlHostUnavailable: params.allowAutomaticHostFallback,
-        ...request,
-      });
-      const mapping = await persistBrowserProxyFiles(proxy.files);
-      applyBrowserProxyPaths(proxy.result, mapping);
-      return proxy.result;
-    } catch (error) {
+        nodeLabel: params.nodeTarget.label,
+        declaredCommands: params.nodeTarget.commands ?? [],
+        pendingDeclaredCommands: params.nodeTarget.pendingDeclaredCommands ?? [],
+        allowAutomaticHostFallback: target === "auto",
+        ...requestWithSignal,
+      };
+      const { proxyTimeoutMs, nodeInvokeTimeoutMs, gatewayTimeoutMs } = resolveBrowserProxyTimeouts(
+        proxyParams.timeoutMs,
+      );
       if (
-        !params.allowAutomaticHostFallback ||
-        !(error instanceof BrowserNodeControlHostUnavailableError)
+        isBrowserProxyUploadRequest(proxyParams) &&
+        !proxyParams.declaredCommands.includes(BROWSER_PROXY_UPLOAD_COMMAND)
       ) {
+        throw new BrowserNodeSafeFallbackError(
+          browserProxyUploadUnavailableMessage(proxyParams.pendingDeclaredCommands),
+        );
+      }
+      const preparedUpload = await prepareBrowserProxyUploadRequest({
+        method: proxyParams.method,
+        path: proxyParams.path,
+        body: proxyParams.body,
+        signal: proxyParams.signal,
+      });
+      const command = preparedUpload.upload ? BROWSER_PROXY_UPLOAD_COMMAND : BROWSER_PROXY_COMMAND;
+      let payload: { payload?: unknown; payloadJSON?: unknown } | null;
+      try {
+        payload = await callGatewayTool<{ payload?: unknown; payloadJSON?: unknown }>(
+          "node.invoke",
+          { timeoutMs: gatewayTimeoutMs },
+          {
+            nodeId: proxyParams.nodeId,
+            command,
+            timeoutMs: nodeInvokeTimeoutMs,
+            params: {
+              method: proxyParams.method,
+              path: proxyParams.path,
+              query: proxyParams.query,
+              body: preparedUpload.body,
+              upload: preparedUpload.upload,
+              timeoutMs: proxyTimeoutMs,
+              profile: proxyParams.profile,
+              errorEnvelope: BROWSER_PROXY_ERROR_ENVELOPE,
+            },
+            idempotencyKey: crypto.randomUUID(),
+          },
+          {
+            scopes: ["operator.admin"],
+            ...(proxyParams.signal ? { signal: proxyParams.signal } : {}),
+          },
+        );
+      } catch (error) {
+        if (proxyParams.allowAutomaticHostFallback && isBrowserControlHostUnavailableError(error)) {
+          throw new BrowserNodeSafeFallbackError("browser node control host unavailable", error);
+        }
         throw error;
       }
-      // This exact node-host failure occurs before any browser action. Retrying
-      // other failures could duplicate a mutating operation.
-      hostFallbackActive = true;
+      const proxy =
+        payload?.payload !== undefined
+          ? (payload.payload as BrowserProxyEnvelope)
+          : typeof payload?.payloadJSON === "string" && payload.payloadJSON.trim()
+            ? safeParseJson<BrowserProxyEnvelope>(payload.payloadJSON)
+            : null;
+      if (
+        !proxy ||
+        typeof proxy !== "object" ||
+        (!("result" in proxy) && !parseBrowserProxyFailure(proxy))
+      ) {
+        const selectedNode = truncateUtf16Safe(
+          proxyParams.nodeLabel?.trim() || proxyParams.nodeId,
+          256,
+        );
+        throw new Error(
+          `Browser proxy returned an invalid response from node ${JSON.stringify(selectedNode)}. Retry with action=status target="host" to check Gateway host browser control.`,
+        );
+      }
+      target = "node";
+      route = parseBrowserProxyRoute(proxy);
+      const failure = parseBrowserProxyFailure(proxy);
+      if (failure) {
+        const { status, body } = failure.error;
+        throw new BrowserServiceError(body.error, body, status);
+      }
+      if (!("result" in proxy)) {
+        throw new Error("Browser proxy returned a failure without an error payload.");
+      }
+      return await persistBrowserProxyResultFiles(proxy.result, proxy.files);
+    } catch (error) {
+      if (target !== "auto" || !(error instanceof BrowserNodeSafeFallbackError)) {
+        throw error;
+      }
+      target = "host";
+      route = undefined;
       logger.warn(
-        `browser node ${params.nodeTarget.label ?? params.nodeTarget.nodeId} control host unavailable; falling back to Gateway host`,
+        `browser node ${params.nodeTarget.label ?? params.nodeTarget.nodeId} unavailable before dispatch (${error.message}); falling back to Gateway host`,
       );
-      return await callLocalBrowserControl(request);
+      return await callLocalBrowserControl(requestWithSignal);
     }
   };
   return Object.assign(dispatch, {
-    isHostFallbackActive: () => hostFallbackActive,
+    isHostFallbackActive: () => target === "host",
+    route: () => route,
   });
+}
+
+export function createBrowserNodeSessionTabRoute(
+  nodeTarget: BrowserNodeTarget,
+): Extract<BrowserSessionTabRoute, { kind: "node-proxy" }> {
+  return {
+    kind: "node-proxy",
+    nodeId: nodeTarget.nodeId,
+    closeTarget: async (tab) => {
+      const cleanupProxy = createBrowserNodeProxyRequest({
+        nodeTarget,
+        allowAutomaticHostFallback: false,
+      });
+      if (tab.ownership?.status === "durable") {
+        return parseBrowserSessionTabCloseResult(
+          await cleanupProxy({
+            method: "POST",
+            path: BROWSER_PROXY_OWNED_TAB_CLOSE_PATH,
+            body: { ownership: tab.ownership },
+            profile: tab.profile,
+          }),
+        );
+      }
+      await cleanupProxy({
+        method: "DELETE",
+        path: `/tabs/${encodeURIComponent(tab.targetId)}`,
+        query: { targetIdMode: "raw" },
+        profile: tab.profile,
+      });
+      return { status: "closed" };
+    },
+  };
 }

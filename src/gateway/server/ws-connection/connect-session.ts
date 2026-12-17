@@ -1,7 +1,4 @@
-// Gateway WebSocket connect finalization attaches node/session state and sends hello-ok.
-import os from "node:os";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
-import type { WebSocket } from "ws";
 import {
   GATEWAY_CLIENT_IDS,
   GATEWAY_CLIENT_MODES,
@@ -9,20 +6,39 @@ import {
 import { ConnectErrorDetailCodes } from "../../../../packages/gateway-protocol/src/connect-error-details.js";
 import { ErrorCodes, PROTOCOL_VERSION } from "../../../../packages/gateway-protocol/src/index.js";
 import { getRuntimeConfig } from "../../../config/io.js";
-import { upsertPresence } from "../../../infra/system-presence.js";
+import { captureAuthenticatedNodePairingState } from "../../../infra/device-pairing-node-state.js";
+import { compareOpenClawReleaseVersions } from "../../../infra/npm-registry-spec.js";
 import { loadVoiceWakeRoutingConfig } from "../../../infra/voicewake-routing.js";
 import { loadVoiceWakeConfig } from "../../../infra/voicewake.js";
-import { loadNodeHostConfig } from "../../../node-host/config.js";
+import { resolveLocalNodeId } from "../../../node-host/local-id.js";
+import { roleScopesAllow } from "../../../shared/operator-scope-compat.js";
 import { recordRemoteNodeInfo, refreshRemoteNodeBins } from "../../../skills/runtime/remote.js";
-import { ensureProfileForEmail } from "../../../state/user-profiles.js";
+import { classifyTailscaleLogin } from "../../../state/user-profiles-tailscale-login.js";
 import {
   isBrowserCopilotClient,
   isEphemeralGatewayClient,
 } from "../../../utils/message-channel.js";
 import { resolveRuntimeServiceVersion } from "../../../version.js";
 import { verifyAgentRuntimeIdentityToken } from "../../agent-runtime-identity-token.js";
-import { APPROVALS_SCOPE } from "../../method-scopes.js";
+import { prepareGatewayRecipientProfile } from "../../expected-profile.js";
+import { shouldUseGatewayOwnerProfile } from "../../gateway-owner-profile.js";
+import {
+  createAuthenticatedGitHubIdentitySync,
+  resolveTrustedEnterpriseGitHubAccountId,
+  resolveRepositoryConnectionIdentity,
+} from "../../github-user-identity.js";
+import { getRemoteControlUiIngressContext } from "../../ingress-attribution.js";
+import {
+  attachGatewayLocalUserIngress,
+  prepareGatewayLocalUserIngress,
+} from "../../local-user-ingress.js";
+import { ADMIN_SCOPE, APPROVALS_SCOPE } from "../../method-scopes.js";
+import { serializeEventPayload } from "../../node-registry.js";
+import { resolveOpenClawIdOwnerProfile } from "../../openclaw-id/owner-account.js";
+import { openclawIdSubjectRolePolicy } from "../../openclaw-id/tunnel-principal.js";
 import { isOperatorApprovalRuntimeToken } from "../../operator-approval-runtime-token.js";
+import { operatorRoleSubject } from "../../operator-role-enforcement.js";
+import { resolveOperatorRolePolicyForAssignment } from "../../operator-role-policy.js";
 import {
   buildPluginNodeCapabilityScopedHostUrl,
   indexPluginNodeCapabilitySurfaces,
@@ -31,46 +47,52 @@ import {
   setClientPluginNodeCapability,
   type PluginNodeCapabilitySurface,
 } from "../../plugin-node-capability.js";
-import { MAX_PAYLOAD_BYTES } from "../../server-constants.js";
-import { formatForLog, logWs } from "../../ws-log.js";
+import { formatForLog, formatPeerTextForLog } from "../../ws-log.js";
+import { resolveClientPresenceGuest, stageClientPresence } from "../client-presence.js";
 import { truncateCloseReason } from "../close-reason.js";
-import { incrementPresenceVersion } from "../health-state.js";
 import type { GatewayWsClient } from "../ws-types.js";
+import {
+  applyConnectionScopeCap,
+  capConnectionScopesByRole,
+  rejectGatewayConnectOrigin,
+  rejectUnavailableProfileConnect,
+  resolveEffectiveConnectionScopes,
+  resolveGatewayConnectPolicyFailure,
+} from "./connect-admission.js";
+import { completeGatewayConnectDeviceTokens } from "./connect-device-tokens.js";
 import { sendGatewayHello } from "./connect-hello.js";
 import { prepareGatewayNodeConnect } from "./connect-node-session.js";
+import {
+  bindGatewayConnectOperatorAccess,
+  prepareGatewayConnectOperatorAccess,
+  prepareGatewayConnectOperatorDeviceSource,
+  rejectGatewayConnectOperatorAccess,
+} from "./connect-operator-access.js";
+import { attachPublicationTransport } from "./connect-publication-transport.js";
+import {
+  createGatewayConnectProfileLifecycle,
+  resolveGatewayConnectProfileAdmission,
+  scheduleGatewayConnectProfileSync,
+} from "./connect-user-profile.js";
 import type {
   DeviceAuthorizedGatewayConnect,
   GatewayConnectPhaseContext,
 } from "./message-handler-types.js";
 
-/** Match production release versions (YYYY.M.PATCH or YYYY.M.PATCH-beta.N). */
-const RELEASED_VERSION_RE = /^\d{4}\.\d+\.\d+/;
-
-function isReleasedVersion(version: string): boolean {
-  return RELEASED_VERSION_RE.test(version);
-}
-
-/**
- * Lazily resolve the local node host's nodeId from canonical shared SQLite state.
- * Process-stable: only changes on `openclaw node install`, which requires restart.
- */
-let cachedLocalNodeId: Promise<string | null> | undefined;
-async function resolveLocalNodeId(): Promise<string | null> {
-  cachedLocalNodeId ??= loadNodeHostConfig().then((config) => config?.nodeId ?? null);
-  return await cachedLocalNodeId;
-}
-
-function setSocketMaxPayload(socket: WebSocket, maxPayload: number): void {
-  const receiver = (socket as { _receiver?: { _maxPayload?: number } })["_receiver"];
-  if (receiver) {
-    receiver["_maxPayload"] = maxPayload;
-  }
-}
+type AuthenticatedNodePairingAdmission = NonNullable<
+  Awaited<ReturnType<typeof captureAuthenticatedNodePairingState>>
+> & {
+  authenticated: { nodeId: string; publicKey: string; token: string };
+};
 
 export async function attachAuthenticatedGatewayConnect(
   context: GatewayConnectPhaseContext,
   state: DeviceAuthorizedGatewayConnect,
 ): Promise<void> {
+  if (state.publicationTransport) {
+    await attachPublicationTransport(context, state);
+    return;
+  }
   const {
     socket,
     connId,
@@ -93,7 +115,6 @@ export async function attachAuthenticatedGatewayConnect(
     isLocalClient,
     reportedClientIp,
     runDetachedConnectWork,
-    isWebchatConnect,
     clientLabel,
     clientMeta,
     markHandshakeFailure,
@@ -105,32 +126,195 @@ export async function attachAuthenticatedGatewayConnect(
     maxProtocol,
     usesLegacyNodeProtocol,
     role,
-    scopes,
+    scopes: deviceScopes,
     device,
+    devicePublicKey,
+    deviceToken,
     authResult,
     authMethod,
     pairingLocality,
     sessionUsesSharedGatewayAuth,
     sessionSharedGatewaySessionGeneration,
+    remoteIngressPrincipal,
   } = state;
+  const nodeStartedAt = performance.now();
   if (!(await prepareGatewayNodeConnect(context, state))) {
     return;
   }
 
-  // Presence lists user-visible clients/nodes. Ephemeral control-plane connections
-  // (CLI, backend RPC probes, tests) churn for the full TTL and stay excluded.
+  const rejectNodePairing = async (message: string, metadata: { deviceId?: string } = {}) => {
+    markHandshakeFailure("node-pairing-generation-changed", metadata);
+    sendHandshakeErrorResponse(ErrorCodes.NOT_PAIRED, message);
+    await releasePendingNodePairingCleanup();
+    close(1008, truncateCloseReason(message));
+  };
+  let admittedNodePairing: AuthenticatedNodePairingAdmission | undefined;
+  if (role === "node") {
+    const nodeId = device?.id ?? connectParams.client.id;
+    const authenticatedNodeToken =
+      authMethod === "device-token"
+        ? normalizeOptionalString(connectParams.auth?.deviceToken ?? connectParams.auth?.token)
+        : deviceToken?.token;
+    if (!device || !devicePublicKey || !authenticatedNodeToken) {
+      await rejectNodePairing("authenticated node pairing identity unavailable");
+      return;
+    }
+    const authenticatedNodePairing = {
+      nodeId,
+      publicKey: devicePublicKey,
+      token: authenticatedNodeToken,
+    };
+    const admittedPairingState =
+      await captureAuthenticatedNodePairingState(authenticatedNodePairing);
+    if (!admittedPairingState) {
+      await rejectNodePairing(
+        "node pairing changed during connect",
+        device.id ? { deviceId: device.id } : {},
+      );
+      return;
+    }
+    admittedNodePairing = {
+      ...admittedPairingState,
+      authenticated: authenticatedNodePairing,
+    };
+  }
+
+  context.recordAttachTiming?.("nodePreparationMs", nodeStartedAt);
+
   const shouldTrackPresence = !isEphemeralGatewayClient(connectParams.client);
   const clientId = connectParams.client.id;
   const instanceId = connectParams.client.instanceId;
-  // Nodes retain device-owned presence. User clients need one row per connection
-  // so two tabs watching different sessions cannot overwrite each other.
   const presenceKey = shouldTrackPresence
     ? role === "node"
       ? (device?.id ?? instanceId ?? connId)
       : connId
     : undefined;
   const authenticatedUserId = normalizeOptionalString(authResult.user);
+  const authenticatedFactoryGitHubAccountId = resolveTrustedEnterpriseGitHubAccountId({
+    authResult,
+    authConfig: context.configSnapshot.gateway?.auth,
+    config: context.configSnapshot,
+  });
+  const tailscaleLogin = authResult.tailscaleIdentity
+    ? classifyTailscaleLogin(authResult.tailscaleIdentity.login)
+    : undefined;
+  const authenticatedUserIsTailscaleProvider = tailscaleLogin?.kind === "provider";
+  const profileLifecycle = createGatewayConnectProfileLifecycle(context, state);
+  const repositoryIdentity = resolveRepositoryConnectionIdentity({
+    authResult,
+    authConfig: context.configSnapshot.gateway?.auth,
+    config: context.configSnapshot,
+    requestHeaders: context.handler.upgradeReq.headers,
+    assertCurrent: profileLifecycle.assertCurrent,
+  });
+  const resolveAuthenticatedGitHubIdentity = createAuthenticatedGitHubIdentitySync({
+    repositoryIdentity,
+    authResult,
+    authConfig: context.configSnapshot.gateway?.auth,
+    config: context.configSnapshot,
+    requestHeaders: context.handler.upgradeReq.headers,
+    assertCurrent: profileLifecycle.assertCurrent,
+    recordTiming: context.recordAttachTiming,
+  });
+  const rolesConfigured = Boolean(context.configSnapshot.gateway?.roles?.default);
+  const openclawIdPrincipal =
+    remoteIngressPrincipal?.openclawIdPrincipal ??
+    (authMethod === "trusted-proxy" ? authResult.openclawId : undefined);
+  const operatorOwner =
+    role === "operator" &&
+    (authMethod === "token" ||
+      authMethod === "password" ||
+      remoteIngressPrincipal?.operatorRoleActor.kind === "system" ||
+      openclawIdPrincipal?.kind === "owner");
+  const linkedOwnerProfile =
+    role === "operator" && !remoteIngressPrincipal && openclawIdPrincipal?.kind === "owner"
+      ? await resolveOpenClawIdOwnerProfile().catch((error: unknown) => {
+          logWsControl.warn(
+            `OpenClaw ID owner profile lookup failed conn=${connId}; using the shared owner: ${formatForLog(error)}`,
+          );
+          return null;
+        })
+      : null;
+  const ownerProfileExpected =
+    (shouldTrackPresence || (authMethod !== undefined && authMethod !== "none")) &&
+    shouldUseGatewayOwnerProfile({
+      role,
+      authenticatedUserId,
+      authMethod,
+      rolesConfigured,
+      openclawIdOwner: openclawIdPrincipal?.kind === "owner" && !linkedOwnerProfile,
+    });
+  const effectiveScopes = authResult.deviceTokenPerson
+    ? applyConnectionScopeCap({
+        role,
+        scopes: deviceScopes,
+        upgradeReq: context.handler.upgradeReq,
+      })
+    : remoteIngressPrincipal
+      ? deviceScopes
+      : authResult.delegation
+        ? [...authResult.delegation.scopes]
+        : resolveEffectiveConnectionScopes({
+            role,
+            deviceScopes,
+            verifiedIdentity: state.authPolicy.verifiedIdentity,
+            identityScopes: context.configSnapshot.gateway?.auth?.identityScopes,
+            upgradeReq: context.handler.upgradeReq,
+          });
+  const identityStartedAt = performance.now();
+  const profileAdmission = remoteIngressPrincipal
+    ? { ok: true as const, prepared: undefined }
+    : await resolveGatewayConnectProfileAdmission({
+        context,
+        state,
+        ownerProfileExpected,
+        connectionScopes: effectiveScopes,
+        linkedOwnerProfile,
+        authenticatedUserId,
+        requestHeaders: context.handler.upgradeReq.headers,
+        resolveAuthenticatedGitHubIdentity,
+        assertCurrent: profileLifecycle.assertCurrent,
+      });
+  context.recordAttachTiming?.("identityMs", identityStartedAt);
+  if (!profileAdmission.ok) {
+    return;
+  }
+  context.setConnectPhase?.("registration");
+  const preparedProfile = profileAdmission.prepared;
+  const authenticatedUserProfile =
+    remoteIngressPrincipal?.authenticatedUserProfile ?? preparedProfile?.profile;
+  const scopesStartedAt = performance.now();
+  const rolePolicy = remoteIngressPrincipal
+    ? remoteIngressPrincipal.operatorRolePolicy
+    : role === "operator" && !operatorOwner
+      ? openclawIdSubjectRolePolicy(openclawIdPrincipal, () =>
+          resolveOperatorRolePolicyForAssignment(
+            authenticatedUserProfile?.profileId,
+            preparedProfile?.authority.role ?? null,
+            context.configSnapshot,
+            preparedProfile?.authority.githubLogin ?? null,
+            operatorRoleSubject(preparedProfile?.authority),
+          ),
+        )
+      : undefined;
+  const { scopes, roleCappedScopes } = capConnectionScopesByRole(effectiveScopes, rolePolicy);
+  state.scopes = scopes;
+  connectParams.scopes = scopes;
+  await completeGatewayConnectDeviceTokens(state, preparedProfile?.authority, scopes);
+  if (role === "operator" && authenticatedUserId) {
+    const addedIdentityScopes = scopes.filter(
+      (scope) => !roleScopesAllow({ role, requestedScopes: [scope], allowedScopes: deviceScopes }),
+    );
+    if (addedIdentityScopes.length > 0) {
+      logGateway.info(
+        `security audit: identity scope grant elevated connection identity=${formatForLog(authenticatedUserId)} addedScopes=${addedIdentityScopes.join(",")} auth=${authMethod} conn=${connId}`,
+      );
+    }
+  }
 
+  context.recordAttachTiming?.("scopeGrantMs", scopesStartedAt);
+
+  let registrationStartedAt = performance.now();
   if (isClosed()) {
     await releasePendingNodePairingCleanup();
     setCloseCause("connect-aborted-before-register", {
@@ -139,25 +323,6 @@ export async function attachAuthenticatedGatewayConnect(
     });
     return;
   }
-
-  let authenticatedUserProfile: GatewayWsClient["authenticatedUserProfile"];
-  if (authenticatedUserId) {
-    try {
-      const profile = ensureProfileForEmail(authenticatedUserId);
-      // Profile metadata is a connect-time snapshot; edits become visible after reconnect.
-      authenticatedUserProfile = {
-        profileId: profile.id,
-        displayName: profile.displayName,
-        hasAvatar: profile.avatarMime !== null,
-      };
-    } catch (error) {
-      // Profile storage must not block login; retain the legacy email-only identity on failure.
-      logWsControl.warn(
-        `user profile resolution failed conn=${connId} user=${formatForLog(authenticatedUserId)}: ${formatForLog(error)}`,
-      );
-    }
-  }
-
   const pluginSurfaceUrls: Record<string, string> = {};
   const pluginNodeCapabilitySurfaces = indexPluginNodeCapabilitySurfaces(pluginNodeCapabilities);
   const pendingPluginNodeCapabilities: Array<{
@@ -165,8 +330,12 @@ export async function attachAuthenticatedGatewayConnect(
     capability: string;
     expiresAtMs: number;
   }> = [];
+  const effectiveNodeCaps = role === "node" ? new Set(connectParams.caps ?? []) : undefined;
   if (pluginSurfaceBaseUrl && !usesLegacyNodeProtocol) {
     for (const pluginCapabilitySurface of Object.values(pluginNodeCapabilitySurfaces)) {
+      if (effectiveNodeCaps && !effectiveNodeCaps.has(pluginCapabilitySurface.surface)) {
+        continue;
+      }
       const capability = mintPluginNodeCapabilityToken();
       const expiresAtMs = resolvePluginNodeCapabilityExpiresAtMs(pluginCapabilitySurface);
       if (expiresAtMs === undefined) {
@@ -183,22 +352,16 @@ export async function attachAuthenticatedGatewayConnect(
       });
     }
   }
-  const isTrustedApprovalRuntime =
-    pairingLocality !== "remote" &&
-    scopes.includes(APPROVALS_SCOPE) &&
-    connectParams.client.id === GATEWAY_CLIENT_IDS.GATEWAY_CLIENT &&
-    connectParams.client.mode === GATEWAY_CLIENT_MODES.BACKEND &&
-    isOperatorApprovalRuntimeToken(connectParams.auth?.approvalRuntimeToken);
-  const agentRuntimeIdentityProof = connectParams.auth?.agentRuntimeIdentityToken;
-  const canAcceptAgentRuntimeIdentity =
+  const isLocalBackendClient =
     pairingLocality !== "remote" &&
     connectParams.client.id === GATEWAY_CLIENT_IDS.GATEWAY_CLIENT &&
     connectParams.client.mode === GATEWAY_CLIENT_MODES.BACKEND;
+  const agentRuntimeIdentityProof = connectParams.auth?.agentRuntimeIdentityToken;
   let trustedAgentRuntimeIdentity:
     | Awaited<ReturnType<typeof verifyAgentRuntimeIdentityToken>>
     | undefined;
   if (typeof agentRuntimeIdentityProof === "string") {
-    if (!canAcceptAgentRuntimeIdentity) {
+    if (!isLocalBackendClient) {
       const message =
         "agent runtime identity token is only accepted from local backend gateway clients";
       markHandshakeFailure("agent-runtime-identity-untrusted-client", {
@@ -223,42 +386,108 @@ export async function attachAuthenticatedGatewayConnect(
       return;
     }
   }
-  const internal =
-    isTrustedApprovalRuntime || trustedAgentRuntimeIdentity
+  const authenticatedOperator =
+    role === "operator" && authMethod !== undefined && authMethod !== "none";
+  const authenticatedControlUi =
+    authenticatedOperator && connectParams.client.id === GATEWAY_CLIENT_IDS.CONTROL_UI;
+  const controlUiAdmin = authenticatedControlUi && scopes.includes(ADMIN_SCOPE);
+  const internal: NonNullable<GatewayWsClient["internal"]> = {
+    ...(isLocalClient ? { isLocalClient: true as const } : {}),
+    ...(isLocalBackendClient ? { localBackendClient: true as const } : {}),
+    ...(context.handler.ingressAttribution.kind === "openclaw-id-tunnel"
+      ? { openclawIdPeerKey: context.handler.ingressAttribution.peerKey }
+      : {}),
+    ...(openclawIdPrincipal ? { openclawIdPrincipal } : {}),
+    ...(authenticatedOperator ? { authenticatedOperator: true as const } : {}),
+    ...(authenticatedControlUi ? { authenticatedControlUi: true as const } : {}),
+    ...(controlUiAdmin ? { controlUiAdmin: true as const } : {}),
+    ...(roleCappedScopes ? { roleCappedScopes } : {}),
+    ...(trustedAgentRuntimeIdentity ? { agentRuntimeIdentity: trustedAgentRuntimeIdentity } : {}),
+    ...(remoteIngressPrincipal
       ? {
-          ...(isTrustedApprovalRuntime ? { approvalRuntime: true } : {}),
-          ...(trustedAgentRuntimeIdentity
-            ? { agentRuntimeIdentity: trustedAgentRuntimeIdentity }
-            : {}),
+          remoteIngressPrincipal,
+          operatorRoleActor: remoteIngressPrincipal.operatorRoleActor,
+          operatorAccessAuthority: remoteIngressPrincipal.operatorAccessAuthority,
         }
-      : undefined;
+      : operatorOwner
+        ? { operatorRoleActor: { kind: "system" as const } }
+        : {}),
+  };
+  if (authenticatedOperator) {
+    const sourceStartedAt = performance.now();
+    const source = await prepareGatewayConnectOperatorDeviceSource(context, state, deviceScopes);
+    context.recordAttachTiming?.("operatorDeviceMs", sourceStartedAt);
+    if (source === undefined) {
+      return;
+    }
+    internal.operatorDeviceTokenIdentity = source;
+    internal.operatorDeviceScopeCeiling = device ? Object.freeze([...deviceScopes]) : undefined;
+    registrationStartedAt += performance.now() - sourceStartedAt;
+  }
+  const prepareLocalUserIngress = (profile = authenticatedUserProfile) =>
+    prepareGatewayLocalUserIngress({
+      authMethod,
+      authenticatedUserExpected:
+        Boolean(authenticatedUserId) || ownerProfileExpected || Boolean(linkedOwnerProfile),
+      ...(profile
+        ? {
+            profile: {
+              profileId: profile.profileId,
+              displayName: profile.displayName,
+            },
+          }
+        : {}),
+      ...(device?.id ? { pairedDeviceId: device.id } : {}),
+      isLocalClient,
+    });
+  const localUserIngress = prepareLocalUserIngress();
   if (usesLegacyNodeProtocol) {
     logWsControl.warn(
-      `legacy node protocol accepted conn=${connId} client=${formatForLog(clientLabel)} v${formatForLog(connectParams.client.version)} min=${minProtocol} max=${maxProtocol} current=${PROTOCOL_VERSION}; upgrade recommended`,
+      `legacy node protocol accepted conn=${connId} client=${formatPeerTextForLog(clientLabel)} v${formatPeerTextForLog(connectParams.client.version)} min=${minProtocol} max=${maxProtocol} current=${PROTOCOL_VERSION}; upgrade recommended`,
     );
   }
-  clearHandshakeTimer();
   const nextClient: GatewayWsClient = {
+    remoteControlUiIngress: getRemoteControlUiIngressContext(context.handler.upgradeReq),
     socket,
     connect: connectParams,
     connId,
     connectionKind: "gateway",
+    ...(!usesLegacyNodeProtocol && pluginSurfaceBaseUrl ? { pluginSurfaceBaseUrl } : {}),
     isDeviceTokenAuth: authMethod === "device-token",
     pairedClientId: isBrowserCopilotClient(connectParams.client)
       ? connectParams.client.id
       : undefined,
     usesSharedGatewayAuth: sessionUsesSharedGatewayAuth,
     sharedGatewaySessionGeneration: sessionSharedGatewaySessionGeneration,
+    authPolicy: state.authPolicy,
     presenceKey,
     ...(authenticatedUserId ? { authenticatedUserId } : {}),
+    ...(authenticatedFactoryGitHubAccountId ? { authenticatedFactoryGitHubAccountId } : {}),
+    ...(repositoryIdentity
+      ? {
+          authenticatedGitHubAccountId: repositoryIdentity.accountId,
+          authenticatedRepositoryCredentialSource: repositoryIdentity.credentialSource,
+        }
+      : {}),
+    ...(authenticatedUserIsTailscaleProvider ? { authenticatedUserIsTailscaleProvider: true } : {}),
     ...(authenticatedUserProfile ? { authenticatedUserProfile } : {}),
+    authenticatedUserIsGuest: resolveClientPresenceGuest(rolePolicy),
     clientIp: reportedClientIp,
-    ...(internal ? { internal } : {}),
+    ...(context.browserOrigin ? { browserOrigin: context.browserOrigin } : {}),
+    ...(Object.keys(internal).length > 0 ? { internal } : {}),
     ...(Object.keys(pluginSurfaceUrls).length > 0 ? { pluginSurfaceUrls } : {}),
     ...(Object.keys(pluginNodeCapabilitySurfaces).length > 0
       ? { pluginNodeCapabilitySurfaces }
       : {}),
   };
+  attachGatewayLocalUserIngress(nextClient, localUserIngress);
+  if (resolveAuthenticatedGitHubIdentity) {
+    nextClient.authenticatedGitHubIdentitySync = async () => {
+      const result = await resolveAuthenticatedGitHubIdentity();
+      await profileLifecycle.attach(result.profileId, result.updatedAt, prepareLocalUserIngress);
+      return result;
+    };
+  }
   for (const entry of pendingPluginNodeCapabilities) {
     setClientPluginNodeCapability({
       client: nextClient,
@@ -267,28 +496,15 @@ export async function attachAuthenticatedGatewayConnect(
       expiresAtMs: entry.expiresAtMs,
     });
   }
-  setSocketMaxPayload(socket, MAX_PAYLOAD_BYTES);
-
-  // Version mismatch: kick the local node host so the OS supervisor restarts it.
-  // Only applies when the connecting node is the same-install local node (verified by
-  // matching instanceId against the local node-host config row). SSH-tunneled remote
-  // nodes also appear as loopback but have different instanceIds, so they are exempt.
-  // Placed before setClient/presence to avoid phantom online state on rejection.
   if (role === "node" && isLocalClient) {
     const localNodeId = await resolveLocalNodeId();
-    const clientInstanceId = connectParams.client.instanceId?.trim();
-    if (localNodeId && clientInstanceId && clientInstanceId === localNodeId) {
+    if (localNodeId && device?.id === localNodeId) {
       const gatewayVersion = resolveRuntimeServiceVersion(process.env);
       const clientVersion = connectParams.client.version;
-      if (
-        clientVersion &&
-        gatewayVersion &&
-        clientVersion !== gatewayVersion &&
-        isReleasedVersion(gatewayVersion) &&
-        isReleasedVersion(clientVersion)
-      ) {
+      const releaseOrder = compareOpenClawReleaseVersions(clientVersion, gatewayVersion);
+      if (releaseOrder !== null && releaseOrder < 0) {
         logWsControl.info(
-          `node version mismatch conn=${connId} client=${formatForLog(clientLabel)} clientVersion=${formatForLog(clientVersion)} gatewayVersion=${gatewayVersion}; closing for supervisor restart`,
+          `node version mismatch conn=${connId} client=${formatPeerTextForLog(clientLabel)} clientVersion=${formatPeerTextForLog(clientVersion)} gatewayVersion=${gatewayVersion}; closing for supervisor restart`,
         );
         sendHandshakeErrorResponse(ErrorCodes.INVALID_REQUEST, "client version mismatch", {
           details: {
@@ -304,6 +520,68 @@ export async function attachAuthenticatedGatewayConnect(
     }
   }
 
+  if (admittedNodePairing) {
+    const currentPairingState = await captureAuthenticatedNodePairingState(
+      admittedNodePairing.authenticated,
+    );
+    if (
+      !currentPairingState ||
+      currentPairingState.identity.key !== admittedNodePairing.identity.key ||
+      currentPairingState.generation?.key !== admittedNodePairing.generation?.key
+    ) {
+      await rejectNodePairing("node pairing changed during connect", {
+        deviceId: admittedNodePairing.identity.nodeId,
+      });
+      return;
+    }
+  }
+
+  if (
+    isLocalBackendClient &&
+    scopes.includes(APPROVALS_SCOPE) &&
+    (await isOperatorApprovalRuntimeToken(connectParams.auth?.approvalRuntimeToken))
+  ) {
+    nextClient.internal = { ...nextClient.internal, approvalRuntime: true };
+  }
+
+  const policyFailure = resolveGatewayConnectPolicyFailure(context, state);
+  if (policyFailure) {
+    await releasePendingNodePairingCleanup();
+    if (policyFailure.kind === "auth") {
+      setCloseCause("gateway-auth-rotated", { authGenerationStale: true });
+      close(4001, "gateway auth changed");
+    } else {
+      rejectGatewayConnectOrigin(context, policyFailure.reason);
+    }
+    return;
+  }
+  const handoffReceiver = context.handler.prepareAuthenticatedReceive(role);
+  if (!handoffReceiver.ok) {
+    const { cause, message } = handoffReceiver.error;
+    markHandshakeFailure(cause, {});
+    sendHandshakeErrorResponse(ErrorCodes.UNAVAILABLE, message);
+    await releasePendingNodePairingCleanup();
+    close(1011, message);
+    return;
+  }
+  try {
+    if (!remoteIngressPrincipal) {
+      prepareGatewayConnectOperatorAccess(nextClient);
+    }
+  } catch (error) {
+    await rejectGatewayConnectOperatorAccess(context, error);
+    return;
+  }
+  if (!profileLifecycle.isCurrent(preparedProfile)) {
+    await rejectUnavailableProfileConnect(
+      context,
+      new Error("Gateway profile changed before registration"),
+    );
+    return;
+  }
+  prepareGatewayRecipientProfile(nextClient, {
+    identity: remoteIngressPrincipal?.preparedSessionProfile ?? preparedProfile?.recipient,
+  });
   if (!setClient(nextClient)) {
     await releasePendingNodePairingCleanup();
     setCloseCause("connect-aborted-before-register", {
@@ -312,70 +590,49 @@ export async function attachAuthenticatedGatewayConnect(
     });
     return;
   }
+  profileLifecycle.bind(nextClient);
+  if (!bindGatewayConnectOperatorAccess(context, nextClient)) {
+    return;
+  }
+  clearHandshakeTimer();
+  handoffReceiver.value();
   setHandshakeState("connected");
   advanceHandshakePhase("session_attached");
-  logWs("in", "connect", {
-    connId,
-    client: connectParams.client.id,
-    clientDisplayName: connectParams.client.displayName,
-    version: connectParams.client.version,
-    mode: connectParams.client.mode,
-    clientId,
-    platform: connectParams.client.platform,
-    auth: authMethod,
-  });
-
-  if (authenticatedUserId) {
-    logWsControl.info(
-      `authenticated user connected conn=${connId} user=${formatForLog(authenticatedUserId)}`,
+  context.recordAttachTiming?.("sessionRegistrationMs", registrationStartedAt);
+  if (role === "operator" && !isEphemeralGatewayClient(connectParams.client)) {
+    runDetachedConnectWork(
+      async () => {
+        const { prewarmGatewaySessionHistory } = await import("../../server-history-prewarm.js");
+        await prewarmGatewaySessionHistory(getRuntimeConfig(), {
+          isCancelled: () => context.handler.connectionWork.signal.aborted,
+        });
+      },
+      (error) =>
+        logGateway.debug(`connection session history prewarm failed: ${formatForLog(error)}`),
     );
   }
+  logWsControl.info(
+    [
+      `client connected conn=${connId}`,
+      `client=${clientId} name=${formatPeerTextForLog(clientLabel)}`,
+      `mode=${connectParams.client.mode} role=${role} auth=${authMethod}`,
+      `version=${formatPeerTextForLog(connectParams.client.version)} platform=${formatPeerTextForLog(connectParams.client.platform)}`,
+      `build=${formatPeerTextForLog(connectParams.client.buildId?.trim() || "legacy")} remote=${remoteAddr ?? "?"}`,
+      authenticatedUserId ? `user=${formatForLog(authenticatedUserId)}` : undefined,
+    ]
+      .filter(Boolean)
+      .join(" "),
+  );
 
-  if (isWebchatConnect(connectParams)) {
-    logWsControl.info(
-      `webchat connected conn=${connId} remote=${remoteAddr ?? "?"} client=${clientLabel} ${connectParams.client.mode} v${connectParams.client.version}`,
-    );
-  }
-
-  if (presenceKey) {
-    upsertPresence(presenceKey, {
-      host: connectParams.client.displayName ?? connectParams.client.id ?? os.hostname(),
-      ip: isLocalClient ? undefined : reportedClientIp,
-      version: connectParams.client.version,
-      platform: connectParams.client.platform,
-      deviceFamily: connectParams.client.deviceFamily,
-      modelIdentifier: connectParams.client.modelIdentifier,
-      mode: connectParams.client.mode,
-      deviceId: device?.id,
-      roles: [role],
-      scopes,
-      instanceId: role === "node" ? (device?.id ?? instanceId) : instanceId,
-      ...(authenticatedUserId
-        ? {
-            user: authenticatedUserProfile
-              ? {
-                  id: authenticatedUserProfile.profileId,
-                  email: authenticatedUserId,
-                  ...(authenticatedUserProfile.displayName
-                    ? { name: authenticatedUserProfile.displayName }
-                    : {}),
-                  ...(authenticatedUserProfile.hasAvatar
-                    ? {
-                        avatarUrl: `/api/users/${authenticatedUserProfile.profileId}/avatar`,
-                      }
-                    : {}),
-                }
-              : { id: authenticatedUserId, email: authenticatedUserId },
-          }
-        : {}),
-      reason: "connect",
-    });
-    incrementPresenceVersion();
-  }
-  if (role === "node") {
+  stageClientPresence(nextClient);
+  if (admittedNodePairing) {
+    const pairingGeneration = admittedNodePairing.generation?.key;
     const requestContext = buildRequestContext();
     const nodeSession = requestContext.nodeRegistry.register(nextClient, {
       remoteIp: reportedClientIp,
+      pairingIdentity: admittedNodePairing.identity.key,
+      approvedSurface: admittedNodePairing.approvedSurface,
+      ...(pairingGeneration ? { pairingGeneration } : {}),
     });
     recordRemoteNodeInfo({
       nodeId: nodeSession.nodeId,
@@ -385,6 +642,7 @@ export async function attachAuthenticatedGatewayConnect(
       deviceFamily: nodeSession.deviceFamily,
       commands: nodeSession.commands,
       remoteIp: nodeSession.remoteIp,
+      pairingGeneration: nodeSession.pairingGeneration,
     });
     runDetachedConnectWork(
       async () => {
@@ -394,20 +652,35 @@ export async function attachAuthenticatedGatewayConnect(
           deviceFamily: nodeSession.deviceFamily,
           commands: nodeSession.commands,
           cfg: getRuntimeConfig(),
-          // The node socket is registered before macOS app command handlers finish warming.
-          // Delay only the connect-time probe; later skill refreshes use the live session.
           readinessDelayMs: 5_000,
+          readinessSignal: context.handler.connectionWork.signal,
         });
       },
       (err) =>
-        logGateway.warn(`remote bin probe failed for ${nodeSession.nodeId}: ${formatForLog(err)}`),
+        logGateway.warn(`remote bin check failed for ${nodeSession.nodeId}: ${formatForLog(err)}`),
     );
+    const sendConnectSnapshot = async (event: string, payload: unknown) => {
+      if (pairingGeneration) {
+        await requestContext.nodeRegistry.sendEventRawForPairingGeneration(
+          nodeSession.nodeId,
+          pairingGeneration,
+          event,
+          serializeEventPayload(payload),
+        );
+        return;
+      }
+      await requestContext.nodeRegistry.sendEventForPairingIdentity({
+        nodeId: nodeSession.nodeId,
+        connId: nodeSession.connId,
+        pairingIdentity: admittedNodePairing.identity.key,
+        event,
+        payload,
+      });
+    };
     runDetachedConnectWork(
       async () => {
         const cfg = await loadVoiceWakeConfig();
-        requestContext.nodeRegistry.sendEvent(nodeSession.nodeId, "voicewake.changed", {
-          triggers: cfg.triggers,
-        });
+        await sendConnectSnapshot("voicewake.changed", { triggers: cfg.triggers });
       },
       (err) =>
         logGateway.warn(
@@ -417,9 +690,7 @@ export async function attachAuthenticatedGatewayConnect(
     runDetachedConnectWork(
       async () => {
         const routing = await loadVoiceWakeRoutingConfig();
-        requestContext.nodeRegistry.sendEvent(nodeSession.nodeId, "voicewake.routing.changed", {
-          config: routing,
-        });
+        await sendConnectSnapshot("voicewake.routing.changed", { config: routing });
       },
       (err) =>
         logGateway.warn(
@@ -428,5 +699,13 @@ export async function attachAuthenticatedGatewayConnect(
     );
   }
 
-  await sendGatewayHello(context, state, pluginSurfaceUrls);
+  await sendGatewayHello(context, state, pluginSurfaceUrls, authenticatedUserProfile?.profileId);
+
+  scheduleGatewayConnectProfileSync({
+    context,
+    state,
+    client: nextClient,
+    lifecycle: profileLifecycle,
+    prepareIngress: prepareLocalUserIngress,
+  });
 }

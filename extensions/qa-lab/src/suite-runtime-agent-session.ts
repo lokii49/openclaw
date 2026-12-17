@@ -1,12 +1,10 @@
-// Qa Lab plugin module implements suite runtime agent session behavior.
 import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import { buildSessionEntry } from "openclaw/plugin-sdk/memory-core-host-engine-sessions";
 import {
-  formatSqliteSessionFileMarker,
-  listSessionEntries,
-  loadTranscriptEventsSync,
+  listSessionEntriesAsync,
+  loadTranscriptEvents,
   resolveStorePath,
+  type SessionEntry,
   upsertSessionEntry,
 } from "openclaw/plugin-sdk/session-store-runtime";
 import { appendSessionTranscriptMessageByIdentity } from "openclaw/plugin-sdk/session-transcript-runtime";
@@ -18,133 +16,136 @@ import {
   createDirectReplyTranscriptSentinelScanner,
   extractGatewayMessageText,
 } from "./gateway-log-sentinel.js";
-import { liveTurnTimeoutMs } from "./suite-runtime-agent-common.js";
-import type {
-  QaRawSessionStoreEntry,
-  QaSkillStatusEntry,
-  QaSuiteRuntimeEnv,
-} from "./suite-runtime-types.js";
+import { resolveQaLiveTurnTimeoutMs } from "./live-timeout.js";
+import { hasPendingQaRolloutWait } from "./restart-checkpoint-rollout.js";
+import { findSubagentHandoffReply } from "./subagent-handoff-reply.js";
+import type { QaSkillStatusEntry, QaSuiteRuntimeEnv } from "./suite-runtime-types.js";
+import {
+  projectQaToolActivity,
+  readQaCodeModeSource,
+  readQaNestedToolActivity,
+} from "./tool-activity.js";
 
 type QaGatewayCallEnv = Pick<
   QaSuiteRuntimeEnv,
   "gateway" | "primaryModel" | "alternateModel" | "providerMode"
 >;
 
+type QaSessionTranscriptSeedMessage =
+  | {
+      role: "assistant" | "user";
+      text: string;
+      timestamp: number;
+      toolCalls?: readonly { id: string; name: string }[];
+    }
+  | { role: "toolResult"; toolCallId: string; toolName: string; text: string; timestamp: number };
+
 type QaSessionTranscriptSeedParams = {
-  label?: string;
-  messages: readonly {
-    role: "assistant" | "user";
-    text: string;
-    timestamp: number;
-  }[];
+  messages: readonly QaSessionTranscriptSeedMessage[];
   sessionId: string;
   sessionKey: string;
-  updatedAt: number;
+} & ({ mode: "append" } | { mode?: "seed"; label?: string; updatedAt: number });
+
+type QaSessionEntrySeed = {
+  agentId: string;
+  entry: SessionEntry;
+  sessionKey: string;
 };
 
-const SESSION_STORE_LOCK_RETRY_DELAYS_MS = [1_000, 3_000, 5_000] as const;
-const SESSION_STORE_FTS_SETTLE_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
+const MAX_COMPACTION_SUMMARIES = 16;
+const MAX_SUCCESSFUL_TOOL_CALL_EVENTS = 64;
+const SESSION_RESET_RECALL_CUTOFF = Symbol.for("openclaw.memory.sessionResetRecallCutoff");
 
-type QaSessionTranscriptSummary = {
-  assistantMirrors?: Array<{ identity: string; text: string }>;
-  assistantToolCallCounts: Record<string, number>;
-  eventCursor: number;
-  successfulToolCallCounts: Record<string, number>;
-  finalText: string;
-  hasDirectReplySelfMessage: boolean;
-  lastAssistantContentTypes?: string[];
-  lastAssistantErrorMessage?: string;
-  lastAssistantStopReason?: string;
-  lastAssistantToolNames?: string[];
-  lastMessageRole?: string;
+type QaSessionTranscriptSummary = ReturnType<typeof summarizeSessionTranscriptEvents> & {
+  resetRecallCutoffLine?: number;
+  probeTextEndLine?: number;
 };
 
 type QaSessionTranscriptSummaryOptions = {
   afterEventCursor?: number;
   allowEmpty?: boolean;
+  includeCodeModeControl?: boolean;
+  codexCheckpoint?: { resumeCursor?: number };
+  pendingCodeModeExecNeedle?: string;
+  probeText?: string;
 };
-
-function isSessionStoreLockTimeout(error: unknown) {
-  const text = formatErrorMessage(error);
-  return (
-    text.includes("OPENCLAW_SESSION_WRITE_LOCK_TIMEOUT") ||
-    text.includes("OPENCLAW_SESSION_WRITE_LOCK_STALE") ||
-    text.includes("SessionWriteLockTimeoutError") ||
-    text.includes("SessionWriteLockStaleError") ||
-    text.includes("session file locked") ||
-    text.includes("session file lock stale")
-  );
-}
-
-function isSessionStoreFtsSettleRace(error: unknown) {
-  const text = formatErrorMessage(error);
-  return (
-    text.includes("SQLite integrity_check failed") &&
-    text.includes("fts5: checksum mismatch") &&
-    text.includes("session_transcript_fts")
-  );
-}
 
 function readSessionTranscriptEventMessage(event: unknown) {
   return isRecord(event) && isRecord(event.message) ? event.message : undefined;
 }
 
-function readAssistantToolCalls(message: Record<string, unknown>): Array<{
-  id?: string;
-  name: string;
-}> {
-  if (!Array.isArray(message.content)) {
-    return [];
+function readOpenClawMeta(message: Record<string, unknown> | undefined) {
+  const meta = message?.["__openclaw"];
+  return isRecord(meta) ? meta : undefined;
+}
+
+function isTurnBoundary(message: Record<string, unknown> | undefined) {
+  if (message?.role !== "assistant") {
+    return message?.role === "user";
   }
-  return message.content.flatMap((block) => {
-    if (!isRecord(block)) {
-      return [];
-    }
-    const type = readNonEmptyString(block.type);
-    if (type !== "toolCall" && type !== "toolUse" && type !== "tool_use") {
-      return [];
-    }
-    const name = readNonEmptyString(block.name);
-    return name ? [{ id: readNonEmptyString(block.id), name }] : [];
-  });
+  const stopReason = readNonEmptyString(message.stopReason);
+  return (
+    stopReason === "error" ||
+    stopReason === "aborted" ||
+    readOpenClawMeta(message)?.runTerminal === true
+  );
 }
 
 function summarizeSessionTranscriptEvents(
   events: unknown[],
-  sessionKey: string,
   eventCursor = events.length,
-): QaSessionTranscriptSummary {
+  pendingCodeModeExecNeedle?: string,
+  includeCodeModeControl = false,
+) {
   const scanner = createDirectReplyTranscriptSentinelScanner();
   const assistantMirrors: Array<{ identity: string; text: string }> = [];
   const assistantToolCallCounts: Record<string, number> = {};
+  const completedToolCallCounts: Record<string, number> = {};
+  const compactionSummaries: string[] = [];
+  const currentSourceToolDeliveries: Array<{ toolName: string; threadId?: string }> = [];
   const successfulToolCallCounts: Record<string, number> = {};
-  const assistantToolNamesByCallId = new Map<string, string>();
-  const successfulToolCallIds = new Set<string>();
+  const successfulToolCallEvents: Array<{ name: string; timestamp: number; toolCallId: string }> =
+    [];
+  let lastTurnBoundary = -1;
   let finalText = "";
   let lastAssistantContentTypes: string[] = [];
   let lastAssistantErrorMessage: string | undefined;
   let lastAssistantStopReason: string | undefined;
-  let lastAssistantToolNames: string[] = [];
-  let lastMessageRole: string | undefined;
+  let userMessageCount = 0;
 
-  for (const event of events) {
+  for (const [index, event] of events.entries()) {
+    if (isRecord(event) && event.type === "compaction") {
+      const summary = readNonEmptyString(event.summary);
+      if (summary) {
+        if (compactionSummaries.length === MAX_COMPACTION_SUMMARIES) {
+          compactionSummaries.shift();
+        }
+        compactionSummaries.push(summary);
+      }
+      continue;
+    }
     const message = readSessionTranscriptEventMessage(event);
     if (!message) {
       continue;
     }
-    lastMessageRole = readNonEmptyString(message.role);
-    if (message.role === "toolResult") {
-      const toolCallId = readNonEmptyString(message.toolCallId);
-      const toolName = readNonEmptyString(message.toolName);
-      if (
-        toolCallId &&
-        toolName &&
-        message.isError === false &&
-        assistantToolNamesByCallId.get(toolCallId) === toolName &&
-        !successfulToolCallIds.has(toolCallId)
-      ) {
-        successfulToolCallIds.add(toolCallId);
-        successfulToolCallCounts[toolName] = (successfulToolCallCounts[toolName] ?? 0) + 1;
+    if (isTurnBoundary(message)) {
+      lastTurnBoundary = index;
+    }
+    if (message.role === "user") {
+      userMessageCount += 1;
+      continue;
+    }
+    const nestedToolResult = readQaNestedToolActivity(message);
+    if (message.role === "toolResult" || nestedToolResult) {
+      const toolName = nestedToolResult?.toolName ?? readNonEmptyString(message.toolName);
+      const details = isRecord(message.details) ? message.details : undefined;
+      if (toolName && details?.sourceReplyRoute === "current-source") {
+        const receipt = isRecord(details.receipt) ? details.receipt : undefined;
+        const threadId = readNonEmptyString(receipt?.threadId);
+        currentSourceToolDeliveries.push({
+          toolName,
+          ...(threadId ? { threadId } : {}),
+        });
       }
       continue;
     }
@@ -155,7 +156,7 @@ function summarizeSessionTranscriptEvents(
     if (text) {
       finalText = text;
     }
-    const openClawMeta = isRecord(message["__openclaw"]) ? message["__openclaw"] : undefined;
+    const openClawMeta = readOpenClawMeta(message);
     const mirrorIdentity = readNonEmptyString(openClawMeta?.mirrorIdentity);
     if (mirrorIdentity && text) {
       assistantMirrors.push({ identity: mirrorIdentity, text });
@@ -168,78 +169,78 @@ function summarizeSessionTranscriptEvents(
       : [];
     lastAssistantErrorMessage = readNonEmptyString(message.errorMessage);
     lastAssistantStopReason = readNonEmptyString(message.stopReason);
-    const assistantToolCalls = readAssistantToolCalls(message);
-    lastAssistantToolNames = assistantToolCalls.map((toolCall) => toolCall.name);
-    for (const toolCall of assistantToolCalls) {
-      assistantToolCallCounts[toolCall.name] = (assistantToolCallCounts[toolCall.name] ?? 0) + 1;
-      if (toolCall.id) {
-        assistantToolNamesByCallId.set(toolCall.id, toolCall.name);
-      }
-    }
     scanner.recordMessage(message);
   }
 
-  if (events.length === 0) {
-    throw new Error(`session transcript is empty for ${sessionKey}`);
+  const activity = projectQaToolActivity(events);
+  const operations = activity.filter(
+    (operation) => includeCodeModeControl || operation.kind === "tool",
+  );
+  for (const operation of operations) {
+    const name = operation.toolName;
+    assistantToolCallCounts[name] = (assistantToolCallCounts[name] ?? 0) + 1;
+    if (operation.completed) {
+      completedToolCallCounts[name] = (completedToolCallCounts[name] ?? 0) + 1;
+    }
+    if (operation.successful) {
+      successfulToolCallCounts[name] = (successfulToolCallCounts[name] ?? 0) + 1;
+    }
+  }
+  for (const operation of operations.toSorted(
+    (left, right) => (left.resultIndex ?? Infinity) - (right.resultIndex ?? Infinity),
+  )) {
+    if (!operation.successful || !operation.toolCallId || operation.timestamp === undefined) {
+      continue;
+    }
+    if (successfulToolCallEvents.length === MAX_SUCCESSFUL_TOOL_CALL_EVENTS) {
+      successfulToolCallEvents.shift();
+    }
+    successfulToolCallEvents.push({
+      name: operation.toolName,
+      timestamp: operation.timestamp,
+      toolCallId: operation.toolCallId,
+    });
   }
 
   return {
     ...(assistantMirrors.length > 0 ? { assistantMirrors } : {}),
     assistantToolCallCounts,
+    compactionSummaries,
+    completedToolCallCounts,
+    ...(currentSourceToolDeliveries.length > 0 ? { currentSourceToolDeliveries } : {}),
     eventCursor,
+    ...(pendingCodeModeExecNeedle
+      ? {
+          hasPendingCodeModeWait: activity.some(
+            (call) =>
+              call.callIndex > lastTurnBoundary &&
+              call.hasPendingCodeModeWait &&
+              readQaCodeModeSource(call.input)?.includes(pendingCodeModeExecNeedle),
+          ),
+        }
+      : {}),
+    userMessageCount,
     successfulToolCallCounts,
+    ...(successfulToolCallEvents.length > 0 ? { successfulToolCallEvents } : {}),
     finalText,
     hasDirectReplySelfMessage: scanner.findings().length > 0,
     ...(lastAssistantContentTypes.length > 0 ? { lastAssistantContentTypes } : {}),
     ...(lastAssistantErrorMessage ? { lastAssistantErrorMessage } : {}),
     ...(lastAssistantStopReason ? { lastAssistantStopReason } : {}),
-    ...(lastAssistantToolNames.length > 0 ? { lastAssistantToolNames } : {}),
-    ...(lastMessageRole ? { lastMessageRole } : {}),
   };
-}
-
-function emptySessionTranscriptSummary(eventCursor: number): QaSessionTranscriptSummary {
-  return {
-    assistantToolCallCounts: {},
-    eventCursor,
-    successfulToolCallCounts: {},
-    finalText: "",
-    hasDirectReplySelfMessage: false,
-  };
-}
-
-async function callGatewayWithSessionStoreLockRetry<T>(
-  env: QaGatewayCallEnv,
-  method: string,
-  params: Record<string, unknown>,
-  options: { timeoutMs: number },
-) {
-  const retryDelaysMs = SESSION_STORE_LOCK_RETRY_DELAYS_MS;
-  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
-    try {
-      return (await env.gateway.call(method, params, options)) as T;
-    } catch (error) {
-      if (!isSessionStoreLockTimeout(error) || attempt === retryDelaysMs.length) {
-        throw error;
-      }
-      await sleep(retryDelaysMs[attempt]);
-    }
-  }
-  throw new Error(`${method} failed after session store lock retries`);
 }
 
 async function createSession(env: QaGatewayCallEnv, label: string, key?: string) {
-  const created = await callGatewayWithSessionStoreLockRetry<{ key?: string }>(
-    env,
+  const created = (await env.gateway.call(
     "sessions.create",
     {
       label,
       ...(key ? { key } : {}),
     },
     {
-      timeoutMs: liveTurnTimeoutMs(env, 60_000),
+      timeoutMs: resolveQaLiveTurnTimeoutMs(env, 60_000),
     },
-  );
+  )) as { key?: string };
   const sessionKey = created.key?.trim();
   if (!sessionKey) {
     throw new Error("sessions.create returned no key");
@@ -248,18 +249,15 @@ async function createSession(env: QaGatewayCallEnv, label: string, key?: string)
 }
 
 async function readEffectiveTools(env: QaGatewayCallEnv, sessionKey: string) {
-  const payload = await callGatewayWithSessionStoreLockRetry<{
-    groups?: Array<{ tools?: Array<{ id?: string }> }>;
-  }>(
-    env,
+  const payload = (await env.gateway.call(
     "tools.effective",
     {
       sessionKey,
     },
     {
-      timeoutMs: liveTurnTimeoutMs(env, 90_000),
+      timeoutMs: resolveQaLiveTurnTimeoutMs(env, 90_000),
     },
-  );
+  )) as { groups?: Array<{ tools?: Array<{ id?: string }> }> };
   const ids = new Set<string>();
   for (const group of payload.groups ?? []) {
     for (const tool of group.tools ?? []) {
@@ -272,18 +270,15 @@ async function readEffectiveTools(env: QaGatewayCallEnv, sessionKey: string) {
 }
 
 async function readSkillStatus(env: QaGatewayCallEnv, agentId = "qa") {
-  const payload = await callGatewayWithSessionStoreLockRetry<{
-    skills?: QaSkillStatusEntry[];
-  }>(
-    env,
+  const payload = (await env.gateway.call(
     "skills.status",
     {
       agentId,
     },
     {
-      timeoutMs: liveTurnTimeoutMs(env, 45_000),
+      timeoutMs: resolveQaLiveTurnTimeoutMs(env, 45_000),
     },
-  );
+  )) as { skills?: QaSkillStatusEntry[] };
   return payload.skills ?? [];
 }
 
@@ -291,6 +286,54 @@ function qaSessionRuntimeEnv(tempRoot: string): NodeJS.ProcessEnv {
   return {
     ...process.env,
     OPENCLAW_STATE_DIR: path.join(tempRoot, "state"),
+  };
+}
+
+async function seedQaSessionEntries(
+  env: { gateway: Pick<QaSuiteRuntimeEnv["gateway"], "tempRoot"> },
+  entries: readonly QaSessionEntrySeed[],
+): Promise<void> {
+  const runtimeEnv = qaSessionRuntimeEnv(env.gateway.tempRoot);
+  for (const seed of entries) {
+    const agentId = seed.agentId.trim();
+    const sessionKey = seed.sessionKey.trim();
+    if (!agentId || !sessionKey) {
+      throw new Error("seedQaSessionEntries requires agentId and sessionKey");
+    }
+    await upsertSessionEntry({
+      agentId,
+      env: runtimeEnv,
+      sessionKey,
+      storePath: resolveStorePath(undefined, { agentId, env: runtimeEnv }),
+      entry: seed.entry,
+    });
+  }
+}
+
+function buildSeedTranscriptMessage(seed: QaSessionTranscriptSeedMessage) {
+  if (seed.role === "toolResult") {
+    return {
+      role: seed.role,
+      toolCallId: seed.toolCallId,
+      toolName: seed.toolName,
+      isError: false,
+      timestamp: seed.timestamp,
+      content: [{ type: "text" as const, text: seed.text }],
+    };
+  }
+  const toolCalls = seed.role === "assistant" ? (seed.toolCalls ?? []) : [];
+  return {
+    role: seed.role,
+    timestamp: seed.timestamp,
+    content: [
+      ...(seed.text ? [{ type: "text" as const, text: seed.text }] : []),
+      ...toolCalls.map((call) => ({
+        type: "toolCall" as const,
+        id: call.id,
+        name: call.name,
+        arguments: {},
+      })),
+    ],
   };
 }
 
@@ -312,23 +355,20 @@ async function seedQaSessionTranscript(
     agentId: "qa",
     env: runtimeEnv,
   });
-  const label = params.label?.trim();
-  await upsertSessionEntry({
-    agentId: "qa",
-    env: runtimeEnv,
-    sessionKey,
-    storePath,
-    entry: {
-      sessionFile: formatSqliteSessionFileMarker({
-        agentId: "qa",
+  if (params.mode !== "append") {
+    const label = params.label?.trim();
+    await upsertSessionEntry({
+      agentId: "qa",
+      env: runtimeEnv,
+      sessionKey,
+      storePath,
+      entry: {
         sessionId,
-        storePath,
-      }),
-      sessionId,
-      updatedAt: params.updatedAt,
-      ...(label ? { origin: { label } } : {}),
-    },
-  });
+        updatedAt: params.updatedAt,
+        ...(label ? { origin: { label } } : {}),
+      },
+    });
+  }
 
   for (const seed of params.messages) {
     const appended = await appendSessionTranscriptMessageByIdentity({
@@ -338,11 +378,7 @@ async function seedQaSessionTranscript(
       sessionKey,
       storePath,
       now: seed.timestamp,
-      message: {
-        role: seed.role,
-        timestamp: seed.timestamp,
-        content: [{ type: "text", text: seed.text }],
-      },
+      message: buildSeedTranscriptMessage(seed),
     });
     if (!appended?.appended) {
       throw new Error(`failed to seed QA session transcript for ${sessionKey}`);
@@ -351,53 +387,40 @@ async function seedQaSessionTranscript(
 }
 
 async function readRawQaSessionStore(
-  env: Pick<QaSuiteRuntimeEnv, "gateway">,
+  env: { gateway: Pick<QaSuiteRuntimeEnv["gateway"], "tempRoot"> },
   options: {
-    readEntries?: typeof listSessionEntries;
-    retryDelaysMs?: readonly number[];
+    agentId?: string;
   } = {},
-) {
+): Promise<Record<string, SessionEntry>> {
   const runtimeEnv = qaSessionRuntimeEnv(env.gateway.tempRoot);
-  const readEntries = options.readEntries ?? listSessionEntries;
-  const retryDelaysMs = options.retryDelaysMs ?? SESSION_STORE_FTS_SETTLE_RETRY_DELAYS_MS;
-  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
-    try {
-      return Object.fromEntries(
-        readEntries({ agentId: "qa", env: runtimeEnv }).map(({ sessionKey, entry }) => [
-          sessionKey,
-          entry as QaRawSessionStoreEntry,
-        ]),
-      );
-    } catch (error) {
-      if (!isSessionStoreFtsSettleRace(error) || attempt === retryDelaysMs.length) {
-        throw error;
-      }
-      // Child completion can publish before its transcript writer has settled the FTS state.
-      await sleep(retryDelaysMs[attempt]);
-    }
-  }
-  throw new Error("QA session store read failed after FTS settle retries");
+  const agentId = readNonEmptyString(options.agentId) ?? "qa";
+  const entries = await listSessionEntriesAsync({
+    agentId,
+    env: runtimeEnv,
+    readConsistency: "latest",
+  });
+  return Object.fromEntries(entries.map(({ sessionKey, entry }) => [sessionKey, entry]));
 }
 
-async function readSessionTranscriptSummary(
-  env: Pick<QaSuiteRuntimeEnv, "gateway">,
+async function readQaSessionTranscriptEvents(
+  env: Parameters<typeof readRawQaSessionStore>[0],
   sessionKey: string,
-  options: QaSessionTranscriptSummaryOptions = {},
-): Promise<QaSessionTranscriptSummary> {
+  options: Pick<QaSessionTranscriptSummaryOptions, "afterEventCursor" | "allowEmpty"> = {},
+) {
   const normalizedSessionKey = sessionKey.trim();
   if (!normalizedSessionKey) {
-    throw new Error("readSessionTranscriptSummary requires a session key");
+    throw new Error("QA transcript reader requires a session key");
   }
   const store = await readRawQaSessionStore(env);
   const entry = store[normalizedSessionKey];
   const sessionId = readNonEmptyString(entry?.sessionId);
   if (!sessionId) {
     if (options.allowEmpty === true) {
-      return emptySessionTranscriptSummary(0);
+      return { normalizedSessionKey, events: [], selectedEvents: [], sessionId: undefined };
     }
     throw new Error(`session transcript entry not found for ${normalizedSessionKey}`);
   }
-  const events = loadTranscriptEventsSync({
+  const events = await loadTranscriptEvents({
     agentId: "qa",
     env: qaSessionRuntimeEnv(env.gateway.tempRoot),
     sessionId,
@@ -414,17 +437,222 @@ async function readSessionTranscriptSummary(
     );
   }
   const selectedEvents = events.slice(afterEventCursor);
-  if (selectedEvents.length === 0 && options.allowEmpty === true) {
-    return emptySessionTranscriptSummary(events.length);
+  return { normalizedSessionKey, events, selectedEvents, sessionId };
+}
+
+export async function hasQaSessionModelOutput(env: QaSuiteRuntimeEnv, sessionKey: string) {
+  const transcript = await readQaSessionTranscriptEvents(env, sessionKey).catch(() => null);
+  return (
+    transcript?.events.some((event) => {
+      const message = readSessionTranscriptEventMessage(event);
+      if (message?.role !== "assistant") {
+        return false;
+      }
+      const meta = readOpenClawMeta(message);
+      return (
+        Boolean(readNonEmptyString(message.responseId)) ||
+        (message.stopReason === "toolUse" &&
+          Array.isArray(message.content) &&
+          message.content.some((block) => isRecord(block) && block.type === "toolCall")) ||
+        (message.stopReason === "stop" &&
+          meta?.mirrorOrigin === "codex-app-server" &&
+          /^[^:]+:(?:assistant(?::.+)?|commentary:.+)$/u.test(
+            readNonEmptyString(meta.mirrorIdentity) ?? "",
+          ) &&
+          Boolean(extractGatewayMessageText(message)))
+      );
+    }) ?? false
+  );
+}
+
+function describeNativeCheckpointWait(
+  events: unknown[],
+  needle: string,
+  checkpoint: number,
+  resumeCursor?: number,
+) {
+  const user = (event: unknown) => readSessionTranscriptEventMessage(event)?.role === "user";
+  const start = checkpoint === 1 ? events.findIndex(user) : (resumeCursor ?? 0) - 1;
+  if (start < 0 || !user(events[start])) {
+    return "unknown";
   }
-  return summarizeSessionTranscriptEvents(selectedEvents, normalizedSessionKey, events.length);
+  const turn = events.slice(start + 1);
+  const end = turn.findIndex(
+    (event) =>
+      (isRecord(event) && event.type === "compaction") ||
+      isTurnBoundary(readSessionTranscriptEventMessage(event)),
+  );
+  const terminal = readSessionTranscriptEventMessage(turn[end]);
+  const activity = projectQaToolActivity(end < 0 ? turn : turn.slice(0, end + 1), {
+    traceNativeWait: true,
+  });
+  const execs = activity.filter(
+    (call) =>
+      call.kind === "code-mode-control" && readQaCodeModeSource(call.input)?.includes(needle),
+  );
+  if (execs.some((call) => call.nativeWait === "matched")) {
+    return "matched";
+  }
+  if (execs.some((call) => call.nativeWait === "unconfirmed")) {
+    return "unconfirmed";
+  }
+  const terminalMeta = readOpenClawMeta(terminal);
+  return terminal?.role === "assistant" &&
+    terminal.stopReason === "stop" &&
+    terminalMeta?.runTerminal === true &&
+    !terminalMeta.settlementWarning &&
+    (execs.length > 0 || activity.some((call) => call.toolName === "qa_restart_wait")) &&
+    !activity.some((call) => call.toolName === "wait" && call.kind !== "code-mode-control")
+    ? "not-recorded"
+    : "unknown";
+}
+
+async function waitForRestartCheckpoint(
+  env: QaSuiteRuntimeEnv,
+  sessionKey: string,
+  checkpoint: 1 | 2 | 3,
+  probeText: string,
+  resumeCursor?: number,
+) {
+  const needle = `CHECKPOINT-${checkpoint}`;
+  try {
+    return await env.transport.waitForCondition(
+      () =>
+        readSessionTranscriptSummary(env, sessionKey, {
+          probeText,
+          pendingCodeModeExecNeedle: needle,
+          codexCheckpoint: env.runtimeId === "codex" ? { resumeCursor } : undefined,
+        })
+          .then((summary) => (summary.hasPendingCodeModeWait ? summary : undefined))
+          .catch(() => undefined),
+      resolveQaLiveTurnTimeoutMs(env, 180_000),
+      env.runtimeId === "codex" ? 1_000 : 50,
+    );
+  } catch {
+    const trace = await readQaSessionTranscriptEvents(env, sessionKey)
+      .then(({ events }) => describeNativeCheckpointWait(events, needle, checkpoint, resumeCursor))
+      .catch(() => "unknown");
+    throw new Error(
+      `Pending restart checkpoint not observed; checkpoint=${checkpoint} nativeWait=${trace}`,
+    );
+  }
+}
+
+async function readSessionToolActivity(
+  env: Parameters<typeof readRawQaSessionStore>[0],
+  sessionKey: string,
+  options: Pick<QaSessionTranscriptSummaryOptions, "afterEventCursor" | "allowEmpty"> = {},
+) {
+  const { selectedEvents } = await readQaSessionTranscriptEvents(env, sessionKey, options);
+  return projectQaToolActivity(selectedEvents);
+}
+
+async function readSubagentHandoffReply(
+  env: Parameters<typeof readQaSessionTranscriptEvents>[0],
+  requesterSessionKey: string,
+  childSessionKey: string,
+  childReply: string,
+  visibleMessages: readonly unknown[],
+) {
+  return findSubagentHandoffReply(visibleMessages, childSessionKey, childReply, async () => {
+    const { events } = await readQaSessionTranscriptEvents(env, requesterSessionKey);
+    return events;
+  });
+}
+
+async function readSessionTranscriptSummary(
+  env: Pick<QaSuiteRuntimeEnv, "gateway">,
+  sessionKey: string,
+  options: QaSessionTranscriptSummaryOptions = {},
+): Promise<QaSessionTranscriptSummary> {
+  const { normalizedSessionKey, events, selectedEvents, sessionId } =
+    await readQaSessionTranscriptEvents(env, sessionKey, options);
+  const pendingCodeModeExecNeedle = options.pendingCodeModeExecNeedle?.trim();
+  if (selectedEvents.length === 0 && options.allowEmpty !== true) {
+    throw new Error(`session transcript is empty for ${normalizedSessionKey}`);
+  }
+  const summary = summarizeSessionTranscriptEvents(
+    selectedEvents,
+    events.length,
+    pendingCodeModeExecNeedle,
+    options.includeCodeModeControl,
+  );
+  if (selectedEvents.length === 0) {
+    return summary;
+  }
+  if (options.codexCheckpoint && pendingCodeModeExecNeedle && !summary.hasPendingCodeModeWait) {
+    const boundary = events.findLastIndex((event) =>
+      isTurnBoundary(readSessionTranscriptEventMessage(event)),
+    );
+    const prompt = readSessionTranscriptEventMessage(events[boundary]);
+    const meta = readOpenClawMeta(prompt);
+    const turnId =
+      typeof meta?.mirrorIdentity === "string" &&
+      /^([^:]+):prompt$/u.exec(meta.mirrorIdentity)?.[1];
+    if (
+      (options.codexCheckpoint.resumeCursor === undefined
+        ? summary.userMessageCount === 1
+        : boundary + 1 === options.codexCheckpoint.resumeCursor) &&
+      prompt?.role === "user" &&
+      meta?.mirrorOrigin === "codex-app-server" &&
+      turnId
+    ) {
+      for (const event of events.toReversed()) {
+        const message = readSessionTranscriptEventMessage(event);
+        if (
+          readOpenClawMeta(message)?.mirrorOrigin !== "codex-app-server" ||
+          typeof message?.idempotencyKey !== "string"
+        ) {
+          continue;
+        }
+        const threadId = /^codex-app-server:([0-9a-f-]{36}):/u.exec(message.idempotencyKey)?.[1];
+        if (threadId) {
+          summary.hasPendingCodeModeWait = await hasPendingQaRolloutWait(
+            env.gateway.tempRoot,
+            threadId,
+            turnId,
+            pendingCodeModeExecNeedle,
+          );
+          break;
+        }
+      }
+    }
+  }
+  const probeText = options.probeText?.trim();
+  let cutoff: unknown;
+  if (probeText && sessionId) {
+    const runtimeEnv = qaSessionRuntimeEnv(env.gateway.tempRoot);
+    const storePath = resolveStorePath(undefined, { agentId: "qa", env: runtimeEnv });
+    const transcriptEntry = await buildSessionEntry(
+      path.join(env.gateway.tempRoot, "state", "agents", "qa", "sessions", `${sessionId}.jsonl`),
+      { agentId: "qa", sessionId, sessionKey: normalizedSessionKey, storePath },
+    );
+    cutoff = transcriptEntry
+      ? (transcriptEntry as unknown as Record<PropertyKey, unknown>)[SESSION_RESET_RECALL_CUTOFF]
+      : undefined;
+  }
+  const probeTextEndLine = probeText
+    ? events.findLastIndex((event) => JSON.stringify(event).includes(probeText)) + 1
+    : 0;
+  return {
+    ...summary,
+    ...(isRecord(cutoff) && cutoff.state === "valid" && typeof cutoff.cutoffLine === "number"
+      ? { resetRecallCutoffLine: cutoff.cutoffLine }
+      : {}),
+    ...(probeTextEndLine > 0 ? { probeTextEndLine } : {}),
+  };
 }
 
 export {
   createSession,
   readEffectiveTools,
+  readQaSessionTranscriptEvents,
   readRawQaSessionStore,
   readSessionTranscriptSummary,
+  readSessionToolActivity,
+  readSubagentHandoffReply,
   readSkillStatus,
+  seedQaSessionEntries,
   seedQaSessionTranscript,
+  waitForRestartCheckpoint,
 };

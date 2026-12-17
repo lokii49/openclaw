@@ -1,166 +1,89 @@
-// Subagents tool tests cover requester-scoped task listing and cancellation.
-import { describe, expect, it, vi } from "vitest";
-import type { TaskRecord, TaskRuntime, TaskStatus } from "../../tasks/task-registry.types.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { validateToolArguments } from "../../../packages/agent-core/src/validation.js";
+import { createSubagentRunRecord } from "../subagent-test-fixtures.test-helpers.js";
+import type { SubagentRunRecord } from "../subagents/registry/subagent-registry.types.js";
+import {
+  createToolSearchCatalogRef,
+  registerHeadlessToolSearchCatalog,
+} from "../tool-search-catalog.js";
+import { ToolSearchRuntime } from "../tool-search-runtime.js";
+import { resolveToolSearchConfig } from "../tool-search.js";
 import { createSubagentsTool } from "./subagents-tool.js";
 
-function task(params: {
-  taskId: string;
-  runtime: TaskRuntime;
-  status?: TaskStatus;
-  ownerKey?: string;
-  requesterSessionKey?: string;
-  childSessionKey?: string;
-  label?: string;
-  progressSummary?: string;
-  terminalSummary?: string;
-}): TaskRecord {
+const owner = vi.hoisted(() => ({
+  runs: [] as SubagentRunRecord[],
+  cancel: vi.fn(),
+}));
+// mock-isolation: cancellation belongs to the synthetic run owner, not the live registry.
+vi.mock("../subagents/registry/subagent-control.js", () => ({
+  killSubagentRunAdmin: owner.cancel,
+}));
+vi.mock("../subagents/registry/subagent-control-scope.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../subagents/registry/subagent-control-scope.js")>();
   return {
-    taskId: params.taskId,
-    runtime: params.runtime,
-    ownerKey: params.ownerKey ?? "agent:main:main",
-    requesterSessionKey: params.requesterSessionKey ?? "agent:main:main",
-    scopeKind: "session",
-    task: params.taskId,
-    status: params.status ?? "running",
-    deliveryStatus: "not_applicable",
-    notifyPolicy: "done_only",
-    createdAt: Date.now(),
-    lastEventAt: Date.now(),
-    ...(params.childSessionKey ? { childSessionKey: params.childSessionKey } : {}),
-    ...(params.label ? { label: params.label } : {}),
-    ...(params.progressSummary ? { progressSummary: params.progressSummary } : {}),
-    ...(params.terminalSummary ? { terminalSummary: params.terminalSummary } : {}),
+    ...actual,
+    ensureSubagentControllerOwnsRun: () => undefined,
+    listControlledSubagentRunFacts: (key: string) =>
+      owner.runs.filter((entry) => entry.requesterSessionKey === key),
   };
-}
-
-describe("subagents tool", () => {
-  it("advertises the unified task ledger", () => {
-    const tool = createSubagentsTool();
-
-    expect(tool.description).toBe("Background work: subagents, media gen, cron runs. list/cancel.");
-  });
-
-  it("lists cross-runtime tasks in the caller session tree", async () => {
-    const tasks = [
-      task({
-        taskId: "subagent-task",
-        runtime: "subagent",
-        childSessionKey: "agent:main:dashboard:child",
-        label: "Research",
-        progressSummary: "Reading",
+});
+// mock-isolation: the session-list read cache is a live registry worker; cancel reads only the synthetic owner.
+vi.mock("../subagents/registry/subagent-registry-state.js", () => ({
+  getSubagentSessionListReadSnapshotIdentity: () => "ready",
+  prepareSubagentSessionListReadCache: async () => {},
+}));
+let entry: SubagentRunRecord;
+beforeEach(() => {
+  owner.cancel.mockReset();
+  entry = createSubagentRunRecord({ runId: "native-one", generation: 1 });
+  owner.runs = [entry];
+});
+const tool = createSubagentsTool({
+  config: {},
+  agentId: "main",
+  agentSessionKey: "agent:main:main",
+});
+describe("subagents native run contract", () => {
+  it("refuses a wait call at schema validation and names agents_wait with ids", () => {
+    expect(() =>
+      validateToolArguments(tool, {
+        type: "toolCall",
+        id: "call-1",
+        name: tool.name,
+        arguments: { action: "wait", runIds: [entry.runId] },
       }),
-      task({ taskId: "acp-task", runtime: "acp", status: "succeeded", terminalSummary: "Done" }),
-      task({ taskId: "cli-task", runtime: "cli" }),
-      task({ taskId: "cron-task", runtime: "cron" }),
-      task({
-        taskId: "outside-owner",
-        runtime: "cli",
-        ownerKey: "agent:other:main",
-        requesterSessionKey: "agent:main:main",
-      }),
-      task({
-        taskId: "child-task",
-        runtime: "cli",
-        ownerKey: "agent:main:dashboard:child",
-        requesterSessionKey: "agent:main:dashboard:child",
-      }),
-      task({
-        taskId: "outside",
-        runtime: "cron",
-        ownerKey: "agent:other:main",
-        requesterSessionKey: "agent:other:main",
-      }),
-    ];
-    const tool = createSubagentsTool({
-      agentSessionKey: "agent:main:main",
-      config: {},
-      listTasks: () => tasks,
-    });
-
-    const result = await tool.execute("list", { action: "list" });
-
-    expect(result.details).toMatchObject({ status: "ok", taskTotal: 5 });
-    const rows = (result.details as { tasks: Array<Record<string, unknown>> }).tasks;
-    expect(rows).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          taskId: "subagent-task",
-          runtime: "subagent",
-          status: "running",
-          label: "Research",
-          progressSummary: "Reading",
-        }),
-        expect.objectContaining({
-          taskId: "acp-task",
-          runtime: "acp",
-          status: "completed",
-          terminalSummary: "Done",
-        }),
-        expect.objectContaining({ taskId: "cli-task", runtime: "cli" }),
-        expect.objectContaining({ taskId: "cron-task", runtime: "cron" }),
-        expect.objectContaining({ taskId: "child-task", runtime: "cli" }),
-      ]),
-    );
-    expect(rows).not.toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ taskId: "outside" }),
-        expect.objectContaining({ taskId: "outside-owner" }),
-      ]),
+    ).toThrow(
+      /- action: must be equal to one of the allowed values \("list", "cancel"\)\..*agents_wait.* ids/u,
     );
   });
-
-  it("cancels only tasks in the caller session tree", async () => {
-    const tasks = [
-      task({ taskId: "inside", runtime: "cli" }),
-      task({
-        taskId: "outside",
-        runtime: "cron",
-        ownerKey: "agent:other:main",
-        requesterSessionKey: "agent:other:main",
-      }),
-      task({
-        taskId: "outside-owner",
-        runtime: "cli",
-        ownerKey: "agent:other:main",
-        requesterSessionKey: "agent:main:main",
-      }),
-    ];
-    const cancelTask = vi.fn(async () => ({ found: true, cancelled: true }));
-    const tool = createSubagentsTool({
-      agentSessionKey: "agent:main:main",
-      config: {},
-      listTasks: () => tasks,
-      cancelTask: cancelTask as never,
-    });
-
-    await expect(tool.execute("cancel", { action: "cancel", taskId: "inside" })).resolves.toEqual(
-      expect.objectContaining({ details: expect.objectContaining({ status: "cancelled" }) }),
+  it("names agents_wait with ids when Code Mode sends a wait call", async () => {
+    const catalogRef = createToolSearchCatalogRef();
+    registerHeadlessToolSearchCatalog({ catalogRef, tools: [tool] });
+    const runtime = new ToolSearchRuntime(
+      { catalogRef },
+      resolveToolSearchConfig({ tools: { toolSearch: true } }),
+      { validateInput: true },
     );
-    expect(cancelTask).toHaveBeenCalledWith({ cfg: {}, taskId: "inside" });
-
     await expect(
-      tool.execute("cancel-outside", { action: "cancel", taskId: "outside" }),
-    ).resolves.toEqual(
-      expect.objectContaining({ details: expect.objectContaining({ status: "forbidden" }) }),
-    );
-    expect(cancelTask).toHaveBeenCalledTimes(1);
-
-    await expect(
-      tool.execute("cancel-outside-owner", { action: "cancel", taskId: "outside-owner" }),
-    ).resolves.toEqual(
-      expect.objectContaining({ details: expect.objectContaining({ status: "forbidden" }) }),
-    );
-    expect(cancelTask).toHaveBeenCalledTimes(1);
+      runtime.callExactValue(
+        "openclaw:core:subagents",
+        { action: "wait", runIds: [entry.runId] },
+        { recoverySurface: "catalog" },
+      ),
+    ).rejects.toThrow(/action: must be equal to one of the allowed values.*agents_wait.* ids/u);
   });
-
-  it.each([0, 1.5])("rejects invalid recentMinutes value %s", async (recentMinutes) => {
-    const tool = createSubagentsTool();
-
-    await expect(
-      tool.execute("call-1", {
-        action: "list",
-        recentMinutes,
-      }),
-    ).rejects.toThrow("recentMinutes must be a positive integer");
+  it("never lets a revoked controller selection cancel after an await", async () => {
+    owner.cancel.mockImplementation(
+      async (_params: unknown, control: { assertCurrent: () => void }) => {
+        control.assertCurrent();
+        owner.runs = [];
+        await Promise.resolve();
+        control.assertCurrent();
+      },
+    );
+    await expect(tool.execute("cancel", { action: "cancel", runId: entry.runId })).rejects.toThrow(
+      "cancellation owner changed",
+    );
   });
 });

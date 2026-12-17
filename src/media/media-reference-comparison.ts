@@ -1,9 +1,10 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { hasEncodedFileUrlSeparator } from "@openclaw/fs-safe/advanced";
 
 const PATH_PARENT_SEGMENT_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/u;
 const FORWARD_NETWORK_PATH_PREFIX_RE = /^\/\//u;
-const FILE_URL_PREFIX_LENGTH = "file://".length;
+const FILE_URL_PREFIX_RE = /^file:(?:\/\/)?/iu;
 const FILE_URL_LOCAL_NETWORK_KEY_PREFIX = "\0file-url-local-network:";
 
 function normalizeAbsoluteLocalPath(value: string): string {
@@ -28,7 +29,7 @@ function normalizeFileUrlLocalPath(value: string): string {
 }
 
 function normalizeMalformedLocalFileUrl(value: string): string | undefined {
-  const remainder = value.slice(FILE_URL_PREFIX_LENGTH);
+  const remainder = value.replace(FILE_URL_PREFIX_RE, "");
   let localPath: string;
   if (remainder.startsWith("/")) {
     localPath = remainder;
@@ -43,22 +44,25 @@ function normalizeMalformedLocalFileUrl(value: string): string | undefined {
   return normalizeFileUrlLocalPath(localPath);
 }
 
-/** Canonicalizes equivalent local media references without resolving the filesystem. */
 export function normalizeMediaReferenceForComparison(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) {
     return "";
   }
-  if (!trimmed.toLowerCase().startsWith("file://")) {
+  if (!FILE_URL_PREFIX_RE.test(trimmed)) {
     return normalizeAbsoluteLocalPath(trimmed);
   }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === "file:") {
-      return normalizeFileUrlLocalPath(fileURLToPath(parsed));
+      if (hasEncodedFileUrlSeparator(parsed.pathname)) {
+        return trimmed;
+      }
+      const windows =
+        process.platform === "win32" &&
+        (parsed.hostname !== "" || /^\/[a-z]:[\\/]/iu.test(parsed.pathname));
+      return normalizeFileUrlLocalPath(fileURLToPath(parsed, { windows }));
     }
-  } catch {
-    // Preserve the historical fallback for malformed local URLs without conflating remote hosts.
-  }
+  } catch {}
   return normalizeMalformedLocalFileUrl(trimmed) ?? trimmed;
 }

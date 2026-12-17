@@ -1,241 +1,224 @@
-/**
- * Projects stream state into the stable embedded-attempt result contract.
- */
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { classifyPlainTextToolCall } from "../../../../packages/tool-call-repair/src/index.js";
 import { freezeDiagnosticTraceContext } from "../../../infra/diagnostic-trace-context.js";
-import type { DiagnosticTraceContext } from "../../../infra/diagnostic-trace-context.js";
+import { isTransientNetworkError } from "../../../infra/retryable-network-errors.js";
 import {
-  buildAgentHookContextChannelFields,
-  buildAgentHookContextIdentityFields,
-} from "../../../plugins/hook-agent-context.js";
-import type { getGlobalHookRunner } from "../../../plugins/hook-runner-global.js";
-import type { createCacheTrace } from "../../cache-trace.js";
-import { isCloudCodeAssistFormatError } from "../../embedded-agent-helpers.js";
+  extractAssistantTextForPhase,
+  extractAssistantTranscriptSourceText,
+} from "../../../shared/chat-message-content.js";
+import type { UltrafastFallback } from "../../../shared/fast-mode.js";
+import { findCodeRegions, isInsideCode } from "../../../shared/text/code-regions.js";
+import { readAccessProgramFallback } from "../../access-program-fallback.js";
+import { projectAgentRunAttemptTerminal } from "../../agent-run-terminal-outcome.js";
+import { prepareTerminalAssistantReply } from "../../assistant-terminal-reply.js";
+import type { CompletedAssistantAnswer } from "../../embedded-agent-subscribe.handlers.types.js";
 import type { subscribeEmbeddedAgentSession } from "../../embedded-agent-subscribe.js";
+import { isCloudCodeAssistFormatError } from "../../failover/classify-core.js";
+import {
+  INCOMPLETE_ASSISTANT_STREAM_RE,
+  TERMINATED_TRANSPORT_MESSAGE_RE,
+} from "../../failover/message-patterns.js";
+import { captureAgentPluginRuntimeRefresh } from "../../plugin-runtime-refresh.js";
+import { resolveReplyExpectation } from "../../reply-completion.js";
+import type { AgentRuntimeModelAttempt } from "../../runtime-plan/types.js";
+import { markCoreTtsAttemptResult } from "../../tools/tts-tool-result-provenance.js";
 import { log } from "../logger.js";
-import type { PromptCacheBreak, PromptCacheChange } from "../prompt-cache-observability.js";
 import { observeReplayMetadata, replayMetadataFromState } from "../replay-state.js";
+import { buildEmbeddedAgentHookContext } from "./agent-hook-context.js";
+import type { EmbeddedAttemptExecutionPhaseInput } from "./attempt-execution-types.js";
 import { finalizeEmbeddedAttempt } from "./attempt-finalize.js";
-import { shouldRunLlmOutputHooksForAttempt } from "./attempt.run-decisions.js";
+import type { EmbeddedAttemptPromptState } from "./attempt-prompt-phase.js";
+import type { PreparedStreamRuntime } from "./attempt-stream-runtime.types.js";
+import type { settleEmbeddedAttemptStream } from "./attempt-stream-settle.js";
 import {
   buildAttemptReplayMetadata,
   hasAttemptTerminalState,
-  resolveSilentToolResultReplyPayload,
-  shouldTreatEmptyAssistantReplyAsSilent,
-} from "./incomplete-turn.js";
-import type {
-  EmbeddedRunAttemptParams,
-  EmbeddedRunAttemptResult,
-  EmbeddedRunAttemptTrajectoryRecorder,
-} from "./types.js";
+  resolveCurrentAttemptAssistant,
+} from "./attempt-terminal-evidence.js";
+import { isRunnerToolCallBlock } from "./attempt-tool-call-block-type.js";
+import { resolveToolCallName } from "./attempt-tool-call-name-resolution.js";
+import { hasComposedVisibleAnswerAfterSettledTools } from "./incomplete-turn-classification.js";
+import { shouldTreatEmptyAssistantReplyAsSilent } from "./incomplete-turn-recovery.js";
+import { readSubscriptionCompletionEvidence } from "./subscription-completion-evidence.js";
+import { shouldDeferHooksForSupersededPreparedRuntime } from "./superseded-runtime-recovery.js";
+import type { EmbeddedRunAttemptResult } from "./types.js";
 
 type EmbeddedAttemptSubscription = ReturnType<typeof subscribeEmbeddedAgentSession>;
-type CacheTrace = ReturnType<typeof createCacheTrace>;
-type HookRunner = ReturnType<typeof getGlobalHookRunner>;
 
-export type EmbeddedAttemptClientToolCallSlot = {
-  toolCallId: string;
-  name: string;
-  params?: Record<string, unknown>;
-  completed: boolean;
-};
-
-type EmbeddedAttemptResultState = Pick<
-  EmbeddedRunAttemptResult,
-  | "aborted"
-  | "externalAbort"
-  | "timedOut"
-  | "idleTimedOut"
-  | "timedOutDuringCompaction"
-  | "timedOutDuringToolExecution"
-  | "timedOutByRunBudget"
-  | "promptError"
-  | "promptErrorSource"
-  | "preflightRecovery"
-  | "sessionIdUsed"
-  | "sessionFileUsed"
-  | "systemPromptReport"
-  | "finalPromptText"
-  | "messagesSnapshot"
-  | "beforeAgentFinalizeRevisionReason"
-  | "lastAssistant"
-  | "currentAttemptAssistant"
-  | "currentAttemptCompletedAssistant"
-  | "attemptUsage"
-  | "promptCache"
-  | "contextBudgetStatus"
-  | "yieldDetected"
-  | "didDeliverSourceReplyViaMessageTool"
-> & {
-  diagnosticTrace: DiagnosticTraceContext;
-};
-
-type CompleteEmbeddedAttemptResultInput = {
-  attempt: EmbeddedRunAttemptParams;
-  subscription: EmbeddedAttemptSubscription;
-  state: EmbeddedAttemptResultState;
-  clientToolCallSlots: readonly EmbeddedAttemptClientToolCallSlot[];
-  hookRunner: HookRunner;
-  hookAgentId: string;
-  bootstrapPromptWarning: {
-    warningSignaturesSeen?: string[];
-    signature?: string;
+export function createAttemptCarryover() {
+  let latestMcpAppChannelView: EmbeddedRunAttemptResult["latestMcpAppChannelView"];
+  let latestMcpConnectAction: EmbeddedRunAttemptResult["latestMcpConnectAction"];
+  let modelAttempt: AgentRuntimeModelAttempt | undefined;
+  return {
+    apply(
+      attempt: Pick<
+        EmbeddedRunAttemptResult,
+        "latestMcpAppChannelView" | "latestMcpConnectAction" | "modelAttempt"
+      >,
+    ): void {
+      modelAttempt = attempt.modelAttempt;
+      latestMcpAppChannelView = attempt.latestMcpAppChannelView ?? latestMcpAppChannelView;
+      attempt.latestMcpAppChannelView = latestMcpAppChannelView;
+      latestMcpConnectAction = attempt.latestMcpConnectAction ?? latestMcpConnectAction;
+      attempt.latestMcpConnectAction = latestMcpConnectAction;
+    },
+    get modelAttempt() {
+      return modelAttempt;
+    },
   };
-  cache: {
-    observabilityEnabled: boolean;
-    trace: CacheTrace;
-    break: PromptCacheBreak | null;
-    changesForTurn: PromptCacheChange[] | null;
-    streamStrategy: string;
-  };
-  trajectoryRecorder?: EmbeddedRunAttemptTrajectoryRecorder | null;
+}
+
+export type EmbeddedRunAttemptWithReceiptEvidence = EmbeddedRunAttemptResult & {
+  answerSegments?: EmbeddedAttemptSubscription["answerSegments"];
+  keptAnswer?: CompletedAssistantAnswer;
+  successfulNestedToolNames?: string[];
+  ultrafastFallback?: UltrafastFallback;
 };
 
-function normalizeEmbeddedAttemptToolMetas(
-  entries: EmbeddedAttemptSubscription["toolMetas"],
-): EmbeddedRunAttemptResult["toolMetas"] {
-  return entries
-    .filter(
-      (
-        entry,
-      ): entry is {
-        toolName: string;
-        meta?: string;
-        replaySafe?: boolean;
-        isError?: true;
-        asyncStarted?: boolean;
-        asyncTaskRunId?: string;
-        asyncTaskId?: string;
-      } => typeof entry.toolName === "string" && entry.toolName.trim().length > 0,
-    )
-    .map((entry) => {
-      const normalized: EmbeddedRunAttemptResult["toolMetas"][number] = {
-        toolName: entry.toolName,
-        meta: entry.meta,
-        replaySafe: entry.replaySafe === true,
-      };
-      if (entry.isError === true) {
-        normalized.isError = true;
-      }
-      if (entry.asyncStarted === true) {
-        normalized.asyncStarted = true;
-      }
-      if (entry.asyncTaskRunId) {
-        normalized.asyncTaskRunId = entry.asyncTaskRunId;
-      }
-      if (entry.asyncTaskId) {
-        normalized.asyncTaskId = entry.asyncTaskId;
-      }
-      return normalized;
-    });
-}
-
-function collectCompletedClientToolCalls(
-  slots: readonly EmbeddedAttemptClientToolCallSlot[],
-): NonNullable<EmbeddedRunAttemptResult["clientToolCalls"]> {
-  return slots.flatMap((slot) =>
-    slot.completed && slot.params ? [{ name: slot.name, params: slot.params }] : [],
-  );
-}
-
-function hasVisiblePendingToolMediaReply(
-  reply: { mediaUrls?: string[]; audioAsVoice?: boolean } | null | undefined,
-): boolean {
-  return Boolean(
-    reply &&
-    ((reply.mediaUrls ?? []).some((url) => url.trim().length > 0) || reply.audioAsVoice === true),
-  );
-}
-
-/** Runs output hooks, classifies terminal effects, and returns the finalized attempt result. */
-export function completeEmbeddedAttemptResult(
-  input: CompleteEmbeddedAttemptResultInput,
-): EmbeddedRunAttemptResult {
-  const { attempt, state, subscription } = input;
-  const {
-    assistantTexts,
-    didSendDeterministicApprovalPrompt,
-    didSendViaMessagingTool,
-    getAcceptedSessionSpawns,
-    getCompactionCount,
-    getHeartbeatToolResponse,
-    getItemLifecycle,
-    getLastAssistantTextMessageIndex,
-    getLastCompactionTokensAfter,
-    getLastToolError,
-    getLatestMcpAppChannelView,
-    getMessagingToolSentMediaUrls,
-    getMessagingToolSentTargets,
-    getMessagingToolSentTexts,
-    getMessagingToolSourceReplyPayloads,
-    getPendingToolMediaReply,
-    getReplayState,
-    getSuccessfulCronAdds,
-    getVisibleBlockReplyCount,
-    hasToolMediaBlockReply,
-    setTerminalLifecycleMeta,
-    toolMetas,
-  } = subscription;
-  const toolMetasNormalized = normalizeEmbeddedAttemptToolMetas(toolMetas);
-
-  if (input.cache.observabilityEnabled) {
-    const cacheBreak = input.cache.break;
-    if (cacheBreak) {
-      const changeSummary =
-        cacheBreak.changes?.map((change) => `${change.code}(${change.detail})`).join(", ") ??
-        "no tracked cache input change";
-      log.warn(
-        `[prompt-cache] cache read dropped ${cacheBreak.previousCacheRead} -> ${cacheBreak.cacheRead} ` +
-          `for ${attempt.provider}/${attempt.modelId} via ${input.cache.streamStrategy}; ${changeSummary}`,
-      );
-      input.cache.trace?.recordStage("cache:result", {
-        options: {
-          previousCacheRead: cacheBreak.previousCacheRead,
-          cacheRead: cacheBreak.cacheRead,
-          changes: cacheBreak.changes?.map((change) => ({
-            code: change.code,
-            detail: change.detail,
-          })),
-        },
-      });
-    } else if (input.cache.trace && input.cache.changesForTurn) {
-      input.cache.trace.recordStage("cache:result", {
-        note: "state changed without a cache-read break",
-        options: {
-          cacheRead: state.attemptUsage?.cacheRead ?? 0,
-          changes: input.cache.changesForTurn.map((change) => ({
-            code: change.code,
-            detail: change.detail,
-          })),
-        },
-      });
-    } else if (input.cache.trace) {
-      input.cache.trace.recordStage("cache:result", {
-        note: "stable cache inputs",
-        options: { cacheRead: state.attemptUsage?.cacheRead ?? 0 },
-      });
-    }
+function resolveSettledTurnFinalizationContext(params: {
+  assistant: EmbeddedRunAttemptResult["currentAttemptCompletedAssistant"];
+  assistantTexts: readonly string[];
+  answerSegments?: EmbeddedAttemptSubscription["answerSegments"];
+  messagesSnapshot: EmbeddedRunAttemptResult["messagesSnapshot"];
+  terminal: EmbeddedRunAttemptResult["terminal"];
+}): EmbeddedRunAttemptResult["settledTurnFinalizationContext"] {
+  const terminal = projectAgentRunAttemptTerminal(params.terminal);
+  const failure =
+    terminal.promptErrorSource === "prompt"
+      ? terminal.promptError
+      : params.assistant?.stopReason === "error"
+        ? { message: params.assistant.errorMessage, code: params.assistant.errorCode }
+        : undefined;
+  if (
+    terminal.aborted ||
+    terminal.timedOut ||
+    terminal.timedOutDuringCompaction ||
+    terminal.timedOutDuringToolExecution ||
+    (terminal.promptErrorSource !== null && terminal.promptErrorSource !== "prompt") ||
+    !isTransientSettledTurnFailure(failure)
+  ) {
+    return undefined;
   }
+  if (hasComposedVisibleAnswerAfterSettledTools(params)) {
+    return undefined;
+  }
+  if (!params.messagesSnapshot.some((message) => message.role === "toolResult")) {
+    return undefined;
+  }
+  return {
+    source: "openclaw-transcript",
+    messages: Object.freeze([...params.messagesSnapshot]),
+  };
+}
+
+function isTransientSettledTurnFailure(failure: unknown): boolean {
+  if (isTransientNetworkError(failure)) {
+    return true;
+  }
+  const message =
+    typeof failure === "object" &&
+    failure !== null &&
+    "message" in failure &&
+    typeof failure.message === "string"
+      ? failure.message.trim()
+      : "";
+  return (
+    INCOMPLETE_ASSISTANT_STREAM_RE.test(message) || TERMINATED_TRANSPORT_MESSAGE_RE.test(message)
+  );
+}
+
+export function completeEmbeddedAttemptResult(
+  input: EmbeddedAttemptExecutionPhaseInput & { preparedStreamRuntime: PreparedStreamRuntime },
+  settled: Awaited<ReturnType<typeof settleEmbeddedAttemptStream>>,
+  prompt: EmbeddedAttemptPromptState &
+    Pick<
+      EmbeddedRunAttemptResult,
+      | "messagesSnapshot"
+      | "sessionIdUsed"
+      | "sessionFileUsed"
+      | "beforeAgentFinalizeRevisionReason"
+      | "promptTimeoutOutcome"
+    >,
+): EmbeddedRunAttemptWithReceiptEvidence {
+  const { attempt } = input;
+  const { sessionRuntime, bootstrap, systemPrompt } = input.prepared;
+  const {
+    agentSession: { clientToolCallSlots, hasDeliveredSourceReply, hookRunner },
+    trajectoryRecorder,
+  } = sessionRuntime;
+  const { subscription, deferredLifecycleOwner } = input.preparedStreamRuntime.stream;
+  const { bootstrapPromptWarning } = bootstrap;
+  const hookAgentId = input.setup.sessionAgentId;
+  const state = {
+    agentTerminal: input.state.agentTerminal,
+    terminal: input.state.terminal,
+    requestBoundaryCompacted: prompt.requestBoundaryCompacted,
+    engineCompactionRequested: prompt.engineCompactionRequested,
+    sessionIdUsed: prompt.sessionIdUsed,
+    sessionFileUsed: prompt.sessionFileUsed,
+    diagnosticTrace: input.diagnostics.diagnosticTrace,
+    systemPromptReport: systemPrompt.systemPromptReport,
+    finalPromptText: prompt.finalPromptText,
+    messagesSnapshot: prompt.messagesSnapshot,
+    ...(prompt.beforeAgentFinalizeRevisionReason
+      ? { beforeAgentFinalizeRevisionReason: prompt.beforeAgentFinalizeRevisionReason }
+      : {}),
+    lastAssistant: settled.lastAssistant,
+    currentAttemptAssistant: settled.currentAttemptAssistant,
+    currentAttemptCompletedAssistant: settled.currentAttemptCompletedAssistant,
+    hasSuccessfulModelResponse: subscription.hasSuccessfulModelResponse(),
+    successfulNestedToolNames: settled.successfulNestedToolNames,
+    attemptUsage: settled.attemptUsage,
+    promptCache: sessionRuntime.state.promptCache,
+    contextBudgetStatus: prompt.contextBudgetStatus,
+    yieldDetected: input.lifecycle.readYieldState().yieldDetected,
+    yieldAcknowledgment: input.lifecycle.readYieldState().yieldAcknowledgment,
+    yieldMessageWaitRegistered: input.lifecycle.readYieldState().yieldMessageWaitRegistered,
+    yieldExecWakeArmed: input.lifecycle.readYieldState().yieldExecWakeArmed,
+    didDeliverSourceReplyViaMessageTool: hasDeliveredSourceReply(),
+  };
+  const terminal = projectAgentRunAttemptTerminal(state.terminal);
+  const { assistantTexts, setTerminalLifecycleMeta } = subscription;
+  const evidence = readSubscriptionCompletionEvidence(subscription);
+
+  const deferCompletionHooksForSupersededRuntime = shouldDeferHooksForSupersededPreparedRuntime({
+    attempt,
+    terminal: state.terminal,
+    currentAttemptAssistant: state.currentAttemptAssistant,
+    currentAttemptCompletedAssistant: state.currentAttemptCompletedAssistant,
+    messagesSnapshot: state.messagesSnapshot,
+    subscription,
+    yieldDetected: state.yieldDetected,
+    hasClientToolCalls: clientToolCallSlots.some((slot) => slot.completed && Boolean(slot.params)),
+  });
 
   if (
-    input.hookRunner?.hasHooks("llm_output") &&
-    shouldRunLlmOutputHooksForAttempt({ promptErrorSource: state.promptErrorSource })
+    !attempt.inputAlreadyDelivered &&
+    attempt.operation !== "settled-tool-finalization" &&
+    hookRunner?.hasHooks("llm_output") &&
+    terminal.promptErrorSource !== "hook:before_agent_run" &&
+    !deferCompletionHooksForSupersededRuntime &&
+    !(state.terminal.kind === "ok" && captureAgentPluginRuntimeRefresh().continuesAfterAttempt())
   ) {
-    input.hookRunner
+    const contextWindow = {
+      ...(attempt.contextWindowInfo?.tokens
+        ? { contextTokenBudget: attempt.contextWindowInfo.tokens }
+        : {}),
+      ...(attempt.contextWindowInfo?.source
+        ? { contextWindowSource: attempt.contextWindowInfo.source }
+        : {}),
+      ...(attempt.contextWindowInfo?.referenceTokens
+        ? { contextWindowReferenceTokens: attempt.contextWindowInfo.referenceTokens }
+        : {}),
+    };
+    hookRunner
       .runLlmOutput(
         {
           runId: attempt.runId,
           sessionId: attempt.sessionId,
           provider: attempt.provider,
           model: attempt.modelId,
-          ...(attempt.contextWindowInfo?.tokens
-            ? { contextTokenBudget: attempt.contextWindowInfo.tokens }
-            : {}),
-          ...(attempt.contextWindowInfo?.source
-            ? { contextWindowSource: attempt.contextWindowInfo.source }
-            : {}),
-          ...(attempt.contextWindowInfo?.referenceTokens
-            ? { contextWindowReferenceTokens: attempt.contextWindowInfo.referenceTokens }
-            : {}),
+          ...contextWindow,
           resolvedRef:
             attempt.runtimePlan?.observability.resolvedRef ??
             `${attempt.provider}/${attempt.modelId}`,
@@ -247,29 +230,12 @@ export function completeEmbeddedAttemptResult(
           usage: state.attemptUsage,
         },
         {
-          runId: attempt.runId,
-          trace: freezeDiagnosticTraceContext(state.diagnosticTrace),
-          agentId: input.hookAgentId,
-          sessionKey: attempt.sessionKey,
-          sessionId: attempt.sessionId,
-          workspaceDir: attempt.workspaceDir,
-          trigger: attempt.trigger,
-          ...(attempt.contextWindowInfo?.tokens
-            ? { contextTokenBudget: attempt.contextWindowInfo.tokens }
-            : {}),
-          ...(attempt.contextWindowInfo?.source
-            ? { contextWindowSource: attempt.contextWindowInfo.source }
-            : {}),
-          ...(attempt.contextWindowInfo?.referenceTokens
-            ? { contextWindowReferenceTokens: attempt.contextWindowInfo.referenceTokens }
-            : {}),
-          ...buildAgentHookContextChannelFields(attempt),
-          ...buildAgentHookContextIdentityFields({
-            trigger: attempt.trigger,
-            senderId: attempt.senderId,
-            chatId: attempt.chatId,
-            channelContext: attempt.channelContext,
-          }),
+          ...buildEmbeddedAgentHookContext(
+            attempt,
+            hookAgentId,
+            freezeDiagnosticTraceContext(state.diagnosticTrace),
+          ),
+          ...contextWindow,
         },
       )
       .catch((err: unknown) => {
@@ -277,143 +243,165 @@ export function completeEmbeddedAttemptResult(
       });
   }
 
-  const acceptedSessionSpawns = getAcceptedSessionSpawns();
-  const observedReplayMetadata = buildAttemptReplayMetadata({
-    // Structured start arguments already updated replayState for mutations and async work.
-    // Reclassifying by tool name would incorrectly mark read-only cron actions as unsafe.
-    toolMetas: [],
-    didSendViaMessagingTool: didSendViaMessagingTool(),
-    messagingToolSentTexts: getMessagingToolSentTexts(),
-    messagingToolSentMediaUrls: getMessagingToolSentMediaUrls(),
-    acceptedSessionSpawns,
-    successfulCronAdds: getSuccessfulCronAdds(),
-  });
-  const pendingToolMediaReply = getPendingToolMediaReply();
+  const { messagingToolSentMediaUrls } = evidence;
+  const sentMediaUrls = new Set(messagingToolSentMediaUrls.map((url) => url.trim()));
+  const toolAutoDeliveryMediaUrls = subscription
+    .getToolAutoDeliveryMediaUrls()
+    .filter((url) => !sentMediaUrls.has(url.trim()));
+  const observedReplayMetadata = buildAttemptReplayMetadata({ ...evidence, toolMetas: [] });
   const replayMetadata = replayMetadataFromState(
-    observeReplayMetadata(getReplayState(), observedReplayMetadata),
+    observeReplayMetadata(subscription.getReplayState(), observedReplayMetadata),
   );
-  const currentAttemptReplayMetadata = buildAttemptReplayMetadata({
-    toolMetas: toolMetasNormalized,
-    didSendViaMessagingTool: didSendViaMessagingTool(),
-    messagingToolSentTexts: getMessagingToolSentTexts(),
-    messagingToolSentMediaUrls: getMessagingToolSentMediaUrls(),
-    acceptedSessionSpawns,
-    successfulCronAdds: getSuccessfulCronAdds(),
-  });
-  const completedClientToolCalls = collectCompletedClientToolCalls(input.clientToolCallSlots);
+  const currentAttemptReplayMetadata = buildAttemptReplayMetadata(evidence);
+  const completedClientToolCalls = clientToolCallSlots.flatMap((slot) =>
+    slot.completed && slot.params ? [{ name: slot.name, params: slot.params }] : [],
+  );
   const clientToolCalls =
     completedClientToolCalls.length > 0 ? completedClientToolCalls : undefined;
-  const didSendDeterministicApprovalPromptNow = didSendDeterministicApprovalPrompt();
-  const lastToolError = getLastToolError();
-  const heartbeatToolResponse = getHeartbeatToolResponse();
-  const messagingToolSourceReplyPayloads = getMessagingToolSourceReplyPayloads();
-  const hasToolMediaBlockReplyNow = hasToolMediaBlockReply();
-  const hasTerminalOutput = hasAttemptTerminalState({
-    clientToolCalls,
-    yieldDetected: state.yieldDetected,
-    didSendDeterministicApprovalPrompt: didSendDeterministicApprovalPromptNow,
-    heartbeatToolResponse,
-    lastToolError,
-    toolMediaUrls: pendingToolMediaReply?.mediaUrls,
-    toolAudioAsVoice: pendingToolMediaReply?.audioAsVoice,
-    toolTrustedLocalMedia: pendingToolMediaReply?.trustedLocalMedia,
-    hasToolMediaBlockReply: hasToolMediaBlockReplyNow,
-    didDeliverSourceReplyViaMessageTool: state.didDeliverSourceReplyViaMessageTool,
-    messagingToolSourceReplyPayloads,
-    messagingToolSentTexts: getMessagingToolSentTexts(),
-    messagingToolSentMediaUrls: getMessagingToolSentMediaUrls(),
-    messagingToolSentTargets: getMessagingToolSentTargets(),
-    acceptedSessionSpawns,
-    successfulCronAdds: getSuccessfulCronAdds(),
-    toolMetas: toolMetasNormalized,
+  const terminalAssistant = state.currentAttemptCompletedAssistant ?? state.currentAttemptAssistant;
+  const closingReply = prepareTerminalAssistantReply(terminalAssistant);
+  const settledTurnFinalizationContext = resolveSettledTurnFinalizationContext({
+    assistant: state.currentAttemptCompletedAssistant ?? state.currentAttemptAssistant,
+    assistantTexts,
+    answerSegments: subscription.answerSegments,
+    messagesSnapshot: state.messagesSnapshot,
+    terminal: state.terminal,
   });
-  const pendingToolMediaPayloadCount = hasVisiblePendingToolMediaReply(pendingToolMediaReply)
-    ? 1
-    : 0;
-  const visibleBlockReplyCount = getVisibleBlockReplyCount();
-  const silentToolResultReplyPayload = resolveSilentToolResultReplyPayload({
-    isCronTrigger: attempt.trigger === "cron",
-    payloadCount: pendingToolMediaPayloadCount,
-    aborted: state.aborted,
-    timedOut: state.timedOut,
-    attempt: {
-      clientToolCalls,
-      yieldDetected: state.yieldDetected,
-      didSendDeterministicApprovalPrompt: didSendDeterministicApprovalPromptNow,
-      lastToolError,
-      messagesSnapshot: state.messagesSnapshot,
-      toolMetas: toolMetasNormalized,
-    },
-  });
-  const synthesizedPayloadCount =
-    visibleBlockReplyCount +
-    pendingToolMediaPayloadCount +
-    messagingToolSourceReplyPayloads.length +
-    (silentToolResultReplyPayload ? 1 : 0);
-  const emptyAssistantReplyIsSilent = shouldTreatEmptyAssistantReplyAsSilent({
-    allowEmptyAssistantReplyAsSilent: attempt.allowEmptyAssistantReplyAsSilent,
-    payloadCount: 0,
-    aborted: state.aborted,
-    timedOut: state.timedOut,
-    attempt: {
-      assistantTexts,
-      clientToolCalls,
-      currentAttemptAssistant: state.currentAttemptAssistant,
-      yieldDetected: state.yieldDetected,
-      didSendDeterministicApprovalPrompt: didSendDeterministicApprovalPromptNow,
-      didSendViaMessagingTool: didSendViaMessagingTool(),
-      messagingToolSentTexts: getMessagingToolSentTexts(),
-      messagingToolSentMediaUrls: getMessagingToolSentMediaUrls(),
-      messagingToolSentTargets: getMessagingToolSentTargets(),
-      acceptedSessionSpawns,
-      lastToolError,
-      lastAssistant: state.lastAssistant,
-      itemLifecycle: getItemLifecycle(),
-      messagesSnapshot: state.messagesSnapshot,
-      toolMetas: toolMetasNormalized,
-      replayMetadata,
-      promptErrorSource: state.promptErrorSource,
-      timedOutDuringCompaction: state.timedOutDuringCompaction,
-    },
-  });
-  const result: EmbeddedRunAttemptResult = {
+  const keptAnswer = evidence.keptAnswer;
+  const keptReply = keptAnswer ? prepareTerminalAssistantReply(keptAnswer.assistant) : closingReply;
+  const finalPresentation = input.preparedStreamRuntime.stream.getFinalPresentation(
+    keptAnswer?.assistant ?? terminalAssistant,
+  );
+  const assistant = resolveCurrentAttemptAssistant(state);
+  let textToolCall: ReturnType<typeof classifyPlainTextToolCall>;
+  if (
+    state.terminal.kind === "ok" &&
+    assistant?.stopReason === "stop" &&
+    !assistant.content.some(isRunnerToolCallBlock)
+  ) {
+    const { liveAllowedToolNames, capabilityToolNames } =
+      input.prepared.toolCatalog.toolSearchRunPlan;
+    const allowedToolNames = new Set([...liveAllowedToolNames, ...capabilityToolNames]);
+    const classify = (text: string) =>
+      classifyPlainTextToolCall(text, allowedToolNames, (name) =>
+        resolveToolCallName(name, allowedToolNames, undefined, true),
+      );
+    const sourceText = extractAssistantTranscriptSourceText(assistant) ?? "";
+    const renderedText =
+      assistant === terminalAssistant
+        ? closingReply.text
+        : prepareTerminalAssistantReply(assistant).text;
+    const commentary = extractAssistantTextForPhase(assistant, { phase: "commentary" });
+    const renderedSource = commentary ? `${commentary}\n${renderedText}` : renderedText;
+    textToolCall =
+      classify(sourceText) ??
+      (renderedSource !== sourceText ? classify(renderedSource) : undefined);
+    if (!textToolCall && allowedToolNames.size > 0) {
+      const inlineStart = sourceText.lastIndexOf("<function=");
+      const inlineTail = sourceText.slice(Math.max(inlineStart, 0));
+      const inlineOpen = inlineTail.replace(/<\/function>\s*(?:<\/tool_calls?>\s*)?$/i, "");
+      const inlineCall =
+        /^<function=([^<>\s]+)>\s*(<parameter=(?![\s\S]*<\/function>)[\s\S]*)?$/.exec(inlineOpen);
+      const name =
+        input.preparedStreamRuntime.lastReplyScrubbedEndingToolName?.() ??
+        (inlineCall !== null &&
+        (inlineCall[2] !== undefined ||
+          inlineOpen !== inlineTail ||
+          /<tool_calls?>\s*$/i.test(sourceText.slice(0, inlineStart))) &&
+        !isInsideCode(inlineStart, findCodeRegions(sourceText))
+          ? inlineCall[1]
+          : undefined);
+      const tagged = sourceText.trim();
+      const taggedCall =
+        (tagged.endsWith("</tool_call>") ||
+          !tagged.slice(tagged.lastIndexOf("<tool_call>")).includes("</tool_call>")) &&
+        /^<tool_call>\s*\{\s*"name"\s*:\s*"([^"]+)"\s*,\s*"arguments"\s*:/.exec(tagged);
+      const allowed = resolveToolCallName(
+        name ?? (taggedCall ? taggedCall[1]! : ""),
+        allowedToolNames,
+        undefined,
+        true,
+      );
+      if (allowed) {
+        textToolCall = { name: allowed };
+      }
+    }
+  }
+  const accessProgram = asOptionalRecord(
+    sessionRuntime.transport.effectiveExtraParams.accessPrograms,
+  )?.cyber;
+  const result: EmbeddedRunAttemptWithReceiptEvidence = {
+    cyberAccessProgramFallback: readAccessProgramFallback(
+      sessionRuntime.transport.effectiveExtraParams,
+    ),
+    ...(accessProgram === "standard" ||
+    accessProgram === "daybreak_blue" ||
+    accessProgram === "daybreak_red"
+      ? { cyberAccessProgram: accessProgram }
+      : {}),
+    ...(sessionRuntime.transport.ultrafastFallback
+      ? { ultrafastFallback: sessionRuntime.transport.ultrafastFallback }
+      : {}),
+    ...(textToolCall ? { textToolCallAttempt: true, textToolCallName: textToolCall.name } : {}),
     ...state,
+    ...evidence,
+    ...(prompt.promptTimeoutOutcome ? { promptTimeoutOutcome: prompt.promptTimeoutOutcome } : {}),
+    ...(attempt.inputAlreadyDelivered ? { inputAlreadyDelivered: true as const } : {}),
+    preparedTerminalReply: keptReply,
+    ...(finalPresentation ? { finalPresentation } : {}),
+    sandboxRuntime: input.setup.sandboxRuntime,
+    ...(settledTurnFinalizationContext ? { settledTurnFinalizationContext } : {}),
     replayMetadata,
     currentAttemptReplayMetadata,
-    itemLifecycle: getItemLifecycle(),
+    assistantTurns: subscription.getAssistantTurnCount(),
     setTerminalLifecycleMeta,
-    bootstrapPromptWarningSignaturesSeen: input.bootstrapPromptWarning.warningSignaturesSeen,
-    bootstrapPromptWarningSignature: input.bootstrapPromptWarning.signature,
-    assistantTexts,
-    latestMcpAppChannelView: getLatestMcpAppChannelView(),
-    lastAssistantTextMessageIndex: getLastAssistantTextMessageIndex(),
-    toolMetas: toolMetasNormalized,
-    acceptedSessionSpawns,
-    lastToolError,
-    didSendViaMessagingTool: didSendViaMessagingTool(),
-    didSendDeterministicApprovalPrompt: didSendDeterministicApprovalPromptNow,
-    messagingToolSentTexts: getMessagingToolSentTexts(),
-    messagingToolSentMediaUrls: getMessagingToolSentMediaUrls(),
-    messagingToolSentTargets: getMessagingToolSentTargets(),
-    messagingToolSourceReplyPayloads,
-    heartbeatToolResponse,
-    toolMediaUrls: pendingToolMediaReply?.mediaUrls,
-    toolAudioAsVoice: pendingToolMediaReply?.audioAsVoice,
-    toolTrustedLocalMedia: pendingToolMediaReply?.trustedLocalMedia,
-    hasToolMediaBlockReply: hasToolMediaBlockReplyNow,
-    successfulCronAdds: getSuccessfulCronAdds(),
+    bootstrapPromptWarningSignaturesSeen: bootstrapPromptWarning.warningSignaturesSeen,
+    bootstrapPromptWarningSignature: bootstrapPromptWarning.signature,
+    answerSegments: subscription.answerSegments,
+    latestMcpAppChannelView: subscription.getLatestMcpAppChannelView(),
+    latestMcpConnectAction: subscription.getLatestMcpConnectAction(),
+    lastAssistantTextMessageIndex: subscription.getLastAssistantTextMessageIndex(),
     cloudCodeAssistFormatError: Boolean(
       state.lastAssistant?.errorMessage &&
       isCloudCodeAssistFormatError(state.lastAssistant.errorMessage),
     ),
-    compactionCount: getCompactionCount(),
-    compactionTokensAfter: getLastCompactionTokensAfter(),
+    compactionCount: subscription.getCompactionCount(),
+    compactionTokensAfter: subscription.getLastCompactionTokensAfter(),
     clientToolCalls,
     yieldDetected: state.yieldDetected || undefined,
   };
+  const resultEvidence = { ...result, yieldDetected: state.yieldDetected };
+  const { didSendViaMessagingTool: _coarseDelivery, ...terminalEvidence } = resultEvidence;
+  const hasTerminalOutput = hasAttemptTerminalState(terminalEvidence);
+  const pendingToolMediaPayloadCount =
+    evidence.toolMediaUrls?.some((url) => url.trim().length > 0) ||
+    evidence.toolAudioAsVoice === true
+      ? 1
+      : 0;
+  const visibleBlockReplyCount = subscription.getVisibleBlockReplyCount();
+  const synthesizedPayloadCount =
+    visibleBlockReplyCount +
+    pendingToolMediaPayloadCount +
+    evidence.messagingToolSourceReplyPayloads.length;
+  const emptyAssistantReplyIsSilent = shouldTreatEmptyAssistantReplyAsSilent({
+    terminalReplyExpectation: resolveReplyExpectation(attempt),
+    payloadCount: 0,
+    aborted: terminal.aborted,
+    timedOut: terminal.timedOut,
+    attempt: resultEvidence,
+  });
+  const resultWithAutoDeliveryMedia =
+    toolAutoDeliveryMediaUrls.length > 0
+      ? markCoreTtsAttemptResult(
+          result,
+          toolAutoDeliveryMediaUrls,
+          attempt.admittedRunContext.operationalRunInstance,
+        )
+      : result;
   return finalizeEmbeddedAttempt({
-    result,
-    trajectoryRecorder: input.trajectoryRecorder,
+    result: resultWithAutoDeliveryMedia,
+    trajectoryRecorder,
+    deferredLifecycleOwner,
     synthesizedPayloadCount,
     emptyAssistantReplyIsSilent,
     hasTerminalOutput,

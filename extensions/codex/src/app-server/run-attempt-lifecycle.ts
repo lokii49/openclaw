@@ -1,47 +1,46 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { emitAgentHarnessAttemptEvent } from "openclaw/plugin-sdk/agent-harness-attempt-runtime";
 import {
   awaitAgentEndSideEffects,
   embeddedAgentLog,
-  emitAgentEvent as emitGlobalAgentEvent,
-  runAgentEndSideEffects,
-  type EmbeddedRunAttemptParams,
-  type EmbeddedRunAttemptResult,
+  formatErrorMessage,
+  runAgentEndSideEffectsAsync,
+  runAgentCleanupStep,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
+import type { CodexRunAttemptParams } from "./attempt-params.js";
+import { attemptTerminal, type EmbeddedRunAttemptResult } from "./attempt-terminal.js";
 import type { CodexAppServerRuntimeOptions } from "./config.js";
 import { codexWorkspaceDirCache } from "./workspace-dir-cache.js";
 
 const CODEX_APP_SERVER_PROJECTED_CHARS_PER_TOKEN = 4;
 
 export function shouldKeepCodexSharedAbortOpen(params: {
-  trigger: EmbeddedRunAttemptParams["trigger"];
+  trigger: CodexRunAttemptParams["trigger"];
   result: EmbeddedRunAttemptResult;
   attemptSucceeded: boolean;
   explicitCancellationObserved: boolean;
 }): boolean {
-  if (params.explicitCancellationObserved || params.result.aborted || params.result.externalAbort) {
+  const terminal = attemptTerminal.project(params.result.terminal);
+  if (params.explicitCancellationObserved || terminal.aborted || terminal.externalAbort) {
     return false;
   }
-  // Memory attempts are preparatory. Failed attempts can still enter runner
-  // retries or model fallback. The reply orchestrator owns the shared terminal
-  // freeze after those paths settle.
   return params.trigger === "memory" || !params.attemptSucceeded;
 }
 
 export function withCodexAppServerFastModeServiceTier(
   appServer: CodexAppServerRuntimeOptions,
-  params: EmbeddedRunAttemptParams,
+  params: Pick<CodexRunAttemptParams, "fastMode">,
+  configuredAppServer: Pick<CodexAppServerRuntimeOptions, "serviceTier"> = appServer,
 ): CodexAppServerRuntimeOptions {
   const fastMode = typeof params.fastMode === "function" ? params.fastMode() : params.fastMode;
-  const serviceTier =
-    fastMode === undefined ? appServer.serviceTier : fastMode ? "priority" : undefined;
+  const configuredServiceTier =
+    configuredAppServer.serviceTier === "ultrafast" ? "priority" : configuredAppServer.serviceTier;
+  const serviceTier = fastMode === undefined ? configuredServiceTier : fastMode ? "priority" : null;
   if (serviceTier === appServer.serviceTier) {
     return appServer;
   }
-  if (serviceTier) {
-    return { ...appServer, serviceTier };
-  }
-  return { ...appServer, serviceTier: null };
+  return { ...appServer, serviceTier: serviceTier || null };
 }
 
 export function estimateCodexAppServerProjectedTurnTokens(params: {
@@ -55,54 +54,26 @@ export function estimateCodexAppServerProjectedTurnTokens(params: {
 export async function ensureCodexWorkspaceDirOnce(workspaceDir: string): Promise<void> {
   const normalized = path.resolve(workspaceDir);
   if (codexWorkspaceDirCache.has(normalized)) {
-    try {
-      const stat = await fs.stat(normalized);
-      if (stat.isDirectory()) {
-        return;
-      }
-    } catch (error) {
-      const code =
-        typeof error === "object" && error ? (error as { code?: unknown }).code : undefined;
-      if (code !== "ENOENT") {
-        throw error;
-      }
-    }
-    codexWorkspaceDirCache.delete(normalized);
+    return;
   }
-  // Codex attempts re-enter the same workspace repeatedly; caching successful
-  // mkdirs avoids repeated fs work while still recovering if cleanup prunes
-  // the directory between attempts.
   await fs.mkdir(normalized, { recursive: true });
   codexWorkspaceDirCache.add(normalized);
 }
 
-export async function emitCodexAppServerEvent(
-  params: EmbeddedRunAttemptParams,
-  event: Parameters<NonNullable<EmbeddedRunAttemptParams["onAgentEvent"]>>[0],
+export function emitCodexAppServerEvent(
+  params: CodexRunAttemptParams,
+  event: Parameters<NonNullable<CodexRunAttemptParams["onAgentEvent"]>>[0],
 ): Promise<void> {
-  try {
-    emitGlobalAgentEvent({
-      runId: params.runId,
-      stream: event.stream,
-      data: event.data,
-      ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
-    });
-  } catch (error) {
-    embeddedAgentLog.debug("codex app-server global agent event emit failed", { error });
-  }
-  try {
-    await params.onAgentEvent?.(event);
-  } catch (error) {
-    // Event consumers are observational; they must not abort or strand the
-    // canonical app-server turn lifecycle.
-    embeddedAgentLog.debug("codex app-server agent event handler threw", { error });
-  }
+  return emitAgentHarnessAttemptEvent(params, event, {
+    label: "codex app-server",
+    log: embeddedAgentLog,
+  });
 }
 
-type CodexAgentEndHookParams = Parameters<typeof runAgentEndSideEffects>[0];
+type CodexAgentEndHookParams = Parameters<typeof runAgentEndSideEffectsAsync>[0];
 
 export async function runCodexAgentEndHook(
-  params: EmbeddedRunAttemptParams,
+  params: CodexRunAttemptParams,
   hookParams: CodexAgentEndHookParams,
 ): Promise<void> {
   const sideEffectParams = {
@@ -113,5 +84,35 @@ export async function runCodexAgentEndHook(
     await awaitAgentEndSideEffects(sideEffectParams);
     return;
   }
-  runAgentEndSideEffects(sideEffectParams);
+  await runAgentEndSideEffectsAsync(sideEffectParams);
+}
+
+export function reportCodexBackgroundCleanupFailure(
+  params: CodexRunAttemptParams,
+  error: unknown,
+): void {
+  const message = formatErrorMessage(error);
+  embeddedAgentLog.warn("codex native background work remains unsettled", {
+    runId: params.runId,
+    sessionId: params.sessionId,
+    error: message,
+  });
+  void emitCodexAppServerEvent(params, {
+    stream: "codex_app_server.lifecycle",
+    data: { phase: "background_cleanup_failed", error: message },
+  });
+}
+
+export function runCodexCleanupStep(
+  params: Pick<CodexRunAttemptParams, "runId" | "sessionId">,
+  step: string,
+  cleanup: () => Promise<void>,
+): Promise<void> {
+  return runAgentCleanupStep({
+    runId: params.runId,
+    sessionId: params.sessionId,
+    step,
+    log: embeddedAgentLog,
+    cleanup,
+  });
 }

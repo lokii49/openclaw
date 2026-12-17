@@ -1,24 +1,32 @@
-import {
-  enableSessionSuspensionTimersForGatewayStart,
-  getCleanupSuspendedLaneIdsForGatewayPublication,
-} from "../agents/session-suspension.js";
-// Gateway command-lane concurrency applier.
-// Pushes config-derived agent/cron limits into the process command queue.
+import { enableSessionSuspensionWritesForGatewayStart } from "../agents/session-suspension.js";
 import { resolveAgentMaxConcurrent, resolveSubagentMaxConcurrent } from "../config/agent-limits.js";
-import { resolveCronMaxConcurrentRuns } from "../config/cron-limits.js";
+import {
+  DEFAULT_CRON_MAX_CONCURRENT_RUNS,
+  MAX_CRON_CONCURRENT_RUNS,
+} from "../config/cron-limits.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { setCommandLaneConcurrency } from "../process/command-queue.js";
+import {
+  getCommandLaneSnapshot,
+  publishLaneConfiguration,
+  setCommandLaneConcurrency,
+} from "../process/command-queue.js";
 import { CommandLane } from "../process/lanes.js";
 
 type GatewayLaneConcurrency = {
   cron: number;
+  hookDispatch: number;
   main: number;
   subagent: number;
 };
 
+const HOOK_DISPATCH_LANE_RESERVATION = 1;
+
+const CRON_HOOK_LANE_GROUP = "cron-hooks";
+
 export function resolveGatewayLaneConcurrency(cfg: OpenClawConfig): GatewayLaneConcurrency {
   return {
-    cron: resolveCronMaxConcurrentRuns(cfg.cron),
+    cron: MAX_CRON_CONCURRENT_RUNS,
+    hookDispatch: cfg.hooks?.enabled === true ? DEFAULT_CRON_MAX_CONCURRENT_RUNS : 0,
     main: resolveAgentMaxConcurrent(cfg),
     subagent: resolveSubagentMaxConcurrent(cfg),
   };
@@ -28,45 +36,37 @@ export function applyGatewayLaneConcurrency(
   concurrency: GatewayLaneConcurrency,
   opts: { gatewayStart?: boolean } = {},
 ): void {
-  // Lane ids are open strings (plugins mint their own); narrow once so the
-  // gateway-managed cases compare within the enum.
-  const suspendedLaneIds: ReadonlySet<string> = opts.gatewayStart
-    ? enableSessionSuspensionTimersForGatewayStart((laneId, savedResumeConcurrency) => {
-        switch (laneId as CommandLane) {
-          case CommandLane.Cron:
-          case CommandLane.CronNested:
-            return concurrency.cron;
-          case CommandLane.Main:
-            return concurrency.main;
-          case CommandLane.Nested:
-            return 1;
-          case CommandLane.Subagent:
-            return concurrency.subagent;
-          default:
-            return savedResumeConcurrency;
-        }
-      })
-    : getCleanupSuspendedLaneIdsForGatewayPublication();
-  // Resolution is deliberately separate: this commit-edge applier only updates
-  // live queue state and cannot reject a config midway through publication.
-  if (!suspendedLaneIds.has(CommandLane.Cron)) {
-    setCommandLaneConcurrency(CommandLane.Cron, concurrency.cron);
-  }
-  // Cron isolated agent turns remap inner LLM work to this lane.
-  if (!suspendedLaneIds.has(CommandLane.CronNested)) {
-    setCommandLaneConcurrency(CommandLane.CronNested, concurrency.cron);
-  }
-  if (!suspendedLaneIds.has(CommandLane.Main)) {
-    setCommandLaneConcurrency(CommandLane.Main, concurrency.main);
-  }
   if (opts.gatewayStart) {
-    // sessions.send work uses a shared nested lane with no config knob; live
-    // reload must not resume a currently suspended nested lane before its TTL.
-    if (!suspendedLaneIds.has(CommandLane.Nested)) {
-      setCommandLaneConcurrency(CommandLane.Nested, 1);
-    }
+    enableSessionSuspensionWritesForGatewayStart();
   }
-  if (!suspendedLaneIds.has(CommandLane.Subagent)) {
-    setCommandLaneConcurrency(CommandLane.Subagent, concurrency.subagent);
+  setCommandLaneConcurrency(CommandLane.Cron, concurrency.cron);
+  const hooksEnabled = concurrency.hookDispatch > 0;
+  const hookSnapshot = getCommandLaneSnapshot(CommandLane.HookDispatch);
+  const retainInFlightHookBudget = !hooksEnabled && hookSnapshot.activeCount > 0;
+  publishLaneConfiguration({
+    lanes: {
+      [CommandLane.CronNested]: concurrency.cron,
+      [CommandLane.HookDispatch]: concurrency.hookDispatch,
+    },
+    groups:
+      hooksEnabled || retainInFlightHookBudget
+        ? {
+            [CRON_HOOK_LANE_GROUP]: {
+              budget: concurrency.cron,
+              members: [CommandLane.CronNested, CommandLane.HookDispatch],
+              reservations: hooksEnabled
+                ? { [CommandLane.HookDispatch]: HOOK_DISPATCH_LANE_RESERVATION }
+                : undefined,
+            },
+          }
+        : undefined,
+    clearGroups: hooksEnabled || retainInFlightHookBudget ? undefined : [CRON_HOOK_LANE_GROUP],
+  });
+  setCommandLaneConcurrency(CommandLane.Main, concurrency.main);
+  setCommandLaneConcurrency(CommandLane.RestartRecovery, concurrency.main);
+  if (opts.gatewayStart) {
+    setCommandLaneConcurrency(CommandLane.Nested, 1);
   }
+  setCommandLaneConcurrency(CommandLane.Subagent, concurrency.subagent);
+  setCommandLaneConcurrency(CommandLane.ActiveMemory, concurrency.subagent);
 }

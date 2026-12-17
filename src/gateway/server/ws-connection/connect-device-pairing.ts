@@ -1,4 +1,3 @@
-// Gateway WebSocket device pairing resolves approvals, metadata upgrades, and device tokens.
 import {
   normalizeSortedUniqueTrimmedStringList,
   uniqueStrings,
@@ -7,88 +6,123 @@ import {
   buildPairingConnectCloseReason,
   buildPairingConnectErrorDetails,
   buildPairingConnectErrorMessage,
+  ConnectErrorDetailCodes,
   type ConnectPairingRequiredReason,
 } from "../../../../packages/gateway-protocol/src/connect-error-details.js";
-import { ErrorCodes, errorShape } from "../../../../packages/gateway-protocol/src/index.js";
-import { getBoundDeviceBootstrapProfile } from "../../../infra/device-bootstrap.js";
+import { ErrorCodes } from "../../../../packages/gateway-protocol/src/index.js";
+import { getRuntimeConfigSnapshot } from "../../../config/runtime-snapshot.js";
 import {
   approveBootstrapDevicePairing,
   approveDevicePairing,
+} from "../../../infra/device-pairing-approval.js";
+import { waitForDevicePairingResolution } from "../../../infra/device-pairing-resolution.js";
+import {
   getPairedDevice,
   hasEffectivePairedDeviceRole,
   listApprovedPairedDeviceRoles,
   listDevicePairing,
+  listEffectivePairedDeviceRoles,
   requestDevicePairing,
 } from "../../../infra/device-pairing.js";
-import {
-  isMobilePairingSetupBootstrapProfile,
-  resolveBootstrapProfileScopesForRole,
-  resolveBootstrapProfileScopesForRoles,
-} from "../../../shared/device-bootstrap-profile.js";
 import { roleScopesAllow } from "../../../shared/operator-scope-compat.js";
 import { isBrowserCopilotClient } from "../../../utils/message-channel.js";
 import { pruneSupersededSilentPairingsAfterApproval } from "../../device-pairing-prune.js";
-import { shouldAutoApproveNodePairingFromTrustedCidrs } from "../../node-pairing-auto-approve.js";
+import {
+  retireDeviceTokenClients,
+  retireSupersededDeviceTokenClients,
+} from "../../device-token-client-lifecycle.js";
+import { normalizeNodeHostCompatibilityMetadata } from "../../node-legacy-protocol-filter.js";
+import { isScopelessNodePairingRequest } from "../../node-pairing-auto-approve.js";
+import { recordDeviceTokenPeer } from "../../openclaw-id/device-token-binding.js";
+import { approveOpenClawIdNodePairing } from "../../openclaw-id/node-pairing.js";
+import { isNamedOperatorRoleEnforcementEnabled } from "../../operator-role-enforcement.js";
 import { normalizeChromeExtensionOrigin } from "../../origin-check.js";
+import { broadcastRejectedDevicePairing } from "../../pairing-events.js";
+import { preparePublicationTransportAdmission } from "../../publication-reader.js";
+import { TICK_INTERVAL_MS } from "../../server-constants.js";
 import { formatForLog } from "../../ws-log.js";
 import { truncateCloseReason } from "../close-reason.js";
-import { resolveTrustedProxyControlUiScopes } from "./connect-admission.js";
 import {
-  isControlUiOperatorBootstrapProfile,
-  isMobileNodeBootstrapConnect,
-  isSetupCodeMobileBootstrapClient,
+  applyConnectionScopeCap,
+  isStartupNodeBootstrapConnect,
+  rejectGatewayStartupConnect,
+  resolveGatewayConnectPolicyFailure,
+} from "./connect-admission.js";
+import {
   pairedDeviceAllowsBootstrapProfile,
   resolvePairedAccessScopes,
+  resolvePinnedClientMetadata,
 } from "./connect-device-metadata.js";
-import { issueGatewayConnectDeviceTokens } from "./connect-device-tokens.js";
+import { createGatewayConnectDeviceTokenPreparation } from "./connect-device-tokens.js";
 import { authorizeExistingGatewayDevice } from "./connect-existing-device.js";
 import { startGatewayNodePairingSshApproval } from "./connect-node-pairing-ssh.js";
-import { shouldAllowSilentLocalPairing } from "./handshake-auth-helpers.js";
+import { prepareOpenClawIdMemberConnect } from "./connect-openclaw-id-member-grant.js";
+import {
+  resolveLocalPairingApproval,
+  resolvePairingApprovalPlan,
+  resolveTrustedProxyDeviceGrantScopes,
+} from "./connect-pairing-approval-plan.js";
+import { rejectPublicationTransportAdmission } from "./connect-publication-transport.js";
 import type {
   AuthenticatedGatewayConnect,
   DeviceAuthorizedGatewayConnect,
   GatewayConnectPhaseContext,
 } from "./message-handler-types.js";
 
-const DEFAULT_TRUSTED_PROXY_DEVICE_AUTO_APPROVE_SCOPES = [
-  "operator.read",
-  "operator.write",
-  "operator.approvals",
-] as const;
-
-function resolveTrustedProxyDeviceAutoApproveScopes(params: {
-  requestedScopes: string[];
-  hasRequestedScopes: boolean;
-  configuredScopes?: string[];
-}): string[] {
-  const configuredScopes = normalizeSortedUniqueTrimmedStringList(
-    params.configuredScopes ?? [...DEFAULT_TRUSTED_PROXY_DEVICE_AUTO_APPROVE_SCOPES],
-  );
-  if (!params.hasRequestedScopes) {
-    return configuredScopes;
-  }
-  const configured = new Set(configuredScopes);
-  return normalizeSortedUniqueTrimmedStringList(params.requestedScopes).filter((scope) =>
-    configured.has(scope),
-  );
-}
-
 export async function authorizeGatewayConnectDevice(
   context: GatewayConnectPhaseContext,
   state: AuthenticatedGatewayConnect,
 ): Promise<DeviceAuthorizedGatewayConnect | undefined> {
+  let publicationTransport;
+  try {
+    publicationTransport = await preparePublicationTransportAdmission({
+      role: state.role,
+      authMethod: state.authMethod,
+      scopes: state.scopes,
+      requestedScopes: state.publicationTransportScopes ?? context.connectParams.scopes ?? [],
+      deviceId: state.device?.id,
+      publicKey: state.devicePublicKey,
+      token: context.connectParams.auth?.deviceToken ?? context.connectParams.auth?.token,
+      hasHumanIdentity: Boolean(
+        state.authResult.user ||
+        state.authResult.delegation ||
+        state.authResult.openclawId ||
+        state.remoteIngressPrincipal,
+      ),
+    });
+  } catch (error) {
+    rejectPublicationTransportAdmission(context, error);
+    return undefined;
+  }
+  if (publicationTransport) {
+    return {
+      ...state,
+      publicationTransport,
+      handoffBootstrapProfile: null,
+      deviceToken: null,
+      bootstrapDeviceTokens: [],
+    };
+  }
+  if (state.authResult.delegation) {
+    return {
+      ...state,
+      scopes: [...state.authResult.delegation.scopes],
+      handoffBootstrapProfile: null,
+      deviceToken: null,
+      bootstrapDeviceTokens: [],
+    };
+  }
   const {
     connId,
     buildRequestContext,
     close,
-    send,
     setHandshakeState,
     setCloseCause,
     logGateway,
     requestOrigin,
   } = context.handler;
   const {
-    frame,
+    sendHandshakeErrorResponse,
     connectParams,
     configSnapshot,
     reportedClientIp,
@@ -99,40 +133,83 @@ export async function authorizeGatewayConnectDevice(
   let { handoffBootstrapProfile } = state;
   const {
     role,
-    isControlUi,
-    isBrowserOperatorUi,
-    isWebchat,
-    isNativeAppUi,
     device,
     devicePublicKey,
     authMethod,
     authResult,
     hasRequestedScopes,
-    bootstrapTokenCandidate,
-    pairingLocality,
     skipLocalBackendSelfPairing,
-    skipControlUiPairingForDevice,
+    controlUiPairingKind,
   } = state;
+  const isConnectAuthorizationCurrent = () =>
+    resolveGatewayConnectPolicyFailure(context, state) === undefined;
+  const memberRoleScopes = await prepareOpenClawIdMemberConnect(
+    context,
+    state,
+    isConnectAuthorizationCurrent,
+  );
+  if (memberRoleScopes === undefined) {
+    return undefined;
+  }
+  if (memberRoleScopes) {
+    scopes = memberRoleScopes;
+    connectParams.scopes = scopes;
+  }
+  const failPairingHandshake = (params: {
+    message: string;
+    details?:
+      | ReturnType<typeof buildPairingConnectErrorDetails>
+      | { code: typeof ConnectErrorDetailCodes.AUTH_VERIFIED_USER_REQUIRED };
+    closeCause?: { cause: string; meta: Record<string, unknown> };
+    closeReason?: string;
+  }) => {
+    const { message, details, closeCause, closeReason } = params;
+    setHandshakeState("failed");
+    if (closeCause) {
+      setCloseCause(closeCause.cause, closeCause.meta);
+    }
+    sendHandshakeErrorResponse(ErrorCodes.NOT_PAIRED, message, details ? { details } : undefined);
+    close(1008, truncateCloseReason(closeReason ?? message));
+  };
+  const roleConfiguredHumanOperator =
+    role === "operator" && isNamedOperatorRoleEnforcementEnabled(configSnapshot);
+  const sharedSecretOwner =
+    authMethod === "token" ||
+    authMethod === "password" ||
+    (authMethod === "trusted-proxy" && authResult.openclawId?.kind === "owner");
+  if (
+    roleConfiguredHumanOperator &&
+    configSnapshot.gateway?.roles?.default &&
+    !sharedSecretOwner &&
+    !authResult.user?.trim() &&
+    state.remoteIngressPrincipal?.operatorRoleActor.kind !== "operator"
+  ) {
+    failPairingHandshake({
+      message:
+        "operator role policies require a verified user identity for this authentication method; reconnect through the trusted proxy or Tailscale, or use the shared gateway token/password",
+      details: { code: ConnectErrorDetailCodes.AUTH_VERIFIED_USER_REQUIRED },
+    });
+    return undefined;
+  }
   let hasServerApprovedDeviceTokenBaseline = false;
+  let pairedDeviceForTokens: Awaited<ReturnType<typeof getPairedDevice>> = null;
   let pairedClientId: string | undefined;
   let pairedBrowserOrigin: string | undefined;
+  connectParams.client = normalizeNodeHostCompatibilityMetadata(connectParams.client);
   const browserCopilotOrigin = isBrowserCopilotClient(connectParams.client)
     ? normalizeChromeExtensionOrigin(requestOrigin)
     : undefined;
   if (device && devicePublicKey) {
-    const formatAuditList = (items: string[] | undefined): string => {
-      const normalized = normalizeSortedUniqueTrimmedStringList(items);
-      return normalized.length > 0 ? normalized.join(",") : "<none>";
-    };
+    const formatAuditList = (items: string[] | undefined): string =>
+      normalizeSortedUniqueTrimmedStringList(items).join(",") || "<none>";
     const logUpgradeAudit = (
       reason: "role-upgrade" | "scope-upgrade",
       currentRoles: string[] | undefined,
       currentScopes: string[] | undefined,
-    ) => {
+    ) =>
       logGateway.warn(
         `security audit: device access upgrade requested reason=${reason} device=${device.id} ip=${reportedClientIp ?? "unknown-ip"} auth=${authMethod} roleFrom=${formatAuditList(currentRoles)} roleTo=${role} scopesFrom=${formatAuditList(currentScopes)} scopesTo=${formatAuditList(scopes)} client=${connectParams.client.id} conn=${connId}`,
       );
-    };
     const clientPairingMetadata = {
       displayName: connectParams.client.displayName,
       platform: connectParams.client.platform,
@@ -156,222 +233,221 @@ export async function authorizeGatewayConnectDevice(
     ) => {
       const pairingStateAllowsRequestedAccess = (
         pairedCandidate: Awaited<ReturnType<typeof getPairedDevice>>,
-      ): boolean => {
-        if (!pairedCandidate || pairedCandidate.publicKey !== devicePublicKey) {
-          return false;
-        }
-        if (!hasEffectivePairedDeviceRole(pairedCandidate, role)) {
-          return false;
-        }
-        if (scopes.length === 0) {
+        requestedScopes = scopes,
+      ): boolean =>
+        pairedCandidate?.publicKey === devicePublicKey &&
+        hasEffectivePairedDeviceRole(pairedCandidate, role) &&
+        roleScopesAllow({
+          role,
+          requestedScopes,
+          allowedScopes: resolvePairedAccessScopes(pairedCandidate),
+        });
+      const pairingPlanParams = {
+        reason,
+        existingPairedDevice,
+        state,
+        connectParams,
+        configSnapshot,
+        hasBrowserOriginHeader,
+        reportedClientIp,
+        reportedClientIpSource,
+        deviceId: device.id,
+        devicePublicKey,
+        scopes,
+        hasRequestedScopes,
+        connectionScopeCap: (capped: string[]) =>
+          applyConnectionScopeCap({ role, scopes: capped, upgradeReq: context.handler.upgradeReq }),
+      };
+      if (
+        reason === "scope-upgrade" &&
+        configSnapshot.gateway?.auth?.trustedProxy?.narrowToDeviceGrant === true
+      ) {
+        const grantScopes = resolveTrustedProxyDeviceGrantScopes({
+          state,
+          hasBrowserOriginHeader,
+          pairedDevice: await getPairedDevice(device.id),
+          devicePublicKey,
+          scopes,
+        });
+        const capped = grantScopes ? pairingPlanParams.connectionScopeCap(grantScopes) : [];
+        if (capped.length > 0) {
+          scopes = capped;
+          connectParams.scopes = scopes;
           return true;
         }
-        const pairedScopes = resolvePairedAccessScopes(pairedCandidate);
-        if (pairedScopes.length === 0) {
-          return false;
+      }
+      const plan = await resolvePairingApprovalPlan(pairingPlanParams);
+      if (
+        reason === "scope-upgrade" &&
+        plan.isSameKeyScopeUpgrade &&
+        plan.autoApproveOperatorScopes !== null
+      ) {
+        const livePaired = await getPairedDevice(device.id);
+        if (
+          livePaired &&
+          pairingStateAllowsRequestedAccess(livePaired, plan.autoApproveOperatorScopes)
+        ) {
+          const livePairedScopes = resolvePairedAccessScopes(livePaired);
+          scopes = normalizeSortedUniqueTrimmedStringList(
+            [...scopes, ...plan.autoApproveOperatorScopes].filter((scope) =>
+              roleScopesAllow({ role, requestedScopes: [scope], allowedScopes: livePairedScopes }),
+            ),
+          );
+          connectParams.scopes = scopes;
+          return true;
         }
-        return roleScopesAllow({
-          role,
-          requestedScopes: scopes,
-          allowedScopes: pairedScopes,
-        });
-      };
-      const allowSilentExistingNonOperatorPairing = !(existingPairedDevice && role !== "operator");
-      const allowSilentLocalPairing =
-        allowSilentExistingNonOperatorPairing &&
-        shouldAllowSilentLocalPairing({
-          locality: pairingLocality,
-          hasBrowserOriginHeader,
-          isControlUi,
-          isWebchat,
-          isNativeAppUi,
+      }
+      if (reason === "role-upgrade" || reason === "scope-upgrade") {
+        logUpgradeAudit(
           reason,
-        });
-      const allowSilentTrustedCidrsNodePairing = shouldAutoApproveNodePairingFromTrustedCidrs({
-        existingPairedDevice: Boolean(existingPairedDevice),
-        role,
-        reason,
-        scopes,
-        hasBrowserOriginHeader,
-        isControlUi,
-        isWebchat,
-        reportedClientIpSource,
-        reportedClientIp,
-        autoApproveCidrs: configSnapshot.gateway?.nodes?.pairing?.autoApproveCidrs,
-      });
-      const trustedProxyAutoApproveConfig =
-        configSnapshot.gateway?.auth?.trustedProxy?.deviceAutoApprove;
-      const trustedProxyUser = authResult.user?.trim();
-      const allowTrustedProxyDeviceAutoApproval =
-        reason === "not-paired" &&
-        !existingPairedDevice &&
-        role === "operator" &&
-        (isBrowserOperatorUi || isWebchat) &&
-        authMethod === "trusted-proxy" &&
-        Boolean(trustedProxyUser) &&
-        trustedProxyAutoApproveConfig?.enabled === true;
-      const isSetupCodeMobileNodeConnect = isMobileNodeBootstrapConnect({
-        role,
-        scopes,
-        isControlUi,
-        isBrowserOperatorUi,
-        isWebchat,
-        clientMode: connectParams.client.mode,
-      });
-      const allowBoundBootstrapProfileLookup =
-        (reason === "not-paired" &&
-          !existingPairedDevice &&
-          (isSetupCodeMobileNodeConnect || (isControlUi && role === "operator"))) ||
-        (reason === "scope-upgrade" &&
-          Boolean(existingPairedDevice) &&
-          isSetupCodeMobileNodeConnect);
-      const boundBootstrapProfile =
-        authMethod === "bootstrap-token" &&
-        bootstrapTokenCandidate &&
-        allowBoundBootstrapProfileLookup
-          ? await getBoundDeviceBootstrapProfile({
-              token: bootstrapTokenCandidate,
-              deviceId: device.id,
-              publicKey: devicePublicKey,
-            })
-          : null;
-      const allowSetupCodeMobileBootstrapPairing =
-        boundBootstrapProfile !== null &&
-        isMobilePairingSetupBootstrapProfile(boundBootstrapProfile) &&
-        isSetupCodeMobileNodeConnect &&
-        isSetupCodeMobileBootstrapClient(connectParams.client);
-      const setupCodeMobileBootstrapProfile = allowSetupCodeMobileBootstrapPairing
-        ? boundBootstrapProfile
-        : null;
-      const allowControlUiOperatorBootstrapPairing = isControlUiOperatorBootstrapProfile({
-        profile: boundBootstrapProfile,
-        requestedScopes: scopes,
-      });
-      const controlUiOperatorBootstrapProfile = allowControlUiOperatorBootstrapPairing
-        ? boundBootstrapProfile
-        : null;
-      // This is the native QR/setup-code onboarding seam. Mobile clients
-      // must prove their canonical client id and platform/family metadata
-      // agree before the Gateway can skip owner approval and hand off the
-      // selected operator profile below. Full mobile setup includes admin;
-      // limited setup retains the previous bounded operator scope set.
-      const bootstrapPairingRoles = setupCodeMobileBootstrapProfile
-        ? uniqueStrings([role, ...setupCodeMobileBootstrapProfile.roles])
-        : controlUiOperatorBootstrapProfile
-          ? ["operator"]
-          : undefined;
-      const bootstrapPairingScopes = setupCodeMobileBootstrapProfile
-        ? resolveBootstrapProfileScopesForRoles(
-            bootstrapPairingRoles ?? [],
-            setupCodeMobileBootstrapProfile.scopes,
-            setupCodeMobileBootstrapProfile.purpose,
-          )
-        : controlUiOperatorBootstrapProfile
-          ? resolveBootstrapProfileScopesForRole(
-              "operator",
-              controlUiOperatorBootstrapProfile.scopes,
-              controlUiOperatorBootstrapProfile.purpose,
-            )
-          : undefined;
-      const bootstrapApprovalProfile =
-        setupCodeMobileBootstrapProfile ?? controlUiOperatorBootstrapProfile;
-      const pairing = await requestDevicePairing({
-        deviceId: device.id,
-        publicKey: devicePublicKey,
-        ...clientPairingMetadata,
-        ...(bootstrapPairingRoles
-          ? {
-              roles: bootstrapPairingRoles,
-              scopes: bootstrapPairingScopes ?? [],
-            }
-          : {}),
-        silent:
-          reason === "scope-upgrade" && !allowSetupCodeMobileBootstrapPairing
-            ? false
-            : allowSilentLocalPairing ||
-              allowSilentTrustedCidrsNodePairing ||
-              allowSetupCodeMobileBootstrapPairing ||
-              allowControlUiOperatorBootstrapPairing,
-      });
-      const trustedProxyAutoApproveScopes =
-        allowTrustedProxyDeviceAutoApproval && pairing.request.isRepair !== true
-          ? resolveTrustedProxyControlUiScopes({
-              requestedScopes: resolveTrustedProxyDeviceAutoApproveScopes({
-                requestedScopes: scopes,
-                hasRequestedScopes,
-                configuredScopes: trustedProxyAutoApproveConfig?.scopes,
-              }),
-              upgradeReq: context.handler.upgradeReq,
-            })
-          : null;
-      const requestContext = buildRequestContext();
-      // A replacement request obsoletes older pending requestIds; tell approval
-      // UIs so they drop the stale prompts instead of stacking alerts forever.
-      const supersededResolvedAt = Date.now();
-      for (const superseded of pairing.superseded ?? []) {
-        requestContext.broadcast(
-          "device.pair.resolved",
-          {
-            requestId: superseded.requestId,
-            deviceId: superseded.deviceId,
-            decision: "rejected",
-            ts: supersededResolvedAt,
-          },
-          { dropIfSlow: true },
+          existingPairedDevice ? listEffectivePairedDeviceRoles(existingPairedDevice) : undefined,
+          existingPairedDevice ? resolvePairedAccessScopes(existingPairedDevice) : undefined,
         );
       }
+      const waitForResolution = state.isControlUi && role === "operator";
+      const pairingAbort = new AbortController();
+      const cancelPairingWait = () => pairingAbort.abort();
+      let resolution: ReturnType<typeof waitForDevicePairingResolution> | undefined;
+      const pairing = await requestDevicePairing(
+        {
+          deviceId: device.id,
+          publicKey: devicePublicKey,
+          ...clientPairingMetadata,
+          scopes,
+          ...(plan.bootstrapPairingRoles
+            ? {
+                roles: plan.bootstrapPairingRoles,
+                scopes: plan.bootstrapPairingScopes ?? [],
+              }
+            : {}),
+          silent: plan.silent,
+        },
+        undefined,
+        waitForResolution
+          ? (pending) => {
+              context.handler.socket.once("close", cancelPairingWait);
+              resolution = waitForDevicePairingResolution(pending.request, {
+                expiresAtMs: pending.expiresAtMs,
+                signal: pairingAbort.signal,
+              }).finally(() => context.handler.socket.off("close", cancelPairingWait));
+              if (context.handler.isClosed()) {
+                cancelPairingWait();
+              }
+            }
+          : undefined,
+      );
+      const operatorApprovalScopes =
+        pairing.request.isRepair !== true ||
+        plan.isSameKeyScopeUpgrade ||
+        plan.restoresApprovedAccess
+          ? plan.autoApproveOperatorScopes
+          : null;
+      const requestContext = buildRequestContext();
+      const supersededResolvedAt = Date.now();
+      for (const superseded of pairing.superseded ?? []) {
+        broadcastRejectedDevicePairing(requestContext.broadcast, superseded, supersededResolvedAt);
+      }
       let approved: Awaited<ReturnType<typeof approveDevicePairing>> | undefined;
-      let resolvedByConcurrentApproval = false;
-      let recoveryRequestId: string | undefined;
-      const resolveLivePendingRequestId = async (): Promise<string | undefined> => {
-        const pendingList = await listDevicePairing();
-        const exactPending = pendingList.pending.find(
-          (pending) => pending.requestId === pairing.request.requestId,
-        );
-        if (exactPending) {
-          return exactPending.requestId;
-        }
-        const replacementPending = pendingList.pending.find(
-          (pending) => pending.deviceId === device.id && pending.publicKey === devicePublicKey,
-        );
-        return replacementPending?.requestId;
-      };
+      const openclawIdNodePrincipal =
+        role === "node" &&
+        connectParams.client.mode === "node" &&
+        scopes.length === 0 &&
+        reason === "not-paired" &&
+        !existingPairedDevice &&
+        authResult.openclawId?.kind === "node"
+          ? authResult.openclawId
+          : undefined;
       const inlineApprovalAttempted =
-        trustedProxyAutoApproveScopes !== null || pairing.request.silent === true;
+        openclawIdNodePrincipal !== undefined ||
+        operatorApprovalScopes !== null ||
+        pairing.request.silent === true ||
+        (role === "node" && reason === "role-upgrade" && plan.localApproval === "silent");
       if (inlineApprovalAttempted) {
-        approved =
-          trustedProxyAutoApproveScopes !== null
-            ? await approveDevicePairing(pairing.request.requestId, {
-                callerScopes: trustedProxyAutoApproveScopes,
-                accessMetadata: clientAccessMetadata,
-                approvedVia: "trusted-proxy",
-                autoApproveNewDeviceScopes: trustedProxyAutoApproveScopes,
-              })
-            : bootstrapApprovalProfile
-              ? await approveBootstrapDevicePairing(
-                  pairing.request.requestId,
-                  bootstrapApprovalProfile,
-                  { accessMetadata: clientAccessMetadata },
-                )
-              : await approveDevicePairing(pairing.request.requestId, {
-                  callerScopes: scopes,
-                  accessMetadata: clientAccessMetadata,
-                  // Same-host local approvals are prune-eligible "silent";
-                  // trusted-CIDR approvals cross hosts and must never be
-                  // auto-pruned, so they carry their own provenance.
-                  approvedVia: allowSilentLocalPairing ? "silent" : "trusted-cidr",
-                });
+        if (openclawIdNodePrincipal) {
+          approved = await approveOpenClawIdNodePairing({
+            requestId: pairing.request.requestId,
+            principal: openclawIdNodePrincipal,
+            deviceId: device.id,
+            publicKey: devicePublicKey,
+            commands: connectParams.commands ?? [],
+            caps: connectParams.caps ?? [],
+            permissions: connectParams.permissions,
+            accessMetadata: clientAccessMetadata,
+            isCurrent: isConnectAuthorizationCurrent,
+          });
+        } else if (operatorApprovalScopes !== null && plan.operatorApprovalKind) {
+          if (authResult.openclawId) {
+            await recordDeviceTokenPeer({
+              deviceId: device.id,
+              role,
+              peerKey: authResult.openclawId.peerKey,
+            });
+          }
+          approved = await approveDevicePairing(pairing.request.requestId, {
+            callerScopes: operatorApprovalScopes,
+            accessMetadata: clientAccessMetadata,
+            approvedVia: plan.operatorApprovalKind,
+            autoApproveNewDeviceScopes: operatorApprovalScopes,
+            isApprovalCurrent: isConnectAuthorizationCurrent,
+            onTokensRetired: (tokens) =>
+              retireSupersededDeviceTokenClients(context.handler.clients, tokens),
+          });
+        } else if (plan.bootstrapApprovalProfile) {
+          approved = await approveBootstrapDevicePairing(
+            pairing.request.requestId,
+            plan.bootstrapApprovalProfile,
+            {
+              accessMetadata: clientAccessMetadata,
+              isApprovalCurrent: isConnectAuthorizationCurrent,
+              onTokensReplaced: (deviceId, roles) =>
+                retireDeviceTokenClients(requestContext, deviceId, roles, "device-token-rotated"),
+            },
+          );
+        } else if (plan.localApproval) {
+          approved = await approveDevicePairing(pairing.request.requestId, {
+            callerScopes: uniqueStrings([
+              ...scopes,
+              ...(existingPairedDevice ? resolvePairedAccessScopes(existingPairedDevice) : []),
+            ]),
+            accessMetadata: clientAccessMetadata,
+            approvedVia: plan.localApproval,
+            onTokensRetired: (tokens) =>
+              retireSupersededDeviceTokenClients(context.handler.clients, tokens),
+            isApprovalCurrent: ({ pending, existing }) => {
+              const currentConfig = getRuntimeConfigSnapshot();
+              if (
+                !currentConfig ||
+                !isConnectAuthorizationCurrent() ||
+                pending.deviceId !== device.id ||
+                pending.publicKey !== devicePublicKey ||
+                (role === "node" &&
+                  (pending.role !== role || pending.roles?.some((entry) => entry !== role))) ||
+                (plan.localApproval === "trusted-cidr" && !isScopelessNodePairingRequest(pending))
+              ) {
+                return false;
+              }
+              return (
+                resolveLocalPairingApproval({
+                  ...pairingPlanParams,
+                  configSnapshot: currentConfig,
+                  existingPairedDevice: existing ?? null,
+                  scopes: pending.scopes ?? [],
+                }) === plan.localApproval
+              );
+            },
+          });
+        }
         if (approved?.status === "approved") {
-          if (trustedProxyAutoApproveScopes !== null) {
-            scopes = trustedProxyAutoApproveScopes;
+          if (operatorApprovalScopes !== null) {
+            scopes = operatorApprovalScopes;
             connectParams.scopes = scopes;
           }
-          if (bootstrapApprovalProfile) {
-            handoffBootstrapProfile = bootstrapApprovalProfile;
+          if (plan.bootstrapApprovalProfile) {
+            handoffBootstrapProfile = plan.bootstrapApprovalProfile;
           }
-          if (trustedProxyAutoApproveScopes !== null && trustedProxyUser) {
+          if (operatorApprovalScopes !== null && plan.trustedProxyUser) {
             logGateway.warn(
-              `security audit: trusted-proxy browser device auto-approved user=${formatForLog(trustedProxyUser)} device=${formatForLog(approved.device.deviceId.slice(0, 12))} scopes=${formatAuditList(scopes)}`,
+              `security audit: trusted-proxy operator device auto-approved user=${formatForLog(plan.trustedProxyUser)} device=${formatForLog(approved.device.deviceId.slice(0, 12))} scopes=${formatAuditList(scopes)}`,
             );
           } else {
             logGateway.info(
@@ -388,12 +464,13 @@ export async function authorizeGatewayConnectDevice(
             },
             { dropIfSlow: true },
           );
-          if (!(allowSetupCodeMobileBootstrapPairing && boundBootstrapProfile)) {
-            // Best-effort retirement of stale silent siblings; a prune
-            // failure must never fail the fresh device's handshake.
+          if (!plan.allowSetupCodeHandoffBootstrapPairing) {
             try {
               await pruneSupersededSilentPairingsAfterApproval({
                 deviceId: approved.device.deviceId,
+                connectedDeviceIds: [...context.handler.clients].flatMap((client) =>
+                  client.connect.device && !client.invalidated ? [client.connect.device.id] : [],
+                ),
                 context: requestContext,
               });
             } catch (error) {
@@ -402,53 +479,52 @@ export async function authorizeGatewayConnectDevice(
               );
             }
           }
-        } else {
-          // A concurrent connection approved this device first, so this
-          // invocation never replaces `scopes` with the trusted-proxy cap.
-          // That is safe: pairingStateAllowsRequestedAccess gates continuation
-          // on roleScopesAllow(scopes ⊆ device-granted scopes), so the session
-          // can never exceed what the device was actually approved for.
-          const pairedAfterConcurrentApproval = await getPairedDevice(device.id);
-          resolvedByConcurrentApproval = bootstrapApprovalProfile
-            ? pairedDeviceAllowsBootstrapProfile({
-                device: pairedAfterConcurrentApproval,
-                devicePublicKey,
-                profile: bootstrapApprovalProfile,
-              })
-            : pairingStateAllowsRequestedAccess(pairedAfterConcurrentApproval);
-          let requestStillPending = false;
-          if (!resolvedByConcurrentApproval) {
-            recoveryRequestId = await resolveLivePendingRequestId();
-            requestStillPending = recoveryRequestId === pairing.request.requestId;
-          }
-          if (requestStillPending) {
-            requestContext.broadcast("device.pair.requested", pairing.request, {
-              dropIfSlow: true,
-            });
-          }
         }
-      } else if (pairing.created) {
+      }
+      if (pairing.created && approved?.status !== "approved") {
         requestContext.broadcast("device.pair.requested", pairing.request, { dropIfSlow: true });
       }
-      // SSH verification runs detached: this connection still closes with
-      // pairing-required, and the node retry loop picks up the approval.
-      const sshVerifyStarted = startGatewayNodePairingSshApproval({
-        context,
-        state: { ...state, scopes, handoffBootstrapProfile },
-        pairing,
-        existingPairedDevice,
-        devicePublicKey,
-        clientAccessMetadata,
-        reason,
+      const sshVerifyStarted =
+        !authResult.openclawId &&
+        startGatewayNodePairingSshApproval({
+          context,
+          state: { ...state, scopes, handoffBootstrapProfile },
+          pairing,
+          existingPairedDevice,
+          devicePublicKey,
+          clientAccessMetadata,
+          reason,
+        });
+      const livePaired = await getPairedDevice(device.id);
+      const liveMetadata = resolvePinnedClientMetadata({
+        clientId: connectParams.client.id,
+        clientMode: connectParams.client.mode,
+        claimedPlatform: connectParams.client.platform,
+        claimedDeviceFamily: connectParams.client.deviceFamily,
+        pairedPlatform: livePaired?.platform,
+        pairedDeviceFamily: livePaired?.deviceFamily,
       });
-      // Re-resolve: another connection may have superseded/approved the request since we created it
-      recoveryRequestId = await resolveLivePendingRequestId();
-      if (
-        !(
-          inlineApprovalAttempted &&
-          (approved?.status === "approved" || resolvedByConcurrentApproval)
-        )
-      ) {
+      const pairingResolved =
+        !liveMetadata.platformMismatch &&
+        !liveMetadata.deviceFamilyMismatch &&
+        (plan.bootstrapApprovalProfile
+          ? pairedDeviceAllowsBootstrapProfile({
+              device: livePaired,
+              devicePublicKey,
+              profile: plan.bootstrapApprovalProfile,
+            })
+          : pairingStateAllowsRequestedAccess(livePaired));
+      if (!pairingResolved) {
+        const { pending } = await listDevicePairing();
+        const recoveryRequestId = (
+          pending.find((entry) => entry.requestId === pairing.request.requestId) ??
+          pending.find(
+            (entry) => entry.deviceId === device.id && entry.publicKey === devicePublicKey,
+          )
+        )?.requestId;
+        if (inlineApprovalAttempted && recoveryRequestId === pairing.request.requestId) {
+          requestContext.broadcast("device.pair.requested", pairing.request, { dropIfSlow: true });
+        }
         const exposeApprovedAccess = existingPairedDevice?.publicKey === devicePublicKey;
         const approvedRoles = exposeApprovedAccess
           ? listApprovedPairedDeviceRoles(existingPairedDevice)
@@ -462,76 +538,133 @@ export async function authorizeGatewayConnectDevice(
           role === "node" &&
           scopes.length === 0 &&
           !existingPairedDevice;
-        // Keep the node retrying while a detached approval can still land
-        // (bootstrap redemption or a running ssh-verify probe); default
-        // pairing-required behavior pauses the client reconnect loop.
-        const retryWhileDetachedApprovalPending =
-          retryAfterBootstrapPairingApproval || sshVerifyStarted;
-        const pairingErrorDetails = buildPairingConnectErrorDetails({
+        const retryWhileControlUiApprovalPending =
+          state.isControlUi && role === "operator" && Boolean(recoveryRequestId);
+        const retryWhileNodeApprovalPending = role === "node" && Boolean(recoveryRequestId);
+        const retryWhileApprovalPending =
+          retryAfterBootstrapPairingApproval ||
+          sshVerifyStarted ||
+          retryWhileNodeApprovalPending ||
+          retryWhileControlUiApprovalPending;
+        const details = buildPairingConnectErrorDetails({
           reason,
-          requestId: recoveryRequestId,
-          ...(retryWhileDetachedApprovalPending
+          requestId: resolution ? pairing.request.requestId : recoveryRequestId,
+          ...(resolution || retryWhileApprovalPending
             ? {
                 recommendedNextStep: "wait_then_retry",
                 retryable: true,
                 pauseReconnect: false,
               }
             : {}),
+          ...(resolution ? { waitForResolution: true, tickIntervalMs: TICK_INTERVAL_MS } : {}),
           deviceId: device.id,
-          requestedRole: role,
-          requestedScopes: scopes,
+          requestedRole:
+            (pairing.request.roles ?? [pairing.request.role]).find(
+              (pendingRole) => pendingRole && !approvedRoles.includes(pendingRole),
+            ) ?? role,
+          requestedScopes: pairing.request.scopes ?? scopes,
           ...(approvedRoles.length > 0 ? { approvedRoles } : {}),
           ...(approvedScopes.length > 0 ? { approvedScopes } : {}),
         });
-        const pairingErrorMessage = buildPairingConnectErrorMessage(reason);
-        setHandshakeState("failed");
-        setCloseCause("pairing-required", {
-          deviceId: device.id,
-          ...(recoveryRequestId ? { requestId: recoveryRequestId } : {}),
-          reason,
-        });
-        send({
-          type: "res",
-          id: frame.id,
-          ok: false,
-          error: errorShape(ErrorCodes.NOT_PAIRED, pairingErrorMessage, {
-            details: pairingErrorDetails,
-          }),
-        });
-        close(
-          1008,
-          truncateCloseReason(
-            buildPairingConnectCloseReason({
+        if (resolution) {
+          context.onPairingWait();
+          sendHandshakeErrorResponse(
+            ErrorCodes.NOT_PAIRED,
+            buildPairingConnectErrorMessage(reason),
+            { details },
+          );
+          const tick = setInterval(() => {
+            context.handler.send({ type: "event", event: "tick", payload: { ts: Date.now() } });
+          }, TICK_INTERVAL_MS);
+          tick.unref();
+          void resolution.then((decision) => {
+            clearInterval(tick);
+            if (!decision || context.handler.isClosed()) {
+              return;
+            }
+            if (decision !== "superseded") {
+              context.handler.send({
+                type: "event",
+                event: "device.pair.resolved",
+                payload: {
+                  requestId: pairing.request.requestId,
+                  deviceId: device.id,
+                  decision,
+                  ts: Date.now(),
+                },
+              });
+            }
+            close(1008, `pairing ${decision}`);
+          });
+          return false;
+        }
+        failPairingHandshake({
+          message: buildPairingConnectErrorMessage(reason),
+          details,
+          closeCause: {
+            cause: "pairing-required",
+            meta: {
+              deviceId: device.id,
+              ...(recoveryRequestId ? { requestId: recoveryRequestId } : {}),
               reason,
-              requestId: recoveryRequestId,
-            }),
-          ),
-        );
+            },
+          },
+          closeReason: buildPairingConnectCloseReason({ reason, requestId: recoveryRequestId }),
+        });
         return false;
       }
+      cancelPairingWait();
+      pairedDeviceForTokens = livePaired;
+      pairedClientId = livePaired?.clientId;
+      pairedBrowserOrigin = livePaired?.browserOrigin;
       return true;
     };
 
+    const lookupStartedAt = performance.now();
     const paired = await getPairedDevice(device.id);
+    context.recordAttachTiming?.("deviceLookupMs", lookupStartedAt);
     const isPaired = paired?.publicKey === devicePublicKey;
-    if (!isPaired) {
-      if (!(skipLocalBackendSelfPairing || skipControlUiPairingForDevice)) {
-        const ok = await requirePairing("not-paired", paired);
-        if (!ok) {
-          return undefined;
-        }
-        const approvedDevice = await getPairedDevice(device.id);
-        pairedClientId =
-          approvedDevice?.publicKey === devicePublicKey ? approvedDevice.clientId : undefined;
-        pairedBrowserOrigin =
-          approvedDevice?.publicKey === devicePublicKey ? approvedDevice.browserOrigin : undefined;
+    if (isPaired) {
+      pairedDeviceForTokens = paired;
+    }
+    if (paired && !isPaired && state.remoteIngressPrincipal) {
+      failPairingHandshake({
+        message:
+          "Remote web app device key does not match the paired device; remove the stale device in Devices and reconnect with a fresh browser identity.",
+      });
+      return undefined;
+    }
+    if (
+      state.startupPending &&
+      !isStartupNodeBootstrapConnect(connectParams) &&
+      (!paired || !isPaired || !hasEffectivePairedDeviceRole(paired, "node") || !paired.nodeSurface)
+    ) {
+      await rejectGatewayStartupConnect(context);
+      return undefined;
+    }
+    const pairingRecordDoesNotAuthorizeSession =
+      skipLocalBackendSelfPairing || controlUiPairingKind === "auth-none";
+    if (pairingRecordDoesNotAuthorizeSession) {
+      if (isPaired) {
+        pairedClientId = paired.clientId;
+        pairedBrowserOrigin = paired.browserOrigin;
         hasServerApprovedDeviceTokenBaseline = true;
+        context.pendingDeviceMetadata = {
+          deviceId: device.id,
+          identity: paired,
+          patch: clientAccessMetadata,
+        };
       } else if (
-        skipControlUiPairingForDevice ||
+        controlUiPairingKind === "auth-none" ||
         (skipLocalBackendSelfPairing && authMethod !== "device-token")
       ) {
         hasServerApprovedDeviceTokenBaseline = true;
       }
+    } else if (!isPaired) {
+      if (controlUiPairingKind === null && !(await requirePairing("not-paired", paired))) {
+        return undefined;
+      }
+      hasServerApprovedDeviceTokenBaseline = true;
     } else {
       pairedClientId = paired.clientId;
       pairedBrowserOrigin = paired.browserOrigin;
@@ -542,9 +675,7 @@ export async function authorizeGatewayConnectDevice(
         paired,
         devicePublicKey,
         clientAccessMetadata,
-        handoffBootstrapProfile,
         requirePairing,
-        logUpgradeAudit,
       });
       if (!existingDevice.ok) {
         return undefined;
@@ -562,28 +693,25 @@ export async function authorizeGatewayConnectDevice(
     (!pairedBrowserOrigin || !browserCopilotOrigin || pairedBrowserOrigin !== browserCopilotOrigin);
   if (browserCopilotIdentityMismatch || browserCopilotOriginMismatch) {
     const message = "browser copilot requires a dedicated paired device identity";
-    setHandshakeState("failed");
-    send({
-      type: "res",
-      id: frame.id,
-      ok: false,
-      error: errorShape(ErrorCodes.NOT_PAIRED, message),
-    });
-    close(1008, truncateCloseReason(message));
+    failPairingHandshake({ message });
     return undefined;
   }
 
-  const { deviceToken, bootstrapDeviceTokens } = await issueGatewayConnectDeviceTokens({
-    state: { ...state, scopes, handoffBootstrapProfile },
-    scopes,
-    hasApprovedDeviceBaseline: hasServerApprovedDeviceTokenBaseline,
-  });
+  const prepareDeviceTokens = createGatewayConnectDeviceTokenPreparation(
+    context,
+    { ...state, scopes, handoffBootstrapProfile },
+    hasServerApprovedDeviceTokenBaseline,
+    pairedDeviceForTokens,
+  );
+  const tokens =
+    role === "operator"
+      ? { deviceToken: null, bootstrapDeviceTokens: [], prepareDeviceTokens }
+      : await prepareDeviceTokens({ profileId: undefined, openclawIdMember: false });
 
   return {
     ...state,
     scopes,
     handoffBootstrapProfile,
-    deviceToken,
-    bootstrapDeviceTokens,
+    ...tokens,
   };
 }

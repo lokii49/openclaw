@@ -1,40 +1,104 @@
-import type { EmbeddedRunAttemptParams } from "openclaw/plugin-sdk/agent-harness-runtime";
-import { GPT5_HEARTBEAT_PROMPT_OVERLAY as CODEX_GPT5_HEARTBEAT_PROMPT_OVERLAY } from "openclaw/plugin-sdk/provider-model-shared";
+import {
+  buildTemporalContextText,
+  buildHarnessVisibleReplyGuidance,
+} from "openclaw/plugin-sdk/agent-harness-runtime";
+import {
+  asOptionalRecord,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
+import { resolveCodexCyberAccessProgram } from "./access-program.js";
+import type { CodexRunAttemptParams } from "./attempt-params.js";
 import { codexSandboxPolicyForTurn, type CodexAppServerRuntimeOptions } from "./config.js";
-import type {
-  CodexSandboxPolicy,
-  CodexTurnEnvironmentParams,
-  CodexTurnStartParams,
+import {
+  neutralizeCodexExplicitMentionSigils,
+  type CodexProjectedImageGroup,
+} from "./context-engine-projection.js";
+import { joinPresentSections } from "./developer-instruction-sections.js";
+import type { CodexDynamicToolBridge } from "./dynamic-tools.js";
+import {
+  flattenCodexDynamicToolFunctions,
+  type CodexSandboxPolicy,
+  type CodexTurnEnvironmentParams,
+  type CodexTurnStartParams,
+  type CodexUserInput,
 } from "./protocol.js";
-import { readCodexSupportedReasoningEfforts } from "./reasoning-effort.js";
+import {
+  readCodexSupportedReasoningEfforts,
+  resolveCodexAppServerReasoningEffort,
+} from "./reasoning-effort.js";
 import {
   CODEX_NATIVE_PERSONALITY_NONE,
   resolveCodexAppServerRequestModelSelection,
-  resolveReasoningEffort,
 } from "./thread-model-selection.js";
 import { buildCodexUserInput } from "./user-input.js";
 
-export function buildTurnStartParams(
-  params: EmbeddedRunAttemptParams,
+const CODEX_CURRENT_SENDER_FIELD_MAX_CHARS = 256;
+
+type CodexCurrentSender = {
+  id?: string;
+  name?: string;
+  username?: string;
+};
+
+function readCodexCurrentSender(params: CodexRunAttemptParams): CodexCurrentSender | undefined {
+  const metadata = asOptionalRecord(
+    asOptionalRecord(params.userTurnTranscriptRecorder?.message)?.["__openclaw"],
+  );
+  const fields = ["senderId", "senderName", "senderUsername"] as const;
+  const recorded = fields.map((key) => normalizeOptionalString(metadata?.[key]));
+  const [id, name, username] = recorded.some(Boolean)
+    ? recorded
+    : fields.map((key) => normalizeOptionalString(params[key]));
+  if (!id && !name && !username) {
+    return undefined;
+  }
+  const bound = (value: string) => truncateUtf16Safe(value, CODEX_CURRENT_SENDER_FIELD_MAX_CHARS);
+  return {
+    ...(id ? { id: bound(id) } : {}),
+    ...(name ? { name: bound(name) } : {}),
+    ...(username ? { username: bound(username) } : {}),
+  };
+}
+
+export function buildCodexHistoryProvenancePrefix(
+  params: CodexRunAttemptParams,
+): string | undefined {
+  const sender = readCodexCurrentSender(params);
+  return sender?.id
+    ? neutralizeCodexExplicitMentionSigils(
+        `[OpenClaw conversation info: sender=${JSON.stringify(sender)}]\n`,
+      )
+    : undefined;
+}
+
+export async function buildTurnStartParams(
+  params: CodexRunAttemptParams,
   options: {
     threadId: string;
     cwd: string;
     appServer: CodexAppServerRuntimeOptions;
     promptText?: string;
+    contextImageGroups?: CodexProjectedImageGroup[];
+    explicitSkillInputs?: Array<Extract<CodexUserInput, { type: "skill" }>>;
     sandboxPolicy?: CodexSandboxPolicy;
     environmentSelection?: CodexTurnEnvironmentParams[];
     model?: string | null;
     modelProvider?: string | null;
-    turnScopedDeveloperInstructions?: string;
-    skillsCollaborationInstructions?: string;
-    memoryCollaborationInstructions?: string;
-    heartbeatCollaborationInstructions?: string;
     preserveNativeTurnSettings?: boolean;
+    parentLocalEgress?: boolean;
+    clearInheritedServiceTier?: boolean;
+    sessionStatusAvailable?: boolean;
+    messageToolAvailable?: boolean;
+    taskSuggestionTools?: Pick<CodexDynamicToolBridge, "specs" | "callableTools">;
+    requireExplicitMessageTarget?: boolean;
+    historyProvenancePrefix?: string;
   },
-): CodexTurnStartParams {
+): Promise<CodexTurnStartParams> {
   const modelSelection = options.preserveNativeTurnSettings
     ? undefined
-    : resolveCodexAppServerRequestModelSelection({
+    : await resolveCodexAppServerRequestModelSelection({
+        homeScope: options.appServer.start.homeScope,
         model: options.model ?? params.modelId,
         modelProvider: options.modelProvider,
         authProfileId: params.authProfileId,
@@ -42,11 +106,79 @@ export function buildTurnStartParams(
         agentDir: params.agentDir,
         config: params.config,
       });
+  const collaborationMode =
+    modelSelection && params.thinkLevel !== undefined
+      ? buildTurnCollaborationMode(params, {
+          model: modelSelection.model,
+        })
+      : undefined;
+  if (collaborationMode && options.parentLocalEgress) {
+    collaborationMode.settings.developer_instructions = null;
+  }
   const useThreadPermissionProfile = options.appServer.networkProxy && !options.sandboxPolicy;
+  const currentSender = params.trigger === "user" ? readCodexCurrentSender(params) : undefined;
+  const additionalContext: NonNullable<CodexTurnStartParams["additionalContext"]> = {
+    ...buildCodexTemporalAdditionalContext(params, {
+      sessionStatusAvailable: options.sessionStatusAvailable === true,
+    }),
+    openclaw_active_computer: {
+      kind: "application",
+      value:
+        params.hostCapabilities.activeComputerContext?.() ??
+        "Current active computer: active_node=unknown (host presence unavailable)",
+    },
+    openclaw_source_delivery: {
+      kind: "application",
+      value: [
+        "Current source-delivery policy for this turn (replaces earlier source-delivery guidance):",
+        buildHarnessVisibleReplyGuidance({
+          sourceReplyDeliveryMode: params.sourceReplyDeliveryMode,
+          messageToolAvailable: options.messageToolAvailable === true,
+          currentConversation: {
+            agentSessionKey: params.sessionKey,
+            currentChannelProvider: params.messageChannel ?? params.messageProvider,
+            currentChannelId: params.currentChannelId,
+            currentMessagingTarget: params.currentMessagingTarget,
+          },
+          requireExplicitMessageTarget: options.requireExplicitMessageTarget,
+          messageToolFinalByDefault: params.messageToolFinalByDefault,
+        }),
+        ...flattenCodexDynamicToolFunctions(options.taskSuggestionTools?.specs)
+          .filter(({ name }) => name === "suggest_task" || name === "dismiss_task")
+          .map(({ name }) =>
+            options.taskSuggestionTools?.callableTools.some((tool) => tool.name === name)
+              ? `${name}: available.`
+              : `${name}: unavailable. Do not call it, even if listed.`,
+          ),
+      ].join("\n"),
+    },
+  };
+  if (currentSender) {
+    additionalContext.openclaw_current_sender = {
+      kind: "untrusted",
+      value: JSON.stringify({ sender: currentSender }),
+    };
+  }
+  const cyberAccessProgram = resolveCodexCyberAccessProgram(params);
   return {
     threadId: options.threadId,
-    input: buildCodexUserInput(options.promptText ?? params.prompt, params.images),
+    ...(cyberAccessProgram !== undefined ? { cyberAccessProgram } : {}),
+    ...(params.trigger ? { turnTrigger: params.trigger } : {}),
+    input: [
+      ...buildCodexUserInput(
+        options.promptText ?? params.prompt,
+        params.images,
+        options.contextImageGroups,
+        options.historyProvenancePrefix ??
+          (params.trigger === "user" ? buildCodexHistoryProvenancePrefix(params) : undefined),
+      ),
+      ...(options.explicitSkillInputs ?? []),
+    ],
+    additionalContext,
     cwd: options.cwd,
+    ...(options.appServer.sessionRoot
+      ? { runtimeWorkspaceRoots: [options.appServer.sessionRoot] }
+      : {}),
     approvalPolicy: options.appServer.approvalPolicy,
     approvalsReviewer: options.appServer.approvalsReviewer,
     ...(useThreadPermissionProfile
@@ -54,48 +186,56 @@ export function buildTurnStartParams(
       : {
           sandboxPolicy:
             options.sandboxPolicy ??
-            codexSandboxPolicyForTurn(options.appServer.sandbox, options.cwd),
+            codexSandboxPolicyForTurn(
+              options.appServer.sandbox,
+              options.appServer.sessionRoot ?? options.cwd,
+              options.appServer.start?.args,
+            ),
         }),
     ...(modelSelection
       ? { model: modelSelection.model, personality: CODEX_NATIVE_PERSONALITY_NONE }
       : {}),
     ...(options.appServer.serviceTier !== undefined
       ? { serviceTier: options.appServer.serviceTier }
-      : {}),
-    ...(modelSelection
+      : options.clearInheritedServiceTier
+        ? { serviceTier: null }
+        : {}),
+    ...(collaborationMode
       ? {
-          effort: resolveReasoningEffort(
-            params.thinkLevel,
-            modelSelection.model,
-            readCodexSupportedReasoningEfforts(params.model?.compat),
-          ),
+          effort: collaborationMode.settings.reasoning_effort,
+          collaborationMode,
         }
       : {}),
-    ...(options.environmentSelection ? { environments: options.environmentSelection } : {}),
-    ...(modelSelection
-      ? {
-          collaborationMode: buildTurnCollaborationMode(params, {
-            model: modelSelection.model,
-            turnScopedDeveloperInstructions: options.turnScopedDeveloperInstructions,
-            skillsCollaborationInstructions: options.skillsCollaborationInstructions,
-            memoryCollaborationInstructions: options.memoryCollaborationInstructions,
-            heartbeatCollaborationInstructions: options.heartbeatCollaborationInstructions,
-          }),
-        }
-      : {}),
+    ...(params.requireWorkspaceOnly === true
+      ? { environments: [] }
+      : options.environmentSelection
+        ? { environments: options.environmentSelection }
+        : {}),
+  };
+}
+
+export function buildCodexTemporalAdditionalContext(
+  params: Pick<CodexRunAttemptParams, "config" | "userTurnTranscriptRecorder">,
+  options: { sessionStatusAvailable: boolean },
+): NonNullable<CodexTurnStartParams["additionalContext"]> {
+  return {
+    openclaw_temporal_context: {
+      kind: "application",
+      value: buildTemporalContextText({
+        userMessage: params.userTurnTranscriptRecorder?.message,
+        configuredTimezone: params.config?.agents?.defaults?.userTimezone,
+        sessionStatusAvailable: options.sessionStatusAvailable,
+      }),
+    },
   };
 }
 
 type CodexTurnCollaborationMode = NonNullable<CodexTurnStartParams["collaborationMode"]>;
 
 export function buildTurnCollaborationMode(
-  params: EmbeddedRunAttemptParams,
+  params: CodexRunAttemptParams,
   options: {
     model?: string;
-    turnScopedDeveloperInstructions?: string;
-    skillsCollaborationInstructions?: string;
-    memoryCollaborationInstructions?: string;
-    heartbeatCollaborationInstructions?: string;
   } = {},
 ): CodexTurnCollaborationMode {
   const model = options.model ?? params.modelId;
@@ -103,82 +243,30 @@ export function buildTurnCollaborationMode(
     mode: "default",
     settings: {
       model,
-      reasoning_effort: resolveReasoningEffort(
-        params.thinkLevel,
-        model,
-        readCodexSupportedReasoningEfforts(params.model?.compat),
-      ),
-      developer_instructions: buildTurnScopedCollaborationInstructions(params, options),
+      reasoning_effort:
+        resolveCodexAppServerReasoningEffort({
+          thinkLevel: params.thinkLevel,
+          modelId: model,
+          supportedReasoningEfforts: readCodexSupportedReasoningEfforts(params.model?.compat),
+        }) ?? null,
+      developer_instructions: params.trigger === "cron" ? CRON_COLLABORATION_INSTRUCTIONS : null,
     },
   };
 }
 
-function buildTurnScopedCollaborationInstructions(
-  params: EmbeddedRunAttemptParams,
-  options: {
-    turnScopedDeveloperInstructions?: string;
-    skillsCollaborationInstructions?: string;
-    memoryCollaborationInstructions?: string;
-    heartbeatCollaborationInstructions?: string;
-  } = {},
+export function buildCodexParentLocalInstructions(
+  params: CodexRunAttemptParams,
+  personalPersonaInstructions?: string,
 ): string | null {
-  const contextInstructions = joinPresentSections(
-    options.turnScopedDeveloperInstructions,
-    options.memoryCollaborationInstructions,
-    options.skillsCollaborationInstructions,
-  );
   if (params.trigger === "cron") {
-    return joinPresentSections(buildCronCollaborationInstructions(), contextInstructions);
+    return joinPresentSections(CRON_COLLABORATION_INSTRUCTIONS, personalPersonaInstructions);
   }
-  if (params.trigger === "heartbeat" && params.bootstrapContextRunKind !== "commitment-only") {
-    return joinPresentSections(
-      buildHeartbeatCollaborationInstructions(),
-      contextInstructions,
-      options.heartbeatCollaborationInstructions,
-    );
-  }
-  if (contextInstructions?.trim()) {
-    return joinPresentSections(buildDefaultCollaborationInstructions(), contextInstructions);
-  }
-  return null;
+  return personalPersonaInstructions || null;
 }
 
-function buildDefaultCollaborationInstructions(): string {
-  // Codex only applies the built-in Default-mode preset when `developer_instructions`
-  // is null. OpenClaw adds per-turn workspace instructions here, so preserve that
-  // pinned Codex default behavior before appending the workspace overlay.
-  return [
-    "# Collaboration Mode: Default",
-    "",
-    "You are now in Default mode. Any previous instructions for other modes (e.g. Plan mode) are no longer active.",
-    "",
-    "Your active mode changes only when new developer instructions with a different `<collaboration_mode>...</collaboration_mode>` change it; user requests or tool descriptions do not change mode by themselves. Known mode names are Default and Plan.",
-    "",
-    "## request_user_input availability",
-    "",
-    "Use the `request_user_input` tool only when it is listed in the available tools for this turn.",
-    "",
-    "In Default mode, strongly prefer making reasonable assumptions and executing the user's request rather than stopping to ask questions. If you absolutely must ask a question because the answer cannot be discovered from local context and a reasonable assumption would be risky, ask the user directly with a concise plain-text question. Never write a multiple choice question as a textual assistant message.",
-  ].join("\n");
-}
-
-function buildCronCollaborationInstructions(): string {
-  return [
-    "This is an OpenClaw cron automation turn. Apply these instructions only to this scheduled job; ordinary chat turns should stay in Codex Default mode.",
-    "Execute the cron payload directly. If it asks you to run an exact command, run that command before doing any investigation, planning, memory review, or workspace bootstrap.",
-    "Use context already provided by the runtime, but do not spend time loading or re-reading workspace bootstrap, memory, or project-doc files before executing the cron payload. Inspect those files only if the payload asks for them or the command fails and they are needed to diagnose it.",
-    "Keep output concise and automation-oriented. Prefer the final command result or a short failure summary over status narration.",
-  ].join("\n\n");
-}
-
-function buildHeartbeatCollaborationInstructions(): string {
-  return [
-    "This is an OpenClaw heartbeat turn. Apply these instructions only to this heartbeat wake; ordinary chat turns should stay in Codex Default mode.",
-    "When you are ready to end the heartbeat, prefer the structured `heartbeat_respond` tool so OpenClaw can record the wake outcome and notification decision. If `heartbeat_respond` is not already available and `tool_search` is available, search for `heartbeat_respond`, load it, then call it. Use `notify=false` when nothing should visibly interrupt the user.",
-    CODEX_GPT5_HEARTBEAT_PROMPT_OVERLAY,
-  ].join("\n\n");
-}
-
-function joinPresentSections(...sections: Array<string | undefined>): string {
-  return sections.filter((section): section is string => Boolean(section?.trim())).join("\n\n");
-}
+const CRON_COLLABORATION_INSTRUCTIONS = [
+  "This is an OpenClaw cron automation turn. Apply these instructions only to this scheduled job; ordinary chat turns should stay in Codex Default mode.",
+  "Execute the cron payload directly. If it asks you to run an exact command, run that command before doing any investigation, planning, memory review, or workspace bootstrap.",
+  "Use context already provided by the runtime, but do not spend time loading or re-reading workspace bootstrap, memory, or project-doc files before executing the cron payload. Inspect those files only if the payload asks for them or the command fails and they are needed to diagnose it.",
+  "Keep output concise and automation-oriented. Prefer the final command result or a short failure summary over status narration.",
+].join("\n\n");

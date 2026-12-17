@@ -1,149 +1,176 @@
+import { isDeepStrictEqual } from "node:util";
 import { embeddedAgentLog } from "openclaw/plugin-sdk/agent-harness-runtime";
+import { acknowledgeInternalToolResult } from "openclaw/plugin-sdk/agent-harness-tool-runtime";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { resolveStorePath } from "openclaw/plugin-sdk/session-store-runtime";
 import {
-  applyCodexTurnNotificationState,
-  isTerminalCodexTurnNotificationForTurn,
-} from "./attempt-notification-state.js";
-import {
-  describeNotificationActivity,
-  isAssistantCompletionReleaseNotification,
+  isCodexTurnAbortMarkerNotification,
+  completePendingOpenClawDynamicToolNotification,
   isRawFunctionToolOutputCompletionNotification,
   readCodexNotificationItem,
   readRawResponseToolCallId,
+  updateActiveTurnItemIds,
 } from "./attempt-notifications.js";
-import { readCodexTurnCompletedNotification } from "./protocol-validators.js";
-import type { CodexServerNotification } from "./protocol.js";
+import { emitCodexAgentEvent } from "./event-projector-events.js";
+import type { CodexPreparedServerNotification } from "./protocol.js";
 import type { CodexAttemptLifecycleController } from "./run-attempt-lifecycle-controller.js";
-import type { CodexAttemptResources } from "./run-attempt-resources.js";
-import {
-  readCodexFinalizationHookNotification,
-  waitForCodexNotificationDispatchTurn,
-} from "./run-attempt-state.js";
+import type { StartedCodexAttemptResources } from "./run-attempt-start.js";
 import type { CodexAttemptTurnState } from "./run-attempt-turn-state.js";
+import { sandboxExecServerRegistry } from "./sandbox-exec-server-registry.js";
+import { projectCodexSessionWarning } from "./session-warnings.js";
+import { waitForPromiseOrAbort } from "./timeout.js";
 import { CODEX_APP_SERVER_NATIVE_TURN_WAIT_TIMEOUT_MS } from "./turn-router.js";
 import type { CodexThreadRouteScope } from "./turn-router.js";
 
 export function createCodexAttemptNotificationController(
-  resources: CodexAttemptResources,
+  resources: StartedCodexAttemptResources,
   turnRuntime: CodexAttemptTurnState,
   lifecycle: CodexAttemptLifecycleController,
 ) {
-  const { prompt, state: resourceState, projectorRef, registerNativeSubagentMonitor } = resources;
+  const { prompt, state: resourceState, projectorRef } = resources;
   const { context, turnState } = prompt;
   const { attemptTools, runtime } = context;
-  const { connection } = runtime;
-  const { appServer, runAbortController } = connection;
+  const { appServer, runAbortController, sandbox } = runtime.connection;
+  let instructionReads: Set<string | null> | undefined;
   const { allocateCodexToolOutcomeOrdinal } = attemptTools;
   const {
     state,
     turnIdRef,
-    userInputBridgeRef,
     steeringQueueRef,
-    turnWatches,
     activeTurnItemIds,
-    activeCompletionBlockerItemIds,
-    activeFinalizationHookRunIds,
-    finalizationHookBatchStatuses,
     pendingOpenClawDynamicToolCompletionIds,
-    postToolRawAssistantCompletionIdleTimeoutMs,
+    openClawDynamicToolExecutions,
+    completeTurn,
+    noteProgress,
+    deadlines,
   } = turnRuntime;
   const {
+    recordModelResponseNotification,
     scheduleTerminalDynamicToolReleaseCheck,
     reportExecutionNotification,
     maybeAnnounceFastModeAutoOff,
   } = lifecycle;
-  const isTerminalTurnNotificationForTurn = (
-    notification: CodexServerNotification,
-    notificationTurnId: string,
-  ) =>
-    isTerminalCodexTurnNotificationForTurn({
-      notification,
-      threadId: resourceState.thread.threadId,
-      turnId: notificationTurnId,
-    });
-  const handleNotification = async (notification: CodexServerNotification) => {
+  const pendingNativeCommandItems = new Set<string>();
+  let nativeItemsCompletion: ReturnType<typeof createDeferred<void>> | undefined;
+  const waitForNativeTerminalItems = async (signal: AbortSignal) => {
+    if (pendingNativeCommandItems.size === 0) {
+      return;
+    }
+    const completion = (nativeItemsCompletion ??= createDeferred<void>());
+    if (!(await waitForPromiseOrAbort(completion.promise, signal))) {
+      signal.throwIfAborted();
+    }
+  };
+  const handleNotification = async (notification: CodexPreparedServerNotification) => {
+    if (state.projectionClosed) {
+      return;
+    }
     const projector = projectorRef.current;
     const turnId = turnIdRef.current;
-    const steeringQueue = steeringQueueRef.current;
-    userInputBridgeRef.current?.handleNotification(notification);
     if (!projector || !turnId) {
       if (notification.method === "error") {
         state.latestStartupErrorNotification = notification;
       }
       return;
     }
-    const notificationState = applyCodexTurnNotificationState({
-      notification,
-      threadId: resourceState.thread.threadId,
-      turnId,
-      currentPromptTexts: [turnState.codexTurnPromptText],
-      turnWatches,
-      activeTurnItemIds,
-      activeCompletionBlockerItemIds,
-      activeAppServerTurnRequests: state.activeAppServerTurnRequests,
-      pendingOpenClawDynamicToolCompletionIds,
-      turnCrossedToolHandoff: state.turnCrossedToolHandoff,
-      postToolRawAssistantCompletionIdleTimeoutMs,
-      onScheduleTerminalDynamicToolReleaseCheck: scheduleTerminalDynamicToolReleaseCheck,
-      onReportExecutionNotification: reportExecutionNotification,
-    });
-    state.turnCrossedToolHandoff = notificationState.turnCrossedToolHandoff;
-    if (notificationState.isCurrentTurnNotification && notification.method === "item/completed") {
-      const item = readCodexNotificationItem(notification.params);
-      if (item?.type === "userMessage" && typeof item.clientId === "string") {
-        steeringQueue?.confirmConsumed(item.clientId);
-      }
+    const isCurrentTurn =
+      notification.threadId === resourceState.thread.threadId && notification.turnId === turnId;
+    const completedTurn = isCurrentTurn ? notification.completedTurn : undefined;
+    if (
+      (state.timeout || state.localCompletionRequested) &&
+      completedTurn?.status === "interrupted"
+    ) {
+      completeTurn();
+      return;
     }
-    if (notificationState.isTurnAbortMarker) {
-      state.sawCodexInterruptMarker = true;
-    }
-    const hookNotification = readCodexFinalizationHookNotification(
-      notification,
-      resourceState.thread.threadId,
-      turnId,
-    );
-    if (hookNotification?.phase === "started") {
-      if (activeFinalizationHookRunIds.size === 0) {
-        finalizationHookBatchStatuses.clear();
-      }
-      activeFinalizationHookRunIds.add(hookNotification.runId);
-      turnWatches.disarmAssistantCompletionIdleWatch();
-    }
-    if (notificationState.isTurnTerminal) {
-      state.terminalTurnNotificationQueued = true;
-    }
+    state.activeLocalProjections += 1;
     try {
-      await waitForCodexNotificationDispatchTurn();
-      await projector.handleNotification(notification);
-      const canRelease =
-        isAssistantCompletionReleaseNotification(notification, state.turnCrossedToolHandoff) ||
-        (notificationState.isCurrentTurnNotification &&
-          state.turnCrossedToolHandoff &&
-          notification.method === "rawResponseItem/completed" &&
-          projector.canReleaseLatestTerminalAssistantAfterToolHandoff());
-      if (notificationState.isCurrentTurnNotification && canRelease) {
-        const itemId = projector.getLatestTerminalAssistantCandidate()?.itemId;
+      if (isCurrentTurn) {
+        updateActiveTurnItemIds(notification, activeTurnItemIds);
+        noteProgress(`notification:${notification.method}`);
+        reportExecutionNotification(notification);
+        completePendingOpenClawDynamicToolNotification(
+          notification,
+          pendingOpenClawDynamicToolCompletionIds,
+        );
+        if (notification.method === "item/completed") {
+          if (activeTurnItemIds.size === 0) {
+            scheduleTerminalDynamicToolReleaseCheck();
+          }
+          const item = readCodexNotificationItem(notification.params);
+          if (item?.type === "dynamicToolCall") {
+            const response = await openClawDynamicToolExecutions.get({
+              threadId: resourceState.thread.threadId,
+              turnId,
+              callId: item.id,
+            });
+            if (
+              response &&
+              !state.projectionClosed &&
+              !runAbortController.signal.aborted &&
+              turnIdRef.current === turnId &&
+              item.success === response.success &&
+              isDeepStrictEqual(item.contentItems, response.contentItems)
+            ) {
+              acknowledgeInternalToolResult(response);
+            }
+          }
+          if (item?.type === "userMessage" && typeof item.clientId === "string") {
+            if (steeringQueueRef.current?.confirmConsumed(item.clientId)) {
+              attemptTools.toolBridge.telemetry.finalSourceReplyDelivered = undefined;
+            }
+          }
+        }
         if (
-          state.rejectedFinalizationHookAssistant &&
-          itemId &&
-          itemId !== state.rejectedFinalizationHookAssistant.itemId
+          isCodexTurnAbortMarkerNotification(notification, {
+            currentPromptText: turnState.codexTurnPromptText,
+          })
         ) {
-          state.rejectedFinalizationHookAssistant = undefined;
-        } else if (state.rejectedFinalizationHookAssistant) {
-          turnWatches.disarmAssistantCompletionIdleWatch();
-        } else if (
-          activeFinalizationHookRunIds.size === 0 &&
-          !state.terminalTurnNotificationQueued &&
-          state.activeAppServerTurnRequests === 0 &&
-          activeTurnItemIds.size === 0 &&
-          activeCompletionBlockerItemIds.size === 0 &&
-          pendingOpenClawDynamicToolCompletionIds.size === 0 &&
-          projector.hasLatestTerminalAssistantCandidateText()
-        ) {
-          turnWatches.armAssistantCompletionIdleWatch(describeNotificationActivity(notification));
+          state.sawCodexInterruptMarker = true;
+        }
+      }
+      if (notification.method === "warning" || notification.method === "configWarning") {
+        const { params, sessionAgentId, assertCurrent } = runtime.connection;
+        await projectCodexSessionWarning({
+          session: {
+            agentId: sessionAgentId,
+            sessionId: params.sessionId,
+            sessionKey: params.sessionTarget?.sessionKey ?? params.sessionKey,
+            storePath:
+              params.sessionTarget?.storePath ??
+              resolveStorePath(params.config?.session?.store, { agentId: sessionAgentId }),
+            expectedLifecycleRevision: params.sessionTarget?.expectedLifecycleRevision,
+          },
+          threadId: resourceState.thread.threadId,
+          notification,
+          assertCurrent,
+          project: async () => {
+            if (
+              state.projectionClosed ||
+              projectorRef.current !== projector ||
+              turnIdRef.current !== turnId
+            ) {
+              return false;
+            }
+            await projector.handleNotification(notification);
+            return true;
+          },
+        });
+      } else {
+        await projector.handleNotification(notification);
+      }
+      if (isCurrentTurn && state.workspaceSandboxWarning && !state.projectionClosed) {
+        const check = state.workspaceSandboxWarning(notification, projector.rawToolName);
+        const message = check && (await check);
+        if (message && !state.projectionClosed && !runAbortController.signal.aborted) {
+          emitCodexAgentEvent(runtime.connection.params, {
+            stream: "notice",
+            data: { phase: "warning", message },
+          });
         }
       }
       if (
-        notificationState.isCurrentTurnNotification &&
+        isCurrentTurn &&
         activeTurnItemIds.size === 0 &&
         isRawFunctionToolOutputCompletionNotification(notification)
       ) {
@@ -155,120 +182,109 @@ export function createCodexAttemptNotificationController(
         error,
       });
     } finally {
-      if (hookNotification?.phase === "completed") {
-        state.unsettledFinalizationHookCount = Math.max(
-          0,
-          state.unsettledFinalizationHookCount - 1,
-        );
-        activeFinalizationHookRunIds.delete(hookNotification.runId);
-        finalizationHookBatchStatuses.set(hookNotification.runId, hookNotification.status);
-        if (activeFinalizationHookRunIds.size === 0) {
-          const statuses = new Set(finalizationHookBatchStatuses.values());
-          if (statuses.has("blocked") && !statuses.has("stopped")) {
-            const itemId = projector.getLatestTerminalAssistantCandidate()?.itemId;
-            state.rejectedFinalizationHookAssistant = itemId ? { itemId } : {};
-            turnWatches.disarmAssistantCompletionIdleWatch();
-          } else {
-            state.rejectedFinalizationHookAssistant = undefined;
-          }
-        }
-        if (
-          activeFinalizationHookRunIds.size === 0 &&
-          state.rejectedFinalizationHookAssistant === undefined &&
-          !state.terminalTurnNotificationQueued &&
-          state.activeAppServerTurnRequests === 0 &&
-          activeTurnItemIds.size === 0 &&
-          activeCompletionBlockerItemIds.size === 0 &&
-          pendingOpenClawDynamicToolCompletionIds.size === 0 &&
-          projector.hasLatestTerminalAssistantCandidateText()
-        ) {
-          turnWatches.armAssistantCompletionIdleWatch({
-            lastNotificationMethod: notification.method,
-            hookRunId: hookNotification.runId,
-            hookStatus: hookNotification.status,
-          });
+      state.activeLocalProjections -= 1;
+      if (isCurrentTurn && notification.method === "item/completed") {
+        const item = readCodexNotificationItem(notification.params);
+        if (item?.type === "commandExecution") {
+          pendingNativeCommandItems.delete(item.id);
         }
       }
-      if (notificationState.isTurnTerminal) {
-        const completedTurn = readCodexTurnCompletedNotification(notification.params)?.turn;
-        // App-server collapses abort reasons; interrupted plus this marker is the
-        // only user-interrupt discriminator until Codex exposes abortReason.
-        if (completedTurn?.status === "interrupted" && state.sawCodexInterruptMarker) {
+      if (pendingNativeCommandItems.size === 0) {
+        nativeItemsCompletion?.resolve();
+        nativeItemsCompletion = undefined;
+      }
+      if (completedTurn) {
+        if (completedTurn.status === "interrupted" && state.sawCodexInterruptMarker) {
           projector.markAborted();
         }
-        if (!state.timedOut && !runAbortController.signal.aborted) {
-          await steeringQueue?.flushPending();
-        }
-        state.completed = true;
-        turnWatches.clearCompletionIdleTimer();
-        turnWatches.clearAssistantCompletionIdleTimer();
-        turnWatches.clearTerminalIdleTimer();
-        state.resolveCompletion?.();
+        completeTurn();
       }
     }
   };
   const waitForActiveNativeTurnCompletion = async () => {
     const route = resourceState.turnRoute;
-    if (!route) {
+    const activeNativeTurnId =
+      resourceState.thread.lifecycle.activeTurnIds?.at(-1) ?? route?.observedNativeTurnId;
+    if (!route || !activeNativeTurnId) {
       return false;
     }
-    return await route.waitForTurnCompletion({
+    const watch = resourceState.turnRouter.watchNativeTurnCompletion({
+      threadId: route.threadId,
+      turnId: activeNativeTurnId,
       timeoutMs: Math.min(appServer.requestTimeoutMs, CODEX_APP_SERVER_NATIVE_TURN_WAIT_TIMEOUT_MS),
       signal: runAbortController.signal,
     });
+    try {
+      return await watch.completion;
+    } finally {
+      watch.cancel();
+    }
   };
   const noteNotificationReceived = (
-    notification: CodexServerNotification,
+    notification: CodexPreparedServerNotification,
     scope: CodexThreadRouteScope,
     receivedAtMs: number,
   ) => {
     const projector = projectorRef.current;
     const turnId = turnIdRef.current;
-    if (!projector || !turnId) {
+    if (!projector || !turnId || state.projectionClosed) {
       return;
     }
-    if (isTerminalTurnNotificationForTurn(notification, turnId)) {
+    projector.recordMcpToolCallReceipt(notification);
+    const completedTurn = scope.turnId === turnId ? notification.completedTurn : undefined;
+    if (completedTurn) {
+      projector.settlement.terminalReceipt = completedTurn;
       state.terminalTurnNotificationQueued = true;
+      steeringQueueRef.current?.sealAdmission();
+      deadlines.beginSettlement(receivedAtMs);
     }
     if (scope.turnId === turnId) {
+      recordModelResponseNotification(notification);
       const modelToolCallId = readRawResponseToolCallId(notification);
       if (modelToolCallId) {
         allocateCodexToolOutcomeOrdinal?.(modelToolCallId);
       }
       const nativeItem = readCodexNotificationItem(notification.params);
+      const resumeSources =
+        resourceState.sandboxExecEnvironment &&
+        resourceState.thread.lifecycle.resumeInstructionSources;
+      if (sandbox && resumeSources) {
+        const pending = sandboxExecServerRegistry.instructionReads;
+        if (notification.method === "turn/started") {
+          instructionReads = new Set();
+          pending.set(sandbox, instructionReads);
+        } else if (instructionReads && (notification.method === "item/started" || completedTurn)) {
+          if (pending.get(sandbox) === instructionReads) {
+            pending.delete(sandbox);
+            const [read] = instructionReads;
+            if (nativeItem?.type === "userMessage" && read !== undefined) {
+              resourceState.thread.preparedInstructionSources =
+                read && instructionReads.size === 1 && resumeSources.includes(read)
+                  ? { observedPaths: [read] }
+                  : [];
+              prompt.adoptThreadBaseInstructions(resourceState.thread);
+            }
+          }
+          instructionReads = undefined;
+        }
+      }
+      if (notification.method === "item/started" && nativeItem?.type === "commandExecution") {
+        pendingNativeCommandItems.add(nativeItem.id);
+      }
       if (nativeItem?.type === "webSearch") {
+        projector.settlement.turnTainted ||= notification.method === "item/completed";
         projector.recordNativeToolOutcome(nativeItem);
       }
     }
-    const hookNotification = readCodexFinalizationHookNotification(
-      notification,
-      resourceState.thread.threadId,
-      turnId,
-    );
-    if (hookNotification?.phase === "started") {
-      state.unsettledFinalizationHookCount += 1;
-      turnWatches.disarmAssistantCompletionIdleWatch();
-    }
-    turnWatches.noteNotificationReceived(notification.method, { receivedAtMs });
-  };
-  const enqueueNotification = async (
-    notification: CodexServerNotification,
-    scope: CodexThreadRouteScope,
-  ) => {
-    embeddedAgentLog.trace("codex app-server raw notification received", {
-      method: notification.method,
-      ...scope,
-    });
-    await handleNotification(notification);
   };
   const drainNotificationQueue = async () => {
     await resourceState.turnRoute?.drain();
   };
-  registerNativeSubagentMonitor(resourceState.thread.threadId);
   return {
     waitForActiveNativeTurnCompletion,
+    waitForNativeTerminalItems,
     noteNotificationReceived,
-    enqueueNotification,
+    enqueueNotification: handleNotification,
     drainNotificationQueue,
   };
 }

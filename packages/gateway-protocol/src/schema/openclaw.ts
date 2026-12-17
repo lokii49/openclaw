@@ -1,26 +1,98 @@
-// Gateway Protocol schema module defines OpenClaw chat payloads.
 import type { Static } from "typebox";
 import { Type } from "typebox";
+import {
+  SYSTEM_AGENT_PLUGIN_CAPABILITY_MAX_CHARS,
+  SYSTEM_AGENT_PLUGIN_CAPABILITY_MAX_ITEMS,
+  SYSTEM_AGENT_PLUGIN_ID_MAX_CHARS,
+  SYSTEM_AGENT_PLUGIN_NAME_MAX_CHARS,
+  SYSTEM_AGENT_SETTING_PATH_MAX_SEGMENTS,
+  SYSTEM_AGENT_SETTING_SEGMENT_MAX_CHARS,
+} from "../system-agent-context.js";
 import { closedObject } from "./closed-object.js";
 import { NonEmptyString } from "./primitives.js";
-import { WizardStartResultSchema } from "./wizard.js";
+import {
+  SetupInferenceActivationRecoverySchema,
+  SetupInferenceActivationRejectionSchema,
+  SetupInferenceFailureStatusSchema,
+} from "./setup-inference.js";
+import { withSince } from "./since.js";
+import { stringLiteralUnion } from "./string-literal-union.js";
+import { WizardAnswerSchema, WizardStartResultSchema, WizardStepSchema } from "./wizard.js";
 
-/**
- * OpenClaw chat lets clients (macOS app onboarding, future UIs) hold the
- * setup/repair conversation over the gateway. The gateway live-tests the
- * configured inference route before creating a session. Omitting `message`
- * returns the welcome/greeting for a verified fresh session without input.
- */
+export {
+  SystemAgentSetupAutoParamsSchema,
+  SystemAgentSetupAutoCandidateSchema,
+  SystemAgentSetupAutoResultSchema,
+  type SystemAgentSetupAutoParams,
+  type SystemAgentSetupAutoCandidate,
+  type SystemAgentSetupAutoResult,
+} from "./setup-inference.js";
+
+export const FirstRunWelcomeStartParamsSchema = closedObject({
+  sessionKey: NonEmptyString,
+});
+
+export const FirstRunWelcomeParamsSchema = closedObject({
+  localMacCards: Type.Optional(Type.Boolean()),
+});
+
+export const SystemAgentWizardCancelSchema = closedObject({
+  stepId: NonEmptyString,
+});
+
+const PluginCapabilityNamesSchema = Type.Optional(
+  Type.Array(Type.String({ minLength: 1, maxLength: SYSTEM_AGENT_PLUGIN_CAPABILITY_MAX_CHARS }), {
+    maxItems: SYSTEM_AGENT_PLUGIN_CAPABILITY_MAX_ITEMS,
+  }),
+);
+
 export const SystemAgentChatParamsSchema = closedObject({
   sessionId: NonEmptyString,
   message: Type.Optional(Type.String()),
-  /** Seeds a purpose-specific first greeting for a fresh conversation. */
-  welcomeVariant: Type.Optional(
-    Type.Union([Type.Literal("onboarding"), Type.Literal("new-agent")]),
-  ),
-  /** Drop any in-flight approval/wizard state and start the session over. */
+  wizardAnswer: Type.Optional(WizardAnswerSchema),
+  wizardCancel: Type.Optional(SystemAgentWizardCancelSchema),
+  welcomeVariant: Type.Optional(stringLiteralUnion(["onboarding", "new-agent"])),
   reset: Type.Optional(Type.Boolean()),
-  /** Host-only regular-agent delegation context. Never model-authored. */
+  context: Type.Optional(
+    closedObject({
+      page: Type.String({
+        minLength: 1,
+        maxLength: 64,
+        pattern: "^[A-Za-z0-9/_-]{1,64}$",
+      }),
+      plugin: Type.Optional(
+        closedObject({
+          id: Type.String({
+            minLength: 1,
+            maxLength: SYSTEM_AGENT_PLUGIN_ID_MAX_CHARS,
+            pattern: "^[A-Za-z0-9@][A-Za-z0-9@._/-]{0,127}$",
+          }),
+          name: Type.String({ minLength: 1, maxLength: SYSTEM_AGENT_PLUGIN_NAME_MAX_CHARS }),
+          installed: Type.Optional(Type.Boolean()),
+          declared: Type.Optional(
+            closedObject({
+              tools: PluginCapabilityNamesSchema,
+              providers: PluginCapabilityNamesSchema,
+              channels: PluginCapabilityNamesSchema,
+              contracts: PluginCapabilityNamesSchema,
+              skills: PluginCapabilityNamesSchema,
+              mcpServers: PluginCapabilityNamesSchema,
+              incomplete: Type.Optional(Type.Boolean()),
+            }),
+          ),
+          setting: Type.Optional(
+            closedObject({
+              path: Type.Array(
+                Type.String({ minLength: 1, maxLength: SYSTEM_AGENT_SETTING_SEGMENT_MAX_CHARS }),
+                { minItems: 1, maxItems: SYSTEM_AGENT_SETTING_PATH_MAX_SEGMENTS },
+              ),
+              label: Type.String({ minLength: 1, maxLength: SYSTEM_AGENT_PLUGIN_NAME_MAX_CHARS }),
+            }),
+          ),
+        }),
+      ),
+    }),
+  ),
   delegation: Type.Optional(
     closedObject({
       agentId: Type.Optional(NonEmptyString),
@@ -33,11 +105,6 @@ export const SystemAgentChatParamsSchema = closedObject({
   ),
 });
 
-/**
- * Structured choice attached to a chat reply. Card-capable clients render the
- * options and send back `reply` (default: `label`) as the next message; text
- * clients ignore this and use the reply prose, which always stands alone.
- */
 export const SystemAgentChatQuestionSchema = closedObject({
   id: NonEmptyString,
   header: NonEmptyString,
@@ -47,51 +114,58 @@ export const SystemAgentChatQuestionSchema = closedObject({
       label: NonEmptyString,
       description: Type.Optional(Type.String()),
       recommended: Type.Optional(Type.Boolean()),
-      /** Message text a client sends when this option is chosen; defaults to label. */
       reply: Type.Optional(NonEmptyString),
     }),
     { minItems: 2, maxItems: 4 },
   ),
-  /** Free-text answers are also accepted for this question. */
   isOther: Type.Optional(Type.Boolean()),
+  skipAction: Type.Optional(Type.Literal("exit")),
 });
 
-/** One OpenClaw reply; `action` tells clients about conversation handoffs. */
 export const SystemAgentChatResultSchema = closedObject({
   sessionId: NonEmptyString,
   reply: NonEmptyString,
-  /** The next reply is a hosted-wizard secret and clients must mask its input/echo. */
+  optionalWelcome: Type.Optional(Type.Boolean()),
   sensitive: Type.Optional(Type.Boolean()),
-  action: Type.Union([
-    Type.Literal("none"),
-    // The user asked to talk to their agent; clients should move to their
-    // normal agent chat surface.
-    Type.Literal("open-agent"),
-    Type.Literal("exit"),
-  ]),
-  /** Optional localized-draft intent for an `open-agent` handoff. */
+  wizardInputPending: Type.Optional(Type.Boolean()),
+  action: Type.Union([Type.Literal("none"), Type.Literal("open-agent"), Type.Literal("exit")]),
+  handoff: Type.Optional(closedObject({ kind: Type.Literal("model-accounts") })),
   agentDraft: Type.Optional(Type.Literal("hatch")),
-  /** Destination agent for a specific `open-agent` handoff. */
   agentId: Type.Optional(NonEmptyString),
   needsApproval: Type.Optional(Type.Boolean()),
   proposalId: Type.Optional(NonEmptyString),
   question: Type.Optional(SystemAgentChatQuestionSchema),
+  step: Type.Optional(WizardStepSchema),
 });
 
-export const SystemChangeKindSchema = Type.Union([
-  Type.Literal("operation"),
-  Type.Literal("config-write"),
-  Type.Literal("external-edit"),
+export const SystemAgentChatHistoryParamsSchema = closedObject({
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, default: 100 })),
+});
+
+export const SystemAgentChatHistoryTurnSchema = closedObject({
+  role: stringLiteralUnion(["user", "assistant"]),
+  text: Type.String(),
+  at: Type.Number(),
+});
+
+export const SystemAgentChatHistoryResultSchema = closedObject({
+  turns: Type.Array(SystemAgentChatHistoryTurnSchema),
+});
+
+export const SystemChangeKindSchema = stringLiteralUnion([
+  "operation",
+  "config-write",
+  "external-edit",
 ]);
 
-export const SystemChangeSourceSchema = Type.Union([
-  Type.Literal("system-agent"),
-  Type.Literal("doctor"),
-  Type.Literal("config-rpc"),
-  Type.Literal("cli"),
-  Type.Literal("plugin-install"),
-  Type.Literal("external"),
-  Type.Literal("unknown"),
+export const SystemChangeSourceSchema = stringLiteralUnion([
+  "system-agent",
+  "doctor",
+  "config-rpc",
+  "cli",
+  "plugin-install",
+  "external",
+  "unknown",
 ]);
 
 export const SystemChangeEntrySchema = closedObject({
@@ -115,17 +189,15 @@ export const SystemChangesListResultSchema = closedObject({
   nextCursor: Type.Optional(NonEmptyString),
 });
 
-/**
- * Structured first-run inference setup for GUI clients: detect reusable AI
- * access (CLI logins, env keys, existing config), then activate one choice.
- * Activation live-tests the candidate and persists it only on success, so a
- * client can walk the ladder candidate-by-candidate without ever leaving a
- * broken default model behind.
- */
-export const SystemAgentSetupDetectParamsSchema = closedObject({});
+export const SystemAgentSetupDetectParamsSchema = closedObject({
+  agentId: Type.Optional(NonEmptyString),
+});
 
 const ProviderAutoSetupInferenceKind = Type.TemplateLiteral("provider-auto:${string}", {
   pattern: "^provider-auto:.+$",
+});
+const SavedAuthSetupInferenceKind = Type.TemplateLiteral("saved-auth:${string}", {
+  pattern: "^saved-auth:.+$",
 });
 
 const SetupInferenceHttpsUrl = Type.String({
@@ -142,38 +214,24 @@ const SetupInferenceKind = Type.Union([
   Type.Literal("codex-cli"),
   Type.Literal("gemini-cli"),
   ProviderAutoSetupInferenceKind,
+  SavedAuthSetupInferenceKind,
 ]);
 
 const SetupInferenceStatus = Type.Union([
   Type.Literal("ok"),
-  Type.Literal("auth"),
-  Type.Literal("rate_limit"),
-  Type.Literal("billing"),
-  Type.Literal("timeout"),
-  Type.Literal("format"),
-  Type.Literal("unavailable"),
-  Type.Literal("unknown"),
-]);
-
-const SetupInferenceFailureStatus = Type.Union([
-  Type.Literal("auth"),
-  Type.Literal("rate_limit"),
-  Type.Literal("billing"),
-  Type.Literal("timeout"),
-  Type.Literal("format"),
-  Type.Literal("unavailable"),
-  Type.Literal("unknown"),
+  ...SetupInferenceFailureStatusSchema.anyOf,
 ]);
 
 export const SystemAgentSetupDetectResultSchema = closedObject({
   candidates: Type.Array(
     closedObject({
       kind: SetupInferenceKind,
+      brandId: Type.Optional(NonEmptyString),
       label: NonEmptyString,
       detail: Type.String(),
       modelRef: NonEmptyString,
+      modelTarget: Type.Optional(Type.Literal("utility")),
       recommended: Type.Boolean(),
-      /** true: verified; false: definitively logged out; absent: unknown. */
       credentials: Type.Optional(Type.Boolean()),
       icon: Type.Optional(SetupInferenceHttpsUrl),
       website: Type.Optional(SetupInferenceHttpsUrl),
@@ -183,35 +241,57 @@ export const SystemAgentSetupDetectResultSchema = closedObject({
     Type.Array(
       closedObject({
         id: NonEmptyString,
+        brandId: Type.Optional(NonEmptyString),
         label: NonEmptyString,
         detail: Type.String(),
         reason: NonEmptyString,
+        authOptionId: Type.Optional(NonEmptyString),
+        manualProviderId: Type.Optional(NonEmptyString),
+        icon: Type.Optional(SetupInferenceHttpsUrl),
+        website: Type.Optional(SetupInferenceHttpsUrl),
       }),
     ),
   ),
-  /** Text-inference key/token methods exposed by the Gateway provider registry. */
   manualProviders: Type.Array(
     closedObject({
-      /** Opaque provider-auth choice sent back during activation. */
       id: NonEmptyString,
+      modelTarget: Type.Optional(Type.Literal("utility")),
+      brandId: Type.Optional(NonEmptyString),
+      groupLabel: Type.Optional(NonEmptyString),
       label: NonEmptyString,
       hint: Type.Optional(Type.String()),
       icon: Type.Optional(SetupInferenceHttpsUrl),
       website: Type.Optional(SetupInferenceHttpsUrl),
     }),
   ),
-  /** Provider-owned browser and device-code login methods. */
   authOptions: Type.Optional(
     Type.Array(
       closedObject({
         id: NonEmptyString,
+        modelTarget: Type.Optional(Type.Literal("utility")),
+        brandId: Type.Optional(NonEmptyString),
         label: NonEmptyString,
+        actionLabel: Type.Optional(NonEmptyString),
         hint: Type.Optional(Type.String()),
         groupLabel: Type.Optional(Type.String()),
         icon: Type.Optional(SetupInferenceHttpsUrl),
         website: Type.Optional(SetupInferenceHttpsUrl),
-        kind: Type.Union([Type.Literal("oauth"), Type.Literal("device-code")]),
+        kind: stringLiteralUnion(["oauth", "device-code", "install", "custom"]),
         featured: Type.Boolean(),
+      }),
+    ),
+  ),
+  prepareOptions: Type.Optional(
+    Type.Array(
+      closedObject({
+        id: NonEmptyString,
+        modelTarget: Type.Optional(Type.Literal("utility")),
+        brandId: Type.Optional(NonEmptyString),
+        label: NonEmptyString,
+        hint: Type.Optional(Type.String()),
+        actionLabel: Type.Optional(NonEmptyString),
+        icon: Type.Optional(SetupInferenceHttpsUrl),
+        website: Type.Optional(SetupInferenceHttpsUrl),
       }),
     ),
   ),
@@ -219,6 +299,7 @@ export const SystemAgentSetupDetectResultSchema = closedObject({
     Type.Array(
       closedObject({
         id: NonEmptyString,
+        brandId: Type.Optional(NonEmptyString),
         label: NonEmptyString,
         hint: NonEmptyString,
         website: SetupInferenceHttpsUrl,
@@ -226,75 +307,101 @@ export const SystemAgentSetupDetectResultSchema = closedObject({
       }),
     ),
   ),
+  nativeSessionCatalogs: Type.Optional(
+    Type.Array(
+      closedObject({
+        pluginId: NonEmptyString,
+        label: NonEmptyString,
+        detail: Type.Optional(Type.String()),
+      }),
+    ),
+  ),
+  nativeSessionCatalogPreferenceRequired: Type.Optional(Type.Boolean()),
   workspace: NonEmptyString,
   codexAppServerDetected: Type.Optional(Type.Boolean()),
   configuredModel: Type.Optional(Type.String()),
+  setupModel: Type.Optional(Type.String()),
+  utilityModel: Type.Optional(Type.String()),
   setupComplete: Type.Boolean(),
 });
 
-/** Live verification of the Gateway's current default-agent inference route. */
-export const SystemAgentSetupVerifyParamsSchema = closedObject({});
+export const SystemAgentSetupVerifyParamsSchema = closedObject({
+  modelTarget: Type.Optional(Type.Union([Type.Literal("primary"), Type.Literal("utility")])),
+  agentId: Type.Optional(NonEmptyString),
+});
 
 export const SystemAgentSetupVerifyResultSchema = Type.Union([
   closedObject({
     ok: Type.Literal(true),
     modelRef: NonEmptyString,
+    modelTarget: Type.Optional(Type.Literal("utility")),
     latencyMs: Type.Number(),
   }),
   closedObject({
     ok: Type.Literal(false),
-    status: SetupInferenceFailureStatus,
+    status: SetupInferenceFailureStatusSchema,
     error: NonEmptyString,
   }),
 ]);
 
 export const SystemAgentSetupActivateParamsSchema = closedObject({
-  kind: Type.Union([
-    Type.Literal("existing-model"),
-    Type.Literal("openai-api-key"),
-    Type.Literal("anthropic-api-key"),
-    Type.Literal("claude-cli"),
-    Type.Literal("codex-cli"),
-    Type.Literal("gemini-cli"),
-    ProviderAutoSetupInferenceKind,
-    Type.Literal("api-key"),
-  ]),
-  /** Exact detected model for this route; prevents detect/activate drift. */
+  modelTarget: Type.Optional(Type.Literal("utility")),
+  agentId: Type.Optional(NonEmptyString),
+  kind: Type.Union([...SetupInferenceKind.anyOf, Type.Literal("api-key")]),
   modelRef: Type.Optional(NonEmptyString),
-  /** Manual step only: opaque provider-auth choice returned by detection. */
   authChoice: Type.Optional(Type.String()),
-  /** Manual step only: the pasted API key or token; masked by clients, never echoed. */
   apiKey: Type.Optional(Type.String()),
   workspace: Type.Optional(Type.String()),
+  nativeSessionCatalogsEnabled: Type.Optional(Type.Boolean()),
 });
+
+export const SystemAgentSetupActivateStartParamsSchema = closedObject({
+  ...SystemAgentSetupActivateParamsSchema.properties,
+  sessionId: NonEmptyString,
+});
+export const SystemAgentSetupActivateStartResultSchema = WizardStartResultSchema;
 
 export const SystemAgentSetupActivateResultSchema = closedObject({
   ok: Type.Boolean(),
-  /** Present on success: the model ref that answered the live test. */
   modelRef: Type.Optional(Type.String()),
+  modelTarget: Type.Optional(Type.Literal("utility")),
   latencyMs: Type.Optional(Type.Number()),
-  /** Human-readable setup summary lines (workspace, model, gateway). */
   lines: Type.Optional(Type.Array(Type.String())),
-  /** Present on failure: coarse bucket for client copy + docs links. */
+  gatewayRestartRequired: Type.Optional(Type.Literal(true)),
   status: Type.Optional(SetupInferenceStatus),
   error: Type.Optional(Type.String()),
+  disposition: Type.Optional(SetupInferenceActivationRejectionSchema.properties.disposition),
+  activationRecovery: Type.Optional(SetupInferenceActivationRecoverySchema),
 });
 
-/** Starts one provider-owned interactive login as a gateway wizard session. */
 export const SystemAgentSetupAuthStartParamsSchema = closedObject({
-  /** Client-generated so cancellation remains possible if the start reply is lost. */
+  expectedOwnerId: Type.Optional(withSince("2026.9.9", Type.String({ minLength: 1 }))),
+  modelTarget: Type.Optional(Type.Literal("utility")),
   sessionId: NonEmptyString,
+  agentId: Type.Optional(NonEmptyString),
   authChoice: NonEmptyString,
+  selectModel: Type.Optional(Type.Literal(true)),
   workspace: Type.Optional(Type.String()),
+  nativeSessionCatalogsEnabled: Type.Optional(Type.Boolean()),
 });
 
 export const SystemAgentSetupAuthStartResultSchema = WizardStartResultSchema;
 
-// Wire types derive directly from local schema consts so public d.ts graphs never
-// pull in the ProtocolSchemas registry.
+export const SystemAgentSetupRuntimeStartParamsSchema = closedObject({
+  sessionId: NonEmptyString,
+  agentId: NonEmptyString,
+  runtimeId: NonEmptyString,
+  configPatch: Type.Record(Type.String(), Type.Unknown()),
+});
+export const SystemAgentSetupRuntimeStartResultSchema = WizardStartResultSchema;
+
 export type SystemAgentChatParams = Static<typeof SystemAgentChatParamsSchema>;
+export type SystemAgentWizardCancel = Static<typeof SystemAgentWizardCancelSchema>;
 export type SystemAgentChatQuestion = Static<typeof SystemAgentChatQuestionSchema>;
 export type SystemAgentChatResult = Static<typeof SystemAgentChatResultSchema>;
+export type SystemAgentChatHistoryParams = Static<typeof SystemAgentChatHistoryParamsSchema>;
+export type SystemAgentChatHistoryTurn = Static<typeof SystemAgentChatHistoryTurnSchema>;
+export type SystemAgentChatHistoryResult = Static<typeof SystemAgentChatHistoryResultSchema>;
 export type SystemChangeEntry = Static<typeof SystemChangeEntrySchema>;
 export type SystemChangeKind = Static<typeof SystemChangeKindSchema>;
 export type SystemChangeSource = Static<typeof SystemChangeSourceSchema>;
@@ -308,3 +415,17 @@ export type SystemAgentSetupVerifyParams = Static<typeof SystemAgentSetupVerifyP
 export type SystemAgentSetupVerifyResult = Static<typeof SystemAgentSetupVerifyResultSchema>;
 export type SystemAgentSetupAuthStartParams = Static<typeof SystemAgentSetupAuthStartParamsSchema>;
 export type SystemAgentSetupAuthStartResult = Static<typeof SystemAgentSetupAuthStartResultSchema>;
+
+export type SystemAgentSetupActivateStartParams = Static<
+  typeof SystemAgentSetupActivateStartParamsSchema
+>;
+export type SystemAgentSetupActivateStartResult = Static<
+  typeof SystemAgentSetupActivateStartResultSchema
+>;
+
+export type SystemAgentSetupRuntimeStartParams = Static<
+  typeof SystemAgentSetupRuntimeStartParamsSchema
+>;
+export type SystemAgentSetupRuntimeStartResult = Static<
+  typeof SystemAgentSetupRuntimeStartResultSchema
+>;

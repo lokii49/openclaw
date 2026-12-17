@@ -1,379 +1,437 @@
-// Server-side operator display prefs (config ui.prefs) with a browser-local
-// mirror. The config value is canonical — agents change it through the
-// approval gate and other devices pick it up — while localStorage keeps
-// instant boot and stays authoritative when this client cannot write config
-// (viewer scope, offline). Sync policy: a server-side *change* wins over the
-// local mirror; an unchanged server value never reverts local edits, so a
-// failed push degrades to device-local behavior instead of flip-flopping.
-import { asNullableRecord as asRecord } from "@openclaw/normalization-core/record-coerce";
 import type { GatewayBrowserClient } from "../api/gateway.ts";
-import { normalizeSidebarEntries } from "../app-navigation.ts";
-import { isSupportedLocale } from "../i18n/index.ts";
+import type { ApplicationGatewaySnapshot } from "./gateway.ts";
+import { hasOperatorWriteAccess } from "./operator-access.ts";
 import {
-  loadSettings,
-  normalizeChatFollowUpModeOverride,
-  normalizeChatSendShortcut,
-  normalizeTextScale,
-  patchSettings,
-  TEXT_SCALE_STOPS,
-  type ChatFollowUpMode,
-  type ChatSendShortcut,
-  type TextScaleStop,
-  type UiSettings,
-} from "./settings.ts";
-import type { ThemeMode, ThemeName } from "./theme.ts";
+  mergePendingUiPrefs,
+  resetServerUiPrefIntent,
+  prefIntentMatches,
+  pendingUiPrefKeys,
+} from "./server-prefs-intent.ts";
+import {
+  rememberProfileAppearanceIdentity,
+  resetProfileAppearancePrefs,
+  resolveProfileAppearanceProfileId,
+  resolveProfilePreferenceScope,
+} from "./server-prefs-profile.ts";
+import {
+  isNavigationPref,
+  clearSidebarEntriesMetadata,
+  isProfilePref,
+  SYNCED_PREF_KEYS,
+  SYNCED_PREFS,
+  type ServerUiPrefs,
+  type SyncedPrefKey,
+} from "./server-prefs-state.ts";
+import {
+  PENDING_KEY,
+  parseStoredPrefs,
+  serializeStoredPrefs,
+  readRetainedLocalPrefs,
+  readStorage,
+  readStoredPrefs,
+  writeRetainedLocalPrefs,
+  writeStorage,
+} from "./server-prefs-storage.ts";
+import type {
+  ServerUiPrefsWriter,
+  ServerUiPrefsCommit,
+  ConfirmedPrefsFallback,
+} from "./server-prefs-sync-contract.ts";
+import type { UiSettings } from "./settings-contract.ts";
+import { loadSettings, patchSettings } from "./settings.ts";
 
-const THEMES: ReadonlySet<ThemeName> = new Set(["claw", "knot", "dash", "custom"]);
-const THEME_MODES: ReadonlySet<ThemeMode> = new Set(["light", "dark", "system"]);
-
-/**
- * One descriptor per synced pref — the single source of truth for what syncs
- * through config ui.prefs. Each key defines how to validate the server value,
- * read the normalized local value, and (optionally) whether a server value is
- * applicable on this device. `clearable` keys push an explicit JSON null when
- * unset locally so the merge patch removes them server-side.
- */
-type SyncedPrefSpec<T> = {
-  extract: (value: unknown) => T | undefined;
-  local: (settings: UiSettings) => T | undefined;
-  canApply?: (value: T, settings: UiSettings) => boolean;
-  clearable?: boolean;
+type ServerUiPrefsPushHooks = {
+  afterCommit?: (commit: ServerUiPrefsCommit) => void;
+  profileId?: string | null;
+  canWrite?: boolean;
+  profile?: Pick<ApplicationGatewaySnapshot, "selfUser" | "hello"> | null;
 };
+export type { ServerUiPrefProvenance } from "./server-prefs-state.ts";
 
-const prefSpec = <T>(specification: SyncedPrefSpec<T>) => specification;
-
-function prefValuesEqual(left: unknown, right: unknown): boolean {
-  if (Array.isArray(left) && Array.isArray(right)) {
-    return left.length === right.length && left.every((value, index) => value === right[index]);
-  }
-  return left === right;
+let preferenceWritesChanged: (() => void) | undefined;
+export function subscribeServerUiPrefWrites(listener: () => void): () => void {
+  preferenceWritesChanged = listener;
+  return () => {
+    preferenceWritesChanged = undefined;
+  };
 }
-
-const SYNCED_PREFS = {
-  theme: prefSpec<ThemeName>({
-    extract: (value) => (THEMES.has(value as ThemeName) ? (value as ThemeName) : undefined),
-    local: (settings) => settings.theme,
-    // A server "custom" theme is only honorable once this browser imported
-    // one; the imported palette itself is too large to live in config.
-    canApply: (value, settings) => value !== "custom" || Boolean(settings.customTheme),
-  }),
-  themeMode: prefSpec<ThemeMode>({
-    extract: (value) => (THEME_MODES.has(value as ThemeMode) ? (value as ThemeMode) : undefined),
-    local: (settings) => settings.themeMode,
-  }),
-  textScale: prefSpec<TextScaleStop>({
-    extract: (value) =>
-      TEXT_SCALE_STOPS.includes(value as TextScaleStop) ? normalizeTextScale(value) : undefined,
-    local: (settings) => normalizeTextScale(settings.textScale),
-  }),
-  locale: prefSpec<string>({
-    extract: (value) => (typeof value === "string" && isSupportedLocale(value) ? value : undefined),
-    local: (settings) => settings.locale,
-  }),
-  chatShowThinking: prefSpec<boolean>({
-    extract: (value) => (typeof value === "boolean" ? value : undefined),
-    local: (settings) => settings.chatShowThinking,
-  }),
-  chatShowToolCalls: prefSpec<boolean>({
-    extract: (value) => (typeof value === "boolean" ? value : undefined),
-    local: (settings) => settings.chatShowToolCalls,
-  }),
-  chatPersistCommentary: prefSpec<boolean>({
-    extract: (value) => (typeof value === "boolean" ? value : undefined),
-    local: (settings) => settings.chatPersistCommentary ?? false,
-  }),
-  chatSendShortcut: prefSpec<ChatSendShortcut>({
-    extract: (value) =>
-      value === "enter" || value === "modifier-enter"
-        ? normalizeChatSendShortcut(value)
-        : undefined,
-    local: (settings) => normalizeChatSendShortcut(settings.chatSendShortcut),
-  }),
-  chatFollowUpMode: prefSpec<ChatFollowUpMode>({
-    extract: (value) => normalizeChatFollowUpModeOverride(value),
-    local: (settings) => normalizeChatFollowUpModeOverride(settings.chatFollowUpMode),
-    // Unset means "use the server-configured queue mode"; clearing must
-    // propagate, so the push serializes an explicit null removal.
-    clearable: true,
-  }),
-  sidebarEntries: prefSpec<string[]>({
-    extract: (value) => normalizeSidebarEntries(value) ?? undefined,
-    local: (settings) => settings.sidebarEntries,
-  }),
-  sidebarLiveActivity: prefSpec<boolean>({
-    extract: (value) => (typeof value === "boolean" ? value : undefined),
-    local: (settings) => settings.sidebarLiveActivity !== false,
-  }),
-} as const;
-
-type SyncedPrefKey = keyof typeof SYNCED_PREFS;
-type SyncedPrefValue<K extends SyncedPrefKey> =
-  ReturnType<(typeof SYNCED_PREFS)[K]["extract"]> extends (infer T) | undefined ? T : never;
-
-type ServerUiPrefs = { [K in SyncedPrefKey]?: SyncedPrefValue<K> | null };
-
-const SYNCED_PREF_KEYS = Object.keys(SYNCED_PREFS) as SyncedPrefKey[];
-
-function extractServerUiPrefs(configObject: unknown): ServerUiPrefs {
-  const prefs = asRecord(asRecord(asRecord(configObject)?.ui)?.prefs);
-  if (!prefs) {
-    return {};
-  }
-  const result: ServerUiPrefs = {};
-  for (const key of SYNCED_PREF_KEYS) {
-    const value = SYNCED_PREFS[key].extract(prefs[key]);
-    if (value !== undefined) {
-      (result as Record<string, unknown>)[key] = value;
-    }
-  }
-  return result;
+function publishPreferenceWrites(): void {
+  preferenceWritesChanged?.();
 }
-
-/** Local-settings patch that would bring the mirror in line with the server. */
-function serverPrefsLocalPatch(
-  prefs: ServerUiPrefs,
-  settings: UiSettings,
-): Partial<UiSettings> | null {
-  const patch: Partial<UiSettings> = {};
+class ServerUiPrefsOutbox {
+  applyingServerPrefs = false;
+  pendingScope = "";
+  pendingPrefs: ServerUiPrefs | null = null;
+  pendingPersistedKeys = new Set<string>();
+  composeSidebar: ((pending: ServerUiPrefs | null, next: ServerUiPrefs) => void) | null = null;
+  pushWriter: ServerUiPrefsWriter | null = null;
+  pushScope = "";
+  pushClient: GatewayBrowserClient | null = null;
+  pushProfileId: string | null = null;
+  pushCanWrite = false;
+  pushAfterCommit: ((commit: ServerUiPrefsCommit) => void) | undefined;
+  pushDraining = false;
+  drainRequested = false;
+  pushEpoch = 0;
+  confirmedPrefsFallback: ConfirmedPrefsFallback | null = null;
+  lastReconciledScope: string | null = null;
+  lastReconciledConfigObject: unknown = null;
+  restoredProfileAppearance: { scope: string; keys: Set<SyncedPrefKey> } | null = null;
+  preferenceWriteFailures: Map<
+    string,
+    Map<SyncedPrefKey, { value: unknown; error: string; retained: boolean }>
+  > = new Map();
+  writePendingStorage = writePendingStorage;
+  recordPreferenceWriteFailures = recordPreferenceWriteFailures;
+  reconcilePersistedPendingPrefs = reconcilePersistedPendingPrefs;
+  cancelPendingKeys = cancelPendingKeys;
+  updateRetainedLocalKeys = updateRetainedLocalKeys;
+  publishPreferenceWrites = publishPreferenceWrites;
+  mergePendingIntoStorage = mergePendingIntoStorage;
+  startPendingDrain = startPendingDrain;
+  batchIsCurrent = batchIsCurrent;
+  applyServerPrefsPatch = applyServerPrefsPatch;
+}
+export const serverUiPrefsOutbox = new ServerUiPrefsOutbox();
+const sync = serverUiPrefsOutbox;
+function recordPreferenceWriteFailures(
+  scope: string,
+  values: ServerUiPrefs,
+  error: unknown,
+  retained = false,
+): void {
+  const failures = sync.preferenceWriteFailures.get(scope) ?? new Map();
   for (const key of SYNCED_PREF_KEYS) {
-    const specification = SYNCED_PREFS[key];
-    const serverValue = prefs[key];
-    if (serverValue === undefined) {
+    if (!Object.hasOwn(values, key)) {
       continue;
     }
-    // Null marks a server-side removal of a clearable key: drop the local
-    // override so this device falls back to the server-configured behavior.
-    if (serverValue === null) {
-      if (specification.clearable && specification.local(settings) !== undefined) {
-        (patch as Record<string, unknown>)[key] = undefined;
+    failures.set(key, {
+      value: values[key],
+      error: error instanceof Error ? error.message : String(error),
+      retained,
+    });
+  }
+  sync.preferenceWriteFailures.set(scope, failures);
+}
+function updateRetainedLocalKeys(
+  scope: string,
+  keys: readonly SyncedPrefKey[],
+  retained: boolean | "confirmed",
+): void {
+  const stored = readRetainedLocalPrefs(scope);
+  const settings = retained ? loadSettings() : null;
+  for (const key of keys) {
+    if (retained === true && settings) {
+      stored.set(key, { state: "pending", value: SYNCED_PREFS[key].local(settings) ?? null });
+    } else if (retained === "confirmed") {
+      const preference = stored.get(key);
+      if (preference) {
+        preference.state = "confirmed";
+        if (!Object.hasOwn(preference, "value") && settings) {
+          preference.value = SYNCED_PREFS[key].local(settings) ?? null;
+        }
       }
-      continue;
+    } else {
+      stored.delete(key);
     }
-    if (prefValuesEqual(serverValue, specification.local(settings))) {
-      continue;
+  }
+  writeRetainedLocalPrefs(scope, stored);
+  if (retained === true && scope === sync.lastReconciledScope) {
+    sync.lastReconciledConfigObject = null;
+  }
+}
+function adoptPendingScope(scope: string): void {
+  sync.composeSidebar = null;
+  sync.pendingScope = scope;
+  const stored = readStoredPrefs(PENDING_KEY, scope);
+  sync.pendingPrefs = stored.prefs;
+  sync.pendingPersistedKeys = new Set(
+    stored.available && stored.prefs ? pendingUiPrefKeys(stored.prefs) : [],
+  );
+}
+function writePendingStorage(prefs: ServerUiPrefs | null): void {
+  if (prefs && !prefs.sidebarEntries) {
+    clearSidebarEntriesMetadata(prefs);
+  }
+  const persisted = writeStorage(
+    PENDING_KEY,
+    sync.pendingScope,
+    prefs && Object.keys(prefs).length ? serializeStoredPrefs(prefs) : null,
+  );
+  if (persisted) {
+    sync.pendingPersistedKeys = new Set(
+      sync.pendingPrefs ? pendingUiPrefKeys(sync.pendingPrefs) : [],
+    );
+  } else {
+    sync.pendingPersistedKeys.clear();
+  }
+}
+function cancelPendingKeys(scope: string, keys: readonly SyncedPrefKey[]): void {
+  for (const key of keys) {
+    sync.preferenceWriteFailures.get(scope)?.delete(key);
+  }
+  if (scope === sync.pendingScope) {
+    reconcilePersistedPendingPrefs();
+  }
+  const active = scope === sync.pendingScope ? sync.pendingPrefs : null;
+  const remaining = {
+    ...parseStoredPrefs(readStorage(PENDING_KEY, scope)),
+    ...active,
+  };
+  for (const key of keys) {
+    delete remaining[key];
+  }
+  if (!remaining.sidebarEntries) {
+    clearSidebarEntriesMetadata(remaining);
+  }
+  const next = Object.keys(remaining).length ? remaining : null;
+  if (scope === sync.pendingScope) {
+    sync.pendingPrefs = next;
+    if (keys.includes("sidebarEntries")) {
+      sync.composeSidebar = null;
     }
+    writePendingStorage(next);
+    return;
+  }
+  writeStorage(PENDING_KEY, scope, next ? serializeStoredPrefs(next) : null);
+}
+function mergePendingIntoStorage(ackedBatch: ServerUiPrefs = {}): void {
+  const stored = parseStoredPrefs(readStorage(PENDING_KEY, sync.pendingScope)) ?? {};
+  for (const key of pendingUiPrefKeys(ackedBatch)) {
+    if (Object.hasOwn(ackedBatch, key) && prefIntentMatches(stored, ackedBatch, key)) {
+      delete stored[key];
+      if (key === "sidebarEntries") {
+        clearSidebarEntriesMetadata(stored);
+      }
+    }
+  }
+  const merged = { ...stored, ...sync.pendingPrefs };
+  writePendingStorage(Object.keys(merged).length ? merged : null);
+}
+function reconcilePersistedPendingPrefs(adoptKeys: readonly SyncedPrefKey[] = []): void {
+  const stored = readStoredPrefs(PENDING_KEY, sync.pendingScope);
+  if (!stored.available) {
+    return;
+  }
+  const current = stored.prefs ?? {};
+  const pending = sync.pendingPrefs ?? {};
+  for (const key of new Set([...SYNCED_PREF_KEYS, ...sync.pendingPersistedKeys])) {
     if (
-      specification.canApply &&
-      !(specification.canApply as (value: unknown, settings: UiSettings) => boolean)(
-        serverValue,
-        settings,
-      )
+      !sync.pendingPersistedKeys.has(key) &&
+      (Object.hasOwn(pending, key) || !adoptKeys.some((candidate) => candidate === key))
     ) {
       continue;
     }
-    (patch as Record<string, unknown>)[key] = serverValue;
-  }
-  return Object.keys(patch).length > 0 ? patch : null;
-}
-
-/** Synced-key delta between two local settings snapshots, for the push path. */
-export function changedServerUiPrefs(previous: UiSettings, next: UiSettings): ServerUiPrefs | null {
-  const prefs: ServerUiPrefs = {};
-  for (const key of SYNCED_PREF_KEYS) {
-    const specification = SYNCED_PREFS[key];
-    const previousValue = specification.local(previous);
-    const nextValue = specification.local(next);
-    if (prefValuesEqual(previousValue, nextValue)) {
+    if (key === "sidebarEntries" && !prefIntentMatches(pending, current, key)) {
+      sync.composeSidebar = null;
+    }
+    if (!Object.hasOwn(current, key)) {
+      delete pending[key];
+      sync.pendingPersistedKeys.delete(key);
       continue;
     }
-    if (nextValue === undefined) {
-      // JSON merge patch removes keys via explicit null.
-      if (specification.clearable) {
-        (prefs as Record<string, unknown>)[key] = null;
-      }
-      continue;
-    }
-    (prefs as Record<string, unknown>)[key] = nextValue;
-  }
-  return Object.keys(prefs).length > 0 ? prefs : null;
-}
-
-// Last server value this client reconciled against, persisted per gateway
-// scope. Applying only on a server *delta* keeps an unpushable local edit
-// (viewer scope) from being reverted by every later snapshot — including the
-// first snapshot after a reload or reconnect — carrying the same old value.
-const LAST_SEEN_STORAGE_KEY = "openclaw.control.serverPrefs.v1";
-
-let lastSeenScope = "";
-let lastSeenServerPrefsKey: string | null = null;
-// Config hashes our patches replaced. A snapshot still carrying one of these
-// hashes was fetched before the patch landed; applying it would revert the
-// pushed value as if the server had changed it back. CAS guarantees the
-// replaced config had exactly the base hash, so this check is precise.
-const staleConfigHashes = new Set<string>();
-const STALE_CONFIG_HASH_LIMIT = 8;
-let applyingServerPrefs = false;
-
-function loadLastSeenKey(scope: string): string | null {
-  if (scope !== lastSeenScope) {
-    lastSeenScope = scope;
-    try {
-      lastSeenServerPrefsKey = globalThis.localStorage?.getItem(
-        `${LAST_SEEN_STORAGE_KEY}:${scope}`,
-      );
-    } catch {
-      lastSeenServerPrefsKey = null;
+    Object.assign(pending, { [key]: current[key] });
+    sync.pendingPersistedKeys.add(key);
+    if (key === "sidebarEntries") {
+      pending.sidebarEntriesBase = current.sidebarEntriesBase;
+      pending.sidebarEntriesOrder = current.sidebarEntriesOrder;
     }
   }
-  return lastSeenServerPrefsKey;
-}
-
-function storeLastSeenKey(scope: string, key: string) {
-  lastSeenScope = scope;
-  lastSeenServerPrefsKey = key;
-  try {
-    globalThis.localStorage?.setItem(`${LAST_SEEN_STORAGE_KEY}:${scope}`, key);
-  } catch {
-    // Quota/security failures degrade to in-memory tracking for this session.
+  if (!pending.sidebarEntries) {
+    clearSidebarEntriesMetadata(pending);
   }
+  sync.pendingPrefs = Object.keys(pending).length ? pending : null;
 }
-
+function batchIsCurrent(batch: ServerUiPrefs): boolean {
+  const current = sync.pendingPrefs;
+  return Boolean(
+    current &&
+    pendingUiPrefKeys(batch).every(
+      (key) =>
+        !Object.hasOwn(batch, key) ||
+        (Object.hasOwn(current, key) && prefIntentMatches(current, batch, key)),
+    ),
+  );
+}
 export function resetServerUiPrefsSync() {
-  lastSeenScope = "";
-  lastSeenServerPrefsKey = null;
-  staleConfigHashes.clear();
-  applyingServerPrefs = false;
-  queuedClient = null;
-  queuedPrefs = null;
-  pushDraining = false;
-}
-
-export function applyServerUiPrefs(
-  configObject: unknown,
-  hooks: {
-    scope?: string;
-    snapshotHash?: string;
-    onApplied: (patch: Partial<UiSettings>) => void;
-  },
-): boolean {
-  if (hooks.snapshotHash) {
-    if (staleConfigHashes.has(hooks.snapshotHash)) {
-      return false;
-    }
-    // Post-patch state observed: retire the stale marks. Hashes identify
-    // content, not age — if the pre-patch hash reappears later, another
-    // writer genuinely restored that config and it is authoritative again.
-    staleConfigHashes.clear();
-  }
-  const scope = hooks.scope ?? "";
-  const prefs = extractServerUiPrefs(configObject);
-  const key = JSON.stringify(prefs);
-  const lastSeenRaw = loadLastSeenKey(scope);
-  if (key === lastSeenRaw) {
-    return false;
-  }
-  // Apply per field: only keys whose *server* value changed since last seen.
-  // Reapplying unchanged fields would revert unpushable local edits on other
-  // keys whenever any one server field moves.
-  let lastSeen: ServerUiPrefs;
-  try {
-    lastSeen = lastSeenRaw ? (JSON.parse(lastSeenRaw) as ServerUiPrefs) : {};
-  } catch {
-    lastSeen = {};
-  }
-  const changed: ServerUiPrefs = {};
-  for (const prefKey of Object.keys(prefs) as Array<keyof ServerUiPrefs>) {
-    if (lastSeenRaw === null || prefs[prefKey] !== lastSeen[prefKey]) {
-      (changed as Record<string, unknown>)[prefKey] = prefs[prefKey];
-    }
-  }
-  // A clearable key that disappeared from the server was removed by another
-  // writer; surface the removal as an explicit null so the local override
-  // clears too (non-clearable keys keep their device-local value).
-  for (const prefKey of Object.keys(lastSeen) as Array<keyof ServerUiPrefs>) {
-    if (!(prefKey in prefs) && SYNCED_PREFS[prefKey]?.clearable) {
-      (changed as Record<string, unknown>)[prefKey] = null;
-    }
-  }
-  storeLastSeenKey(scope, key);
-  const patch = serverPrefsLocalPatch(changed, loadSettings());
-  if (!patch) {
-    return false;
-  }
-  applyingServerPrefs = true;
-  try {
-    patchSettings(patch);
-  } finally {
-    applyingServerPrefs = false;
-  }
-  hooks.onApplied(patch);
-  return true;
+  sync.applyingServerPrefs = sync.pushDraining = sync.drainRequested = false;
+  sync.pendingScope = "";
+  sync.pendingPrefs = sync.pushWriter = null;
+  sync.composeSidebar = null;
+  sync.pendingPersistedKeys.clear();
+  sync.pushScope = "";
+  sync.pushClient = null;
+  sync.pushProfileId = null;
+  sync.pushCanWrite = false;
+  sync.confirmedPrefsFallback = null;
+  sync.lastReconciledScope = null;
+  sync.lastReconciledConfigObject = null;
+  sync.restoredProfileAppearance = null;
+  resetProfileAppearancePrefs();
+  resetServerUiPrefIntent();
+  sync.preferenceWriteFailures.clear();
+  sync.pushEpoch += 1;
+  publishPreferenceWrites();
 }
 
 export function isApplyingServerUiPrefs(): boolean {
-  return applyingServerPrefs;
+  return sync.applyingServerPrefs;
 }
-
-// Pending deltas coalesce into one object and drain serially, so rapid
-// changes cannot race each other's CAS hash and silently drop an update. The
-// queue is bound to one gateway client; switching gateways drops undelivered
-// deltas for the old one (they stay device-local, per the sync contract).
-let queuedClient: GatewayBrowserClient | null = null;
-let queuedPrefs: ServerUiPrefs | null = null;
-let pushDraining = false;
-
-async function drainPrefsQueue(client: GatewayBrowserClient): Promise<void> {
-  while (queuedPrefs) {
-    // The awaits below can outlive a gateway switch; a superseded drain stops
-    // instead of writing one gateway's prefs to another.
-    if (queuedClient !== client) {
-      return;
-    }
-    const prefs = queuedPrefs;
-    queuedPrefs = null;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const snapshot = (await client.request("config.get", {})) as { hash?: string } | null;
-      const baseHash = snapshot?.hash;
-      if (!baseHash || queuedClient !== client) {
-        return;
-      }
-      try {
-        await client.request("config.patch", {
-          baseHash,
-          raw: JSON.stringify({ ui: { prefs } }),
-          note: "control-ui prefs sync",
-        });
-        staleConfigHashes.add(baseHash);
-        if (staleConfigHashes.size > STALE_CONFIG_HASH_LIMIT) {
-          const oldest = staleConfigHashes.values().next().value;
-          if (oldest !== undefined) {
-            staleConfigHashes.delete(oldest);
-          }
-        }
-        break;
-      } catch (error) {
-        if (attempt === 0 && String(error).toLowerCase().includes("hash")) {
-          continue;
-        }
-        return;
-      }
-    }
+function adoptPushWriter(writer: ServerUiPrefsWriter, hooks: ServerUiPrefsPushHooks): void {
+  const gatewayScope = writer.state.client?.gatewayUrl ?? "";
+  const profileId =
+    hooks.profileId ??
+    hooks.profile?.selfUser?.id ??
+    (writer.state.connected ? null : resolveProfileAppearanceProfileId(gatewayScope));
+  if (profileId) {
+    rememberProfileAppearanceIdentity(gatewayScope, profileId);
+  } else if (writer.state.connected) {
+    resetProfileAppearancePrefs();
   }
-}
-
-/**
- * Best-effort write-through of a local pref change to config ui.prefs.
- * Silent on failure by design: clients without operator.admin (or offline)
- * keep the change device-local.
- */
-export function pushServerUiPrefs(client: GatewayBrowserClient, prefs: ServerUiPrefs): void {
-  if (queuedClient !== client) {
-    // New gateway: abandon the old queue (its drain loop sees the client
-    // change and stops) instead of writing one gateway's prefs to another.
-    queuedClient = client;
-    queuedPrefs = null;
-    pushDraining = false;
-  }
-  queuedPrefs = { ...queuedPrefs, ...prefs };
-  if (pushDraining) {
+  const scope = resolveProfilePreferenceScope(gatewayScope, profileId);
+  sync.pushCanWrite = hooks.canWrite ?? hasOperatorWriteAccess(hooks.profile?.hello?.auth ?? null);
+  if (
+    sync.pushWriter === writer &&
+    sync.pushScope === scope &&
+    sync.pushProfileId === profileId &&
+    sync.pushClient === writer.state.client
+  ) {
     return;
   }
-  pushDraining = true;
-  void drainPrefsQueue(client)
-    .catch(() => undefined)
+  reconcilePersistedPendingPrefs();
+  const unscopedPending =
+    sync.pendingScope === ""
+      ? {
+          ...parseStoredPrefs(readStorage(PENDING_KEY, "")),
+          ...sync.pendingPrefs,
+        }
+      : null;
+  sync.pushEpoch += 1;
+  sync.pushWriter = writer;
+  sync.pushClient = writer.state.client;
+  sync.pushScope = scope;
+  sync.pushProfileId = profileId;
+  sync.pushDraining = false;
+  adoptPendingScope(scope);
+  if (scope && unscopedPending && Object.keys(unscopedPending).length) {
+    const transferable = Object.fromEntries(
+      Object.entries(unscopedPending).filter(
+        ([key]) =>
+          !isNavigationPref(key) && key !== "sidebarEntriesBase" && key !== "sidebarEntriesOrder",
+      ),
+    );
+    const merged = { ...sync.pendingPrefs, ...transferable };
+    sync.pendingPrefs = Object.keys(merged).length ? merged : null;
+    mergePendingIntoStorage();
+    writeStorage(PENDING_KEY, "", null);
+  }
+}
+function startPendingDrain(writer: ServerUiPrefsWriter): void {
+  if (!writer.state.connected) {
+    return;
+  }
+  if (sync.pushDraining) {
+    sync.drainRequested = true;
+    return;
+  }
+  if (!sync.pendingPrefs) {
+    return;
+  }
+  if (
+    writer.canPatch === false &&
+    !(sync.pushProfileId && sync.pushCanWrite && Object.keys(sync.pendingPrefs).some(isProfilePref))
+  ) {
+    return;
+  }
+  sync.pushDraining = true;
+  const epoch = sync.pushEpoch;
+  void import("./server-prefs-drain.ts")
+    .then(({ drainPendingPrefs }) => drainPendingPrefs(sync, writer, epoch))
+    .catch((error: unknown) => {
+      if (sync.pushWriter !== writer || sync.pushEpoch !== epoch || !sync.pendingPrefs) {
+        return;
+      }
+      recordPreferenceWriteFailures(sync.pendingScope, sync.pendingPrefs, error);
+      publishPreferenceWrites();
+    })
     .finally(() => {
-      if (queuedClient === client) {
-        pushDraining = false;
+      if (sync.pushWriter === writer && sync.pushEpoch === epoch) {
+        sync.pushDraining = false;
+        if (sync.drainRequested) {
+          sync.drainRequested = false;
+          startPendingDrain(writer);
+        }
       }
     });
+}
+export function pushServerUiPrefs(
+  writer: ServerUiPrefsWriter,
+  prefs: ServerUiPrefs,
+  hooks: ServerUiPrefsPushHooks = {},
+): void {
+  adoptPushWriter(writer, hooks);
+  sync.pushAfterCommit = hooks.afterCommit;
+  const keys = SYNCED_PREF_KEYS.filter((key) => Object.hasOwn(prefs, key));
+  for (const key of keys) {
+    sync.preferenceWriteFailures.get(sync.pendingScope)?.delete(key);
+  }
+  const blockedKeys = writer.state.connected
+    ? keys.filter((key) => {
+        if (SYNCED_PREFS[key].configSync === false && !sync.pushProfileId) {
+          return true;
+        }
+        if (sync.pushProfileId && isProfilePref(key)) {
+          return !sync.pushCanWrite || (key === "theme" && prefs.theme === "custom");
+        }
+        return writer.canPatch === false;
+      })
+    : [];
+  if (blockedKeys.length) {
+    cancelPendingKeys(sync.pendingScope, blockedKeys);
+    updateRetainedLocalKeys(sync.pendingScope, blockedKeys, true);
+    publishPreferenceWrites();
+    hooks.afterCommit?.({ needsRefresh: false, retainedLocal: true });
+    if (blockedKeys.length === keys.length) {
+      return;
+    }
+  }
+  updateRetainedLocalKeys(
+    sync.pendingScope,
+    keys.filter((key) => !blockedKeys.includes(key)),
+    false,
+  );
+  const writablePrefs = blockedKeys.length
+    ? Object.fromEntries(
+        Object.entries(prefs).filter(
+          ([key]) => !blockedKeys.some((blockedKey) => blockedKey === key),
+        ),
+      )
+    : prefs;
+  reconcilePersistedPendingPrefs(keys);
+  sync.composeSidebar?.(sync.pendingPrefs, writablePrefs);
+  sync.pendingPrefs = mergePendingUiPrefs(sync.pendingPrefs, writablePrefs);
+  mergePendingIntoStorage();
+  publishPreferenceWrites();
+  startPendingDrain(writer);
+}
+export function flushServerUiPrefs(
+  writer: ServerUiPrefsWriter,
+  hooks: ServerUiPrefsPushHooks = {},
+): void {
+  adoptPushWriter(writer, hooks);
+  reconcilePersistedPendingPrefs(SYNCED_PREF_KEYS);
+  sync.pushEpoch += 1;
+  sync.pushDraining = sync.drainRequested = false;
+  sync.composeSidebar = null;
+  sync.pushAfterCommit = hooks.afterCommit;
+  startPendingDrain(writer);
+}
+
+function applyServerPrefsPatch(patch: Partial<UiSettings>): void {
+  sync.applyingServerPrefs = true;
+  try {
+    patchSettings(patch);
+  } finally {
+    sync.applyingServerPrefs = false;
+  }
 }

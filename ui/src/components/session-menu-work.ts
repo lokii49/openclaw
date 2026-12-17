@@ -1,70 +1,17 @@
 import type { WorktreeRecord } from "../../../packages/gateway-protocol/src/index.js";
-import type {
-  ControlUiSessionPullRequest,
-  ControlUiSessionPullRequests,
-} from "../../../src/gateway/control-ui-contract.js";
+import type { GatewayBrowserClient } from "../api/gateway.ts";
+import { isNativeLocalGateway } from "../app/native-editor-locality.runtime.ts";
+import type { SidebarRecentSession } from "./app-sidebar-session-types.ts";
+import type { SessionMenuWork } from "./session-menu-solid.tsx";
+import type { SidebarMenusOwner } from "./sidebar-menus-types.ts";
 
-// Shared by the app sidebar and the Sessions page: both hosts resolve the
-// same worktree-session extras (PR link, checkout path) when opening the
-// session context menu, after the menu is already visible.
-type SessionMenuWorkClient = {
-  request: <T>(method: string, params?: unknown) => Promise<T>;
-};
-
-type SessionMenuWorkParams = {
-  client: SessionMenuWorkClient;
-  /** controlUi.sessionPullRequests is optional gateway surface; skip when absent. */
-  pullRequestsAvailable: boolean;
-  sessionKey: string;
-  agentId?: string;
+export async function fetchSessionMenuWork(params: {
+  client: Pick<GatewayBrowserClient, "request">;
   worktreeId?: string;
-};
-
-type SessionMenuWorkResult = {
-  pullRequestUrl: string | null;
-  worktreePath: string | null;
-};
-
-// Menu offers a single Open PR action; prefer the PR a maintainer most
-// likely wants: active first, merged history next, closed last.
-const PR_STATE_ORDER: ReadonlyArray<ControlUiSessionPullRequest["state"]> = [
-  "open",
-  "draft",
-  "merged",
-  "closed",
-];
-
-function pickSessionMenuPullRequestUrl(
-  pullRequests: readonly ControlUiSessionPullRequest[],
-): string | null {
-  for (const state of PR_STATE_ORDER) {
-    const match = pullRequests.find((pullRequest) => pullRequest.state === state);
-    if (match) {
-      return match.url;
-    }
-  }
-  return null;
-}
-
-async function loadPullRequestUrl(params: SessionMenuWorkParams): Promise<string | null> {
-  if (!params.pullRequestsAvailable) {
-    return null;
-  }
-  try {
-    const result = await params.client.request<ControlUiSessionPullRequests>(
-      "controlUi.sessionPullRequests",
-      { sessionKey: params.sessionKey, ...(params.agentId ? { agentId: params.agentId } : {}) },
-    );
-    return pickSessionMenuPullRequestUrl(result.pullRequests);
-  } catch {
-    // Optional affordance: a GitHub or gateway hiccup just leaves Open PR disabled.
-    return null;
-  }
-}
-
-async function loadWorktreePath(params: SessionMenuWorkParams): Promise<string | null> {
+  execNode?: string;
+}): Promise<SessionMenuWork | null> {
   const worktreeId = params.worktreeId;
-  if (!worktreeId) {
+  if (!worktreeId || params.execNode || !isNativeLocalGateway()) {
     return null;
   }
   try {
@@ -75,18 +22,56 @@ async function loadWorktreePath(params: SessionMenuWorkParams): Promise<string |
     const record = result.worktrees.find(
       (candidate) => candidate.id === worktreeId && candidate.removedAt === undefined,
     );
-    return record?.path ?? null;
+    return record ? { worktreePath: record.path } : null;
   } catch {
     return null;
   }
 }
 
-export async function fetchSessionMenuWork(
-  params: SessionMenuWorkParams,
-): Promise<SessionMenuWorkResult> {
-  const [pullRequestUrl, worktreePath] = await Promise.all([
-    loadPullRequestUrl(params),
-    loadWorktreePath(params),
-  ]);
-  return { pullRequestUrl, worktreePath };
+export function createSessionMenuWork(
+  host: SidebarMenusOwner,
+  setWork: (work: SessionMenuWork | null) => void,
+) {
+  let stopSessionMenuGateway: (() => void) | undefined;
+  let sessionMenuWorkVersion = 0;
+
+  function releaseSessionMenuWork() {
+    sessionMenuWorkVersion += 1;
+    stopSessionMenuGateway?.();
+    stopSessionMenuGateway = undefined;
+  }
+
+  function loadSessionMenuWork(session: SidebarRecentSession) {
+    releaseSessionMenuWork();
+    const version = sessionMenuWorkVersion;
+    setWork(null);
+    const context = host.sessionDataContext;
+    if (!session.worktreeId || !context || session.execNode) {
+      return;
+    }
+    const snapshot = context.gateway.snapshot;
+    const client = snapshot.phase === "connected" ? snapshot.client : null;
+    stopSessionMenuGateway = context.gateway.subscribe((next) => {
+      if (next.phase === "connected" && next.client !== client) {
+        loadSessionMenuWork(session);
+      }
+    });
+    if (!client) {
+      return;
+    }
+    void fetchSessionMenuWork({
+      client,
+      worktreeId: session.worktreeId,
+    }).then((work) => {
+      if (
+        version === sessionMenuWorkVersion &&
+        host.sessionDataContext?.gateway === context.gateway &&
+        context.gateway.snapshot.client === client
+      ) {
+        setWork(work);
+      }
+    });
+  }
+
+  return { load: loadSessionMenuWork, release: releaseSessionMenuWork };
 }

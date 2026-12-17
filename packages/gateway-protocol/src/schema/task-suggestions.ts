@@ -1,17 +1,25 @@
-// Gateway Protocol schema module defines ephemeral follow-up task suggestions.
 import type { Static } from "typebox";
 import { Type } from "typebox";
 import { closedObject } from "./closed-object.js";
+import { stringLiteralUnion } from "./string-literal-union.js";
 
 const TaskIdSchema = Type.String({ minLength: 1, maxLength: 128 });
-const TaskTitleSchema = Type.String({ minLength: 1, maxLength: 60 });
-const TaskPromptSchema = Type.String({ minLength: 1, maxLength: 32_768 });
-const TaskTldrSchema = Type.String({ minLength: 1, maxLength: 1_024 });
+const TaskTitleSchema = Type.String({ minLength: 1, maxLength: 60, pattern: "\\S" });
+const TaskPromptSchema = Type.String({ minLength: 1, maxLength: 32_768, pattern: "\\S" });
+const TaskTldrSchema = Type.String({ minLength: 1, maxLength: 1_024, pattern: "\\S" });
 const TaskCwdSchema = Type.String({ minLength: 1, maxLength: 4_096 });
 const TaskSessionKeySchema = Type.String({ minLength: 1, maxLength: 512 });
 const TaskAgentIdSchema = Type.String({ minLength: 1, maxLength: 128 });
+const TaskSuggestionAcceptanceModeSchema = Type.Enum(
+  {
+    WORKTREE: "worktree",
+    LOCAL: "local",
+    CLOUD: "cloud",
+    SESSION: "session",
+  } as const,
+  { type: "string" },
+);
 
-/** One model-proposed follow-up task waiting for operator action. */
 export const TaskSuggestionSchema = closedObject({
   id: TaskIdSchema,
   title: TaskTitleSchema,
@@ -23,7 +31,6 @@ export const TaskSuggestionSchema = closedObject({
   createdAt: Type.Integer({ minimum: 0 }),
 });
 
-/** Lists pending suggestions, optionally narrowed to one source session. */
 export const TaskSuggestionsListParamsSchema = closedObject({
   sessionKey: Type.Optional(TaskSessionKeySchema),
   agentId: Type.Optional(TaskAgentIdSchema),
@@ -33,7 +40,6 @@ export const TaskSuggestionsListResultSchema = closedObject({
   suggestions: Type.Array(TaskSuggestionSchema),
 });
 
-/** Creates a pending suggestion without starting any work. */
 export const TaskSuggestionsCreateParamsSchema = closedObject({
   title: TaskTitleSchema,
   prompt: TaskPromptSchema,
@@ -48,21 +54,24 @@ export const TaskSuggestionsCreateResultSchema = closedObject({
   suggestion: TaskSuggestionSchema,
 });
 
-export const TaskSuggestionResolutionSchema = Type.Union([
-  Type.Literal("dismissed"),
-  Type.Literal("accepted"),
-  Type.Literal("expired"),
+export const TaskSuggestionResolutionSchema = stringLiteralUnion([
+  "dismissed",
+  "accepted",
+  "expired",
 ]);
 
-/** Atomically claims a pending suggestion and starts its server-owned worktree session. */
-export const TaskSuggestionsAcceptParamsSchema = closedObject({ taskId: TaskIdSchema });
+export const TaskSuggestionsAcceptParamsSchema = closedObject({
+  taskId: TaskIdSchema,
+  mode: Type.Optional(TaskSuggestionAcceptanceModeSchema),
+  cloudProfileId: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  cwd: Type.Optional(TaskCwdSchema),
+});
 
 export const TaskSuggestionsAcceptResultSchema = closedObject({
   taskId: TaskIdSchema,
   key: TaskSessionKeySchema,
 });
 
-/** Removes a pending suggestion without starting work. */
 export const TaskSuggestionsDismissParamsSchema = closedObject({
   taskId: TaskIdSchema,
   reason: Type.Optional(Type.String({ maxLength: 1_024 })),
@@ -73,7 +82,6 @@ export const TaskSuggestionsDismissResultSchema = closedObject({
   dismissed: Type.Boolean(),
 });
 
-/** Live update emitted when a pending suggestion is created or resolved. */
 export const TaskSuggestionEventSchema = Type.Union([
   closedObject({ action: Type.Literal("created"), suggestion: TaskSuggestionSchema }),
   closedObject({
@@ -83,8 +91,6 @@ export const TaskSuggestionEventSchema = Type.Union([
   }),
 ]);
 
-// Wire types derive directly from local schema consts so public d.ts graphs never
-// pull in the ProtocolSchemas registry.
 export type TaskSuggestion = Static<typeof TaskSuggestionSchema>;
 export type TaskSuggestionEvent = Static<typeof TaskSuggestionEventSchema>;
 export type TaskSuggestionResolution = Static<typeof TaskSuggestionResolutionSchema>;

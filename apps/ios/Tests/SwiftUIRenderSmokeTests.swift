@@ -16,32 +16,83 @@ struct SwiftUIRenderSmokeTests {
         return window
     }
 
-    @Test @MainActor func `settings pro tab builds A view hierarchy`() {
-        let appModel = NodeAppModel()
-        let gatewayController = GatewayConnectionController(appModel: appModel, startDiscovery: false)
-
-        let root = SettingsProTab()
-            .environment(AppAppearanceModel())
-            .environment(appModel)
-            .environment(appModel.voiceWake)
-            .environment(gatewayController)
-
-        _ = Self.host(root)
+    @Test @MainActor func `Talk microphone states render on compact screens with large text`() {
+        var windows: [UIWindow] = []
+        defer { windows.forEach { $0.isHidden = true } }
+        for muted in [false, true] {
+            for typeSize in [DynamicTypeSize.large, .accessibility2] {
+                let control = OpenClawChatTalkControl(
+                    isEnabled: true,
+                    isListening: false,
+                    isSpeaking: true,
+                    isGatewayConnected: true,
+                    statusText: "Speaking",
+                    providerLabel: "",
+                    isMicrophoneMuted: muted,
+                    toggleMicrophone: {},
+                    recentTranscript: ["A synthetic reply is still playing."],
+                    toggle: { _ in })
+                let root = ChatTalkActivityStrip(control: control)
+                    .environment(\.dynamicTypeSize, typeSize)
+                windows.append(Self.host(root, size: CGSize(width: 320, height: 240)))
+            }
+        }
     }
 
-    @Test @MainActor func `settings pro tab builds in light and dark mode`() {
+    @Test @MainActor func `settings hub fallback builds in light and dark mode`() {
+        var windows: [UIWindow] = []
+        defer { windows.forEach { $0.isHidden = true } }
+
         for scheme in [ColorScheme.light, ColorScheme.dark] {
             let appModel = NodeAppModel()
             let gatewayController = GatewayConnectionController(appModel: appModel, startDiscovery: false)
 
-            let root = SettingsProTab()
+            let root = SettingsHubScreen(navigationPath: .constant([]))
                 .environment(AppAppearanceModel())
                 .environment(appModel)
                 .environment(appModel.voiceWake)
                 .environment(gatewayController)
                 .preferredColorScheme(scheme)
 
-            _ = Self.host(root)
+            windows.append(Self.host(root))
+        }
+    }
+
+    @Test @MainActor func `Dashboard page without a Dashboard builds the Connection screen`() {
+        var windows: [UIWindow] = []
+        defer { windows.forEach { $0.isHidden = true } }
+
+        for scheme in [ColorScheme.light, ColorScheme.dark] {
+            let appModel = NodeAppModel()
+            let gatewayController = GatewayConnectionController(appModel: appModel, startDiscovery: false)
+
+            let root = DashboardPageScreen(path: "/workboard", title: "Workboard")
+                .environment(AppAppearanceModel())
+                .environment(appModel)
+                .environment(appModel.voiceWake)
+                .environment(gatewayController)
+                .preferredColorScheme(scheme)
+
+            windows.append(Self.host(root))
+        }
+    }
+
+    @Test @MainActor func `local device settings build across device widths and text sizes`() {
+        var windows: [UIWindow] = []
+        defer { windows.forEach { $0.isHidden = true } }
+        for width in [320.0, 768.0] {
+            for typeSize in [DynamicTypeSize.large, .accessibility2] {
+                let appModel = NodeAppModel(audioAdmissionInitiallyAllowed: false)
+                let controller = GatewayConnectionController(appModel: appModel, startDiscovery: false)
+                let root = NavigationStack {
+                    SettingsProTab(directRoute: .deviceSettings)
+                }
+                .environment(AppAppearanceModel())
+                .environment(appModel)
+                .environment(controller)
+                .environment(\.dynamicTypeSize, typeSize)
+                windows.append(Self.host(root, size: CGSize(width: width, height: 1024)))
+            }
         }
     }
 
@@ -51,39 +102,23 @@ struct SwiftUIRenderSmokeTests {
                 let appModel = NodeAppModel()
                 let gatewayController = GatewayConnectionController(appModel: appModel, startDiscovery: false)
 
-                let root = SettingsProTab(directRoute: .about)
-                    .environment(AppAppearanceModel())
-                    .environment(appModel)
-                    .environment(appModel.voiceWake)
-                    .environment(gatewayController)
-                    .environment(\.dynamicTypeSize, typeSize)
-                    .preferredColorScheme(scheme)
+                let root = NavigationStack {
+                    SettingsProTab(directRoute: .about)
+                }
+                .environment(AppAppearanceModel())
+                .environment(appModel)
+                .environment(appModel.voiceWake)
+                .environment(gatewayController)
+                .environment(\.dynamicTypeSize, typeSize)
+                .preferredColorScheme(scheme)
 
                 _ = Self.host(root, size: CGSize(width: 320, height: 852))
             }
         }
     }
 
-    @Test @MainActor func `settings Privacy destination builds across appearance and type size`() {
-        for scheme in [ColorScheme.light, ColorScheme.dark] {
-            for typeSize in [DynamicTypeSize.large, .accessibility2] {
-                let appModel = NodeAppModel()
-                let gatewayController = GatewayConnectionController(appModel: appModel, startDiscovery: false)
-
-                let root = SettingsProTab(directRoute: .privacy)
-                    .environment(AppAppearanceModel())
-                    .environment(appModel)
-                    .environment(appModel.voiceWake)
-                    .environment(gatewayController)
-                    .preferredColorScheme(scheme)
-                    .environment(\.dynamicTypeSize, typeSize)
-
-                _ = Self.host(root, size: CGSize(width: 393, height: 852))
-            }
-        }
-    }
-
-    @Test @MainActor func `settings Licenses destination builds in light and dark mode`() {
+    @Test @MainActor func `settings Licenses destination builds in light and dark mode`() throws {
+        let document = try #require(LicenseDocumentLoader.bundledDocuments().first)
         var windows: [UIWindow] = []
         defer { windows.forEach { $0.isHidden = true } }
 
@@ -91,46 +126,19 @@ struct SwiftUIRenderSmokeTests {
             let appModel = NodeAppModel()
             let gatewayController = GatewayConnectionController(appModel: appModel, startDiscovery: false)
 
-            let root = SettingsProTab(directRoute: .licenses)
-                .environment(AppAppearanceModel())
-                .environment(appModel)
-                .environment(appModel.voiceWake)
-                .environment(gatewayController)
-                .preferredColorScheme(scheme)
+            let root = NavigationStack {
+                SettingsProTab(directRoute: .licenses)
+            }
+            .environment(AppAppearanceModel())
+            .environment(appModel)
+            .environment(appModel.voiceWake)
+            .environment(gatewayController)
+            .preferredColorScheme(scheme)
 
             windows.append(Self.host(root, size: CGSize(width: 393, height: 852)))
-        }
-    }
-
-    @Test @MainActor func `settings pro tab appearance row builds for all preferences`() throws {
-        for preference in AppAppearancePreference.allCases {
-            let suiteName = "OpenClawTests.appearance.\(preference.rawValue).\(UUID().uuidString)"
-            let defaults = try #require(UserDefaults(suiteName: suiteName))
-            defer { defaults.removePersistentDomain(forName: suiteName) }
-            defaults.set(preference.rawValue, forKey: AppAppearancePreference.storageKey)
-
-            let appModel = NodeAppModel()
-            let gatewayController = GatewayConnectionController(appModel: appModel, startDiscovery: false)
-
-            let root = SettingsProTab()
-                .defaultAppStorage(defaults)
-                .environment(AppAppearanceModel(userDefaults: defaults))
-                .environment(appModel)
-                .environment(appModel.voiceWake)
-                .environment(gatewayController)
-
-            _ = Self.host(root)
-        }
-    }
-
-    @Test @MainActor func `hosted push relay disclosure builds A view hierarchy`() {
-        for typeSize in [DynamicTypeSize.large, .accessibility5] {
-            let root = HostedPushRelayDisclosureSheet(
-                message: "Enabling this sends delivery data through OpenClaw's hosted push relay.",
-                onContinue: {})
-                .environment(\.dynamicTypeSize, typeSize)
-
-            _ = Self.host(root, size: CGSize(width: 402, height: 450))
+            let detail = NavigationStack { LicenseDocumentDetailView(document: document) }
+                .preferredColorScheme(scheme)
+            windows.append(Self.host(detail, size: CGSize(width: 393, height: 852)))
         }
     }
 
@@ -141,7 +149,6 @@ struct SwiftUIRenderSmokeTests {
                     text: #"Inline math \(E = mc^2\) stays inside prose."#,
                     context: .assistant,
                     variant: .standard,
-                    font: OpenClawChatTypography.body,
                     textColor: OpenClawChatTheme.assistantText)
                 ChatMathBlockView(block: ChatMathBlock(
                     latex: #"\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}"#,
@@ -168,29 +175,160 @@ struct SwiftUIRenderSmokeTests {
         }
     }
 
-    @Test @MainActor func `markdown heading hierarchy builds with inline formatting and table`() {
-        let markdown = """
-        # First **strong** heading
-        ## Second [linked](https://example.com) heading
-        ### Third `code` heading
-        #### Fourth heading
-        ##### Fifth heading
-        ###### Sixth heading
+    @Test @MainActor func `sidebar approval keeps its own line and caps only its badge width`() {
+        func height(needsApproval: Bool, size: DynamicTypeSize, width: CGFloat) -> CGFloat {
+            let title = Text(verbatim: "Review the revised onboarding checklist before the release")
+                .font(OpenClawType.subheadMedium)
+                .lineLimit(1)
+                .modifier(RootSidebarApprovalLabel(isVisible: needsApproval))
+                .environment(\.dynamicTypeSize, size)
+            return UIHostingController(rootView: title).sizeThatFits(in: CGSize(width: width, height: 400)).height
+        }
+        for size in [DynamicTypeSize.accessibility1, .accessibility5] {
+            let wideHeight = height(needsApproval: true, size: size, width: 380)
+            #expect(wideHeight > height(needsApproval: false, size: size, width: 380))
+            #expect(height(needsApproval: true, size: size, width: 244) == wideHeight)
+        }
+        // A short title lets the full badge determine the ideal width of the stacked row.
+        func badgeWidth(at size: DynamicTypeSize) -> CGFloat {
+            let row = Text(verbatim: "A")
+                .modifier(RootSidebarApprovalLabel(isVisible: true))
+                .fixedSize()
+                .environment(\.dynamicTypeSize, size)
+            return UIHostingController(rootView: row).sizeThatFits(in: CGSize(width: 380, height: 400)).width
+        }
+        let maximumWidth = badgeWidth(at: .accessibility2)
+        #expect(maximumWidth > badgeWidth(at: .accessibility1))
+        #expect(maximumWidth <= 244)
+        #expect(badgeWidth(at: .accessibility3) == maximumWidth)
+        #expect(badgeWidth(at: .accessibility5) == maximumWidth)
+    }
 
-        | Surface | State |
-        | --- | --- |
-        | iOS | Native |
-        """
+    @Test @MainActor func `transcript skeleton sits on the default rows and grows with dynamic type`() {
+        func height(_ typeSize: DynamicTypeSize) -> CGFloat {
+            let controller = UIHostingController(
+                rootView: ChatTranscriptSkeleton().environment(\.dynamicTypeSize, typeSize))
+            return controller.sizeThatFits(in: CGSize(width: 370, height: CGFloat.greatestFiniteMagnitude)).height
+        }
+        // Bubble, three agent lines, bubble, two lines: the List rows at Large, 18 pt between authors.
+        #expect(abs(height(.large) - 254.7) < 0.5)
+        #expect(height(.accessibility2) > height(.large) + 100)
+    }
+
+    @Test @MainActor func `long user prompt disclosure builds across dynamic type sizes`() {
+        let text = Array(repeating: "A long user-authored prompt line.", count: 13).joined(separator: "\n")
+        let message = OpenClawChatMessage(
+            role: "user",
+            content: [OpenClawChatMessageContent(
+                type: "text",
+                text: text,
+                mimeType: nil,
+                fileName: nil,
+                content: nil)],
+            timestamp: nil)
+
         for typeSize in [DynamicTypeSize.large, .accessibility2] {
-            let root = ChatMarkdownRenderer(
-                text: markdown,
-                context: .assistant,
-                variant: .standard,
-                font: OpenClawChatTypography.body,
-                textColor: OpenClawChatTheme.assistantText)
+            let root = ChatMessageBubble(
+                message: message,
+                style: .standard,
+                markdownVariant: .standard,
+                displayOptions: [],
+                showsAssistantAvatar: true,
+                contextWindowTokens: nil,
+                userMessageExpanded: false,
+                onToggleUserMessageExpanded: {},
+                inlineWidgetScope: ChatInlineWidgetScope(
+                    modelID: ObjectIdentifier(Self.self),
+                    sessionTarget: OpenClawChatSessionTarget(sessionKey: "main", agentID: nil),
+                    sessionGeneration: 0),
+                mediaPlaybackAllowed: { true })
                 .environment(\.dynamicTypeSize, typeSize)
 
-            _ = Self.host(root, size: CGSize(width: 393, height: 700))
+            _ = Self.host(root, size: CGSize(width: 320, height: 420))
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [
+        (OpenClawChatMediaKind.image, nil, nil),
+        (.audio, nil, .transcode),
+        (.video, nil, .transcode),
+        (.audio, .native, .native),
+        (.video, .native, .native),
+        (.audio, .transcode, .transcode),
+        (.video, .transcode, .transcode),
+    ] as [(OpenClawChatMediaKind, OpenClawChatPlaybackMode?, OpenClawChatPlaybackMode?)])
+    @MainActor func `managed previews use their playback route and audio waits for a tap`(
+        input: (OpenClawChatMediaKind, OpenClawChatPlaybackMode?, OpenClawChatPlaybackMode?)) async
+    {
+        let (kind, playback, expectedPlayback) = input
+        let prefix = kind == .image ? "artifact_managed_image_" : "artifact_managed_media_"
+        let artifactId = prefix + "11111111-1111-4111-8111-111111111111"
+        let mimeType = switch kind {
+        case .audio: "audio/x-ms-wma"
+        case .video: "video/x-matroska"
+        default: "image/png"
+        }
+        let message = OpenClawChatMessage(
+            role: "assistant",
+            content: [OpenClawChatMessageContent(
+                type: kind.rawValue,
+                text: nil,
+                mimeType: mimeType,
+                fileName: nil,
+                artifactId: artifactId,
+                url: "/api/chat/media/outgoing/main/11111111-1111-4111-8111-111111111111/full",
+                alt: "Managed preview",
+                width: kind == .video ? 640 : nil,
+                height: kind == .video ? 360 : nil,
+                playback: playback,
+                content: nil)],
+            timestamp: 1)
+        let requests = AsyncStream<OpenClawChatPlaybackMode?>.makeStream()
+        defer { requests.continuation.finish() }
+        let root = ChatMessageBubble(
+            message: message,
+            style: .standard,
+            markdownVariant: .standard,
+            displayOptions: [],
+            showsAssistantAvatar: true,
+            contextWindowTokens: nil,
+            userMessageExpanded: false,
+            onToggleUserMessageExpanded: {},
+            inlineWidgetScope: ChatInlineWidgetScope(
+                modelID: ObjectIdentifier(Self.self),
+                sessionTarget: OpenClawChatSessionTarget(sessionKey: "main", agentID: nil),
+                sessionGeneration: 0),
+            mediaPlaybackAllowed: { true })
+            .environment(\.openClawChatGateway, ChatGatewayResources(
+                owner: ObjectIdentifier(Self.self),
+                isResolverReady: { true },
+                faviconContext: { nil },
+                loadFavicon: { _ in nil },
+                resolveWidgetResource: { _, _ in nil },
+                loadMedia: { requested, requestedKind, playback in
+                    #expect(requested == artifactId)
+                    #expect(requestedKind == kind)
+                    requests.continuation.yield(playback)
+                    guard kind == .image else { return nil }
+                    return OpenClawChatLoadedMedia.data(OpenClawChatMediaData(
+                        data: Data(base64Encoded:
+                            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8A" +
+                                "AusB9Y9Zl1sAAAAASUVORK5CYII=")!,
+                        mimeType: "image/png"))
+                }))
+        let window = Self.host(root, size: CGSize(width: 393, height: 420))
+        defer { window.isHidden = true }
+
+        var iterator = requests.stream.makeAsyncIterator()
+        if kind == .audio {
+            // An idle audio row must not download merely because it appeared in the transcript.
+            try? await Task.sleep(for: .milliseconds(150))
+            requests.continuation.finish()
+            let requestedPlayback = await iterator.next()
+            #expect(requestedPlayback == nil)
+        } else {
+            let requestedPlayback = await iterator.next()
+            #expect(requestedPlayback == .some(expectedPlayback))
         }
     }
 
@@ -206,14 +344,10 @@ struct SwiftUIRenderSmokeTests {
         """
 
         let root = ChatStreamingAssistantBubble(
-            text: text,
+            text: ChatStreamingAssistantText(sourceText: text, includesThinking: false),
             markdownVariant: .standard,
-            showsReasoning: false,
-            assistantName: "OpenClaw",
-            assistantAvatarText: "OC",
-            assistantAvatarTint: nil,
-            showsAssistantAvatar: true,
-            isClean: false)
+            showsAssistantAvatar: true)
+            .environment(\.openClawAssistantIdentity, ChatAssistantIdentity(name: "OpenClaw", avatarText: "OC"))
 
         _ = Self.host(root, size: CGSize(width: 393, height: 400))
     }
@@ -244,119 +378,19 @@ struct SwiftUIRenderSmokeTests {
                 message: message,
                 style: .standard,
                 markdownVariant: .standard,
-                userAccent: nil,
                 displayOptions: [],
-                assistantName: "OpenClaw",
-                assistantAvatarText: "OC",
-                assistantAvatarTint: nil,
                 showsAssistantAvatar: true,
-                isClean: false,
                 contextWindowTokens: 1_000_000,
-                inlineWidgetResolverReady: true,
-                inlineWidgetResourceResolver: { _, _ in nil })
+                userMessageExpanded: false,
+                onToggleUserMessageExpanded: {},
+                inlineWidgetScope: ChatInlineWidgetScope(
+                    modelID: ObjectIdentifier(Self.self),
+                    sessionTarget: OpenClawChatSessionTarget(sessionKey: "main", agentID: nil),
+                    sessionGeneration: 0),
+                mediaPlaybackAllowed: { true })
                 .environment(\.dynamicTypeSize, typeSize)
 
             _ = Self.host(root, size: CGSize(width: 320, height: 280))
-        }
-    }
-
-    @Test @MainActor func `root tabs builds device orientation shell matrix`() {
-        for scenario in Self.rootTabsShellScenarios() {
-            let appModel = NodeAppModel()
-            let gatewayController = GatewayConnectionController(appModel: appModel, startDiscovery: false)
-
-            let root = RootTabs()
-                .environment(AppAppearanceModel())
-                .environment(appModel)
-                .environment(appModel.voiceWake)
-                .environment(gatewayController)
-                .environment(\.rootTabsUserInterfaceIdiomOverride, scenario.idiom)
-                .environment(\.horizontalSizeClass, scenario.horizontalSizeClass)
-                .environment(\.verticalSizeClass, scenario.verticalSizeClass)
-
-            _ = Self.host(root, size: scenario.size)
-        }
-    }
-
-    @Test @MainActor func `gateway quick setup builds candidate and empty states`() {
-        let gateways: [GatewayDiscoveryModel.DiscoveredGateway?] = [
-            .previewGateway,
-            nil,
-        ]
-
-        for gateway in gateways {
-            let appModel = NodeAppModel()
-            let gatewayController = GatewayConnectionController(appModel: appModel, startDiscovery: false)
-            if let gateway {
-                gatewayController._test_setGateways([gateway])
-                appModel.gatewayStatusText = "Ready to pair"
-            }
-
-            let root = GatewayQuickSetupSheet()
-                .environment(appModel)
-                .environment(gatewayController)
-                .openClawSheetChrome()
-
-            _ = Self.host(root, size: CGSize(width: 393, height: 520))
-        }
-    }
-
-    @Test @MainActor func `onboarding activation screens build across appearance and type size`() {
-        let screens: [AnyView] = [
-            AnyView(OnboardingIntroStep(onContinue: {})),
-            AnyView(OnboardingPermissionsStep(onContinue: {})),
-            AnyView(OnboardingWelcomeStep(
-                statusLine: "",
-                isConnecting: false,
-                onScanQRCode: {},
-                onManualSetup: {})),
-            AnyView(OnboardingSuccessStep(
-                gatewayName: "OpenClaw Gateway",
-                gatewayAddress: "openclaw.local",
-                onGetStarted: {})),
-            AnyView(NavigationStack {
-                Form {
-                    Section("Connection Mode") {
-                        OnboardingModeRow(
-                            title: "Home Network",
-                            subtitle: "LAN or Tailscale host",
-                            symbol: "house.and.flag",
-                            selected: true,
-                            action: {})
-                        OnboardingModeRow(
-                            title: "Remote Domain",
-                            subtitle: "VPS with domain",
-                            symbol: "globe",
-                            selected: false,
-                            action: {})
-                    }
-                }
-                .scrollContentBackground(.hidden)
-                .background(OpenClawBrand.activationCanvas)
-            }),
-        ]
-
-        for scheme in [ColorScheme.light, ColorScheme.dark] {
-            for screen in screens {
-                let root = screen
-                    .preferredColorScheme(scheme)
-                    .environment(\.dynamicTypeSize, .accessibility2)
-                _ = Self.host(root, size: CGSize(width: 393, height: 852))
-            }
-        }
-    }
-
-    @Test @MainActor func `root tabs build gateway state view hierarchies`() {
-        for appModel in Self.rootTabsGatewayStateModels() {
-            let gatewayController = GatewayConnectionController(appModel: appModel, startDiscovery: false)
-
-            let root = RootTabs()
-                .environment(AppAppearanceModel())
-                .environment(appModel)
-                .environment(appModel.voiceWake)
-                .environment(gatewayController)
-
-            _ = Self.host(root)
         }
     }
 
@@ -372,37 +406,6 @@ struct SwiftUIRenderSmokeTests {
         await Self.waitForPresentedAlert(in: window)
 
         #expect(window.rootViewController?.presentedViewController is UIAlertController)
-    }
-
-    @Test @MainActor func `exec approval dialog builds on compact screens with accessibility text`() throws {
-        var windows: [UIWindow] = []
-        defer { windows.forEach { $0.isHidden = true } }
-
-        let layouts: [(CGSize, DynamicTypeSize)] = [
-            (CGSize(width: 320, height: 568), .accessibility5),
-            (CGSize(width: 568, height: 320), .accessibility3),
-        ]
-        for (size, typeSize) in layouts {
-            let appModel = NodeAppModel()
-            let prompt = try #require(NodeAppModel._test_makeExecApprovalPrompt(
-                id: "approval-layout",
-                commandText: String(repeating: "/usr/bin/find /private/var/mobile/Documents ", count: 12),
-                warningText: String(
-                    repeating: "This command can modify files outside the current workspace. ",
-                    count: 12),
-                allowedDecisions: ["allow-once", "allow-always", "deny"],
-                host: "gateway.example.com",
-                nodeId: "node-mobile",
-                agentId: "main",
-                expiresAtMs: Int64.max))
-            appModel._test_presentExecApprovalPrompt(prompt)
-
-            let root = Color.clear
-                .execApprovalPromptDialog()
-                .environment(appModel)
-                .environment(\.dynamicTypeSize, typeSize)
-            windows.append(Self.host(root, size: size))
-        }
     }
 
     @Test @MainActor func `root prompt alert stack presents gateway trust prompt`() async {
@@ -423,7 +426,7 @@ struct SwiftUIRenderSmokeTests {
 
     @Test @MainActor func `root prompt alert stack still presents deep link prompt`() async throws {
         let appModel = NodeAppModel()
-        appModel._test_setGatewayConnected(true)
+        appModel.apply(.connected(GatewaySessionInfo()), to: .node, route: nil)
         let gatewayController = Self.gatewayControllerWithCapturedTLSFingerprint(appModel: appModel)
         let root = Color.clear
             .gatewayTrustPromptAlert()
@@ -446,7 +449,7 @@ struct SwiftUIRenderSmokeTests {
         GatewayConnectionController(
             appModel: appModel,
             startDiscovery: false,
-            tcpReachabilityProbe: { _, _, _, _ in true },
+            tcpReachabilityProbe: { _, _, _, _ in .reachable },
             tlsFingerprintProbe: { _ in .fingerprint("abc123") })
     }
 
@@ -459,87 +462,6 @@ struct SwiftUIRenderSmokeTests {
         await controller.connectManual(host: host, port: port, useTLS: true)
     }
 
-    @Test @MainActor func `phone control hub builds gateway state view hierarchies`() {
-        for appModel in Self.rootTabsGatewayStateModels() {
-            let root = RootTabsPhoneControlHub(
-                groups: RootTabs.phoneControlGroups,
-                initialDestination: nil,
-                navigationRequest: nil,
-                openRootDestination: { _ in },
-                openChatFromControlDetail: { _ in })
-                .environment(appModel)
-
-            _ = Self.host(root)
-        }
-    }
-
-    @Test @MainActor func `phone control hub builds landscape compact state`() {
-        let appModel = NodeAppModel()
-        let root = RootTabsPhoneControlHub(
-            groups: RootTabs.phoneControlGroups,
-            initialDestination: nil,
-            navigationRequest: nil,
-            openRootDestination: { _ in },
-            openChatFromControlDetail: { _ in })
-            .environment(appModel)
-            .environment(\.horizontalSizeClass, .regular)
-            .environment(\.verticalSizeClass, .compact)
-
-        _ = Self.host(root)
-    }
-
-    @Test @MainActor func `routed sidebar screens build offline states`() {
-        let appModel = NodeAppModel()
-        let screens: [AnyView] = [
-            AnyView(CommandCenterTab(openChat: {}, openSettings: {})),
-            AnyView(IPadActivityScreen(openChat: {}, openSettings: {})),
-            AnyView(OpenClawDocsScreen()),
-            AnyView(IPadWorkboardScreen(openChat: {}, openSettings: {})),
-            AnyView(IPadSkillWorkshopScreen(openSettings: {})),
-            AnyView(AgentProTab(directRoute: .agents)),
-            AnyView(AgentProTab(directRoute: .instances)),
-            AnyView(CommandSessionsScreen(openChat: {})),
-            AnyView(AgentProTab(directRoute: .dreaming)),
-            AnyView(AgentProTab(directRoute: .usage)),
-            AnyView(AgentProTab(directRoute: .cron)),
-        ]
-
-        for screen in screens {
-            let root = NavigationStack { screen }
-                .environment(appModel)
-            _ = Self.host(root)
-        }
-    }
-
-    @Test @MainActor func `task screens build phone landscape compact states`() {
-        let appModel = NodeAppModel()
-        let screens: [AnyView] = [
-            AnyView(IPadWorkboardScreen(openChat: {}, openSettings: {})),
-            AnyView(IPadSkillWorkshopScreen(openSettings: {})),
-        ]
-
-        for screen in screens {
-            let root = NavigationStack { screen }
-                .environment(appModel)
-                .environment(\.horizontalSizeClass, .regular)
-                .environment(\.verticalSizeClass, .compact)
-
-            _ = Self.host(root)
-        }
-    }
-
-    @Test @MainActor func `voice wake words view builds A view hierarchy`() {
-        let appModel = NodeAppModel()
-        let root = NavigationStack { VoiceWakeWordsSettingsView() }
-            .environment(appModel)
-        _ = Self.host(root)
-    }
-
-    @Test @MainActor func `voice wake toast builds A view hierarchy`() {
-        let root = VoiceWakeToast(command: "openclaw: do something")
-        _ = Self.host(root)
-    }
-
     @MainActor private static func waitForPresentedAlert(in window: UIWindow) async {
         for _ in 0..<10 {
             if window.rootViewController?.presentedViewController != nil { return }
@@ -547,68 +469,4 @@ struct SwiftUIRenderSmokeTests {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
-
-    @MainActor private static func rootTabsGatewayStateModels() -> [NodeAppModel] {
-        let offlineModel = NodeAppModel()
-
-        let connectingModel = NodeAppModel()
-        connectingModel.gatewayStatusText = "Connecting..."
-
-        let connectedModel = NodeAppModel()
-        connectedModel.enterAppleReviewDemoMode()
-
-        let errorModel = NodeAppModel()
-        errorModel.gatewayStatusText = "Gateway error: connection refused"
-
-        return [offlineModel, connectingModel, connectedModel, errorModel]
-    }
-
-    private static func rootTabsShellScenarios() -> [RootTabsShellScenario] {
-        [
-            RootTabsShellScenario(
-                idiom: .phone,
-                size: CGSize(width: 393, height: 852),
-                horizontalSizeClass: .compact,
-                verticalSizeClass: .regular),
-            RootTabsShellScenario(
-                idiom: .phone,
-                size: CGSize(width: 852, height: 393),
-                horizontalSizeClass: .regular,
-                verticalSizeClass: .compact),
-            RootTabsShellScenario(
-                idiom: .pad,
-                size: CGSize(width: 1024, height: 1366),
-                horizontalSizeClass: .regular,
-                verticalSizeClass: .regular),
-            RootTabsShellScenario(
-                idiom: .pad,
-                size: CGSize(width: 1366, height: 1024),
-                horizontalSizeClass: .regular,
-                verticalSizeClass: .regular),
-        ]
-    }
-
-    private struct RootTabsShellScenario {
-        let idiom: UIUserInterfaceIdiom
-        let size: CGSize
-        let horizontalSizeClass: UserInterfaceSizeClass
-        let verticalSizeClass: UserInterfaceSizeClass
-    }
-}
-
-extension GatewayDiscoveryModel.DiscoveredGateway {
-    fileprivate static let previewGateway = GatewayDiscoveryModel.DiscoveredGateway(
-        name: "Studio Gateway",
-        endpoint: .hostPort(
-            host: .name("openclaw.local", nil),
-            port: 18789),
-        stableID: "preview-gateway",
-        debugID: "openclaw.local",
-        lanHost: "openclaw.local",
-        tailnetDns: nil,
-        gatewayPort: 18789,
-        canvasPort: 18789,
-        tlsEnabled: true,
-        tlsFingerprintSha256: "preview",
-        cliPath: "/opt/homebrew/bin/openclaw")
 }

@@ -1,10 +1,3 @@
-// Telegram dispatch dedupe: a PERMANENT second layer above the ingress spool,
-// not a leftover to delete on drain adoption. The spool tombstones transport
-// update_ids; debounce/media-group flushes merge N update_ids into one
-// dispatched turn, so a constituent message re-arriving under a *fresh*
-// update_id is invisible to the update_id tombstone. This guard keys the
-// logical (chat_id, message_id) — the only identity that catches that replay.
-import path from "node:path";
 import type { Message } from "grammy/types";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import {
@@ -13,26 +6,19 @@ import {
   type ChannelReplayClaimHandle,
 } from "openclaw/plugin-sdk/persistent-dedupe";
 
-export const TELEGRAM_MESSAGE_DISPATCH_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-export const TELEGRAM_MESSAGE_DISPATCH_DEDUPE_NAMESPACE = "global";
-export const TELEGRAM_MESSAGE_DISPATCH_DEDUPE_NAMESPACE_PREFIX = "telegram.message-dispatch-dedupe";
-export const TELEGRAM_MESSAGE_DISPATCH_DEDUPE_STATE_PLUGIN_ID = "telegram-message-dispatch-dedupe";
+const TELEGRAM_MESSAGE_DISPATCH_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const TELEGRAM_MESSAGE_DISPATCH_DEDUPE_NAMESPACE = "global";
+const TELEGRAM_MESSAGE_DISPATCH_DEDUPE_NAMESPACE_PREFIX = "telegram.message-dispatch-dedupe";
+const TELEGRAM_MESSAGE_DISPATCH_DEDUPE_STATE_PLUGIN_ID = "telegram-message-dispatch-dedupe";
 const TELEGRAM_MESSAGE_DISPATCH_DEDUPE_MEMORY_MAX_ENTRIES = 50_000;
-export const TELEGRAM_MESSAGE_DISPATCH_DEDUPE_STATE_MAX_ENTRIES = 50_000;
-
-type TelegramMessageDispatchClaim =
-  | { kind: "claimed"; handle: ChannelReplayClaimHandle }
-  | { kind: "duplicate" }
-  | { kind: "invalid" };
-
-export type TelegramMessageDispatchReplayClaim = ChannelReplayClaimHandle;
+const TELEGRAM_MESSAGE_DISPATCH_DEDUPE_STATE_MAX_ENTRIES = 50_000;
 
 type TelegramMessageDispatchReplayForgetFailure = {
   key: string;
   error?: unknown;
 };
 
-class TelegramMessageDispatchReplayForgetError extends Error {
+export class TelegramMessageDispatchReplayForgetError extends Error {
   readonly failures: TelegramMessageDispatchReplayForgetFailure[];
   override readonly cause: unknown;
 
@@ -47,60 +33,40 @@ class TelegramMessageDispatchReplayForgetError extends Error {
   }
 }
 
-export function isTelegramMessageDispatchReplayForgetError(
-  error: unknown,
-): error is TelegramMessageDispatchReplayForgetError {
-  return error instanceof TelegramMessageDispatchReplayForgetError;
-}
-
-function sanitizeFileSegment(value: string): string {
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return "default";
+function buildTelegramMessageDispatchStoredReplayKey(params: {
+  accountId: string;
+  botUserId: number;
+  msg: Message;
+  callbackQueryId?: string;
+}): string | null {
+  if (params.callbackQueryId) {
+    return JSON.stringify([
+      "account",
+      params.accountId,
+      "bot",
+      String(params.botUserId),
+      "callback",
+      params.callbackQueryId,
+    ]);
   }
-  return trimmed.replace(/[^a-zA-Z0-9_-]/g, "_");
-}
-
-export function resolveTelegramMessageDispatchLegacyPath(params: {
-  storePath: string;
-  namespace: string;
-}): string {
-  return path.join(
-    path.dirname(params.storePath),
-    `${path.basename(params.storePath)}.telegram-message-dispatch-${sanitizeFileSegment(
-      params.namespace,
-    )}.json`,
-  );
-}
-
-function buildTelegramMessageDispatchReplayKey(msg: Message): string | null {
-  const chatId = msg.chat?.id;
-  const messageId = msg.message_id;
+  const chatId = params.msg.chat?.id;
+  const messageId = params.msg.message_id;
   if (chatId == null || typeof messageId !== "number" || messageId <= 0) {
     return null;
   }
-  return JSON.stringify(["message", String(chatId), messageId]);
-}
-
-export function buildTelegramMessageDispatchAccountReplayKey(params: {
-  accountId: string;
-  key: string;
-}): string {
-  return JSON.stringify(["account", params.accountId, params.key]);
-}
-
-function buildTelegramMessageDispatchStoredReplayKey(params: {
-  accountId: string;
-  msg: Message;
-}): string | null {
-  const key = buildTelegramMessageDispatchReplayKey(params.msg);
-  return key
-    ? buildTelegramMessageDispatchAccountReplayKey({ accountId: params.accountId, key })
-    : null;
+  return JSON.stringify([
+    "account",
+    params.accountId,
+    "bot",
+    String(params.botUserId),
+    "message",
+    String(chatId),
+    messageId,
+  ]);
 }
 
 type TelegramMessageDispatchReplayEvent =
-  | { accountId: string; msg: Message }
+  | Parameters<typeof buildTelegramMessageDispatchStoredReplayKey>[0]
   | { keys?: readonly string[] };
 
 export function createTelegramMessageDispatchReplayGuard(
@@ -128,31 +94,25 @@ type TelegramMessageDispatchReplayGuard = Pick<
   "claim" | "forget" | "warmup"
 >;
 
-export async function claimTelegramMessageDispatchReplay(params: {
-  guard: TelegramMessageDispatchReplayGuard;
-  accountId: string;
-  msg: Message;
-}): Promise<TelegramMessageDispatchClaim> {
+export async function claimTelegramMessageDispatchReplay(
+  params: {
+    guard: TelegramMessageDispatchReplayGuard;
+  } & Parameters<typeof buildTelegramMessageDispatchStoredReplayKey>[0],
+) {
+  const { guard, ...event } = params;
   return await runClaimableDedupeClaimLoop(
-    () =>
-      params.guard.claim({
-        accountId: params.accountId,
-        msg: params.msg,
-      }),
+    () => guard.claim(event),
     (_error, rejectionCount) => rejectionCount <= 1,
   );
 }
 
 export async function commitTelegramMessageDispatchReplay(params: {
   guard: TelegramMessageDispatchReplayGuard;
-  claims?: readonly TelegramMessageDispatchReplayClaim[];
-  /** Require every claim to reach SQLite before the caller acknowledges durable adoption. */
+  claims?: readonly ChannelReplayClaimHandle[];
   requirePersistent?: boolean;
 }): Promise<void> {
   const claims = [...new Set(params.claims ?? [])];
   const committedKeys: string[] = [];
-  // Commit serially so a later failure has no still-running sibling write that
-  // can race rollback and recreate a key after it was forgotten.
   for (const [index, claim] of claims.entries()) {
     let diskError: unknown;
     try {
@@ -215,7 +175,7 @@ export async function commitTelegramMessageDispatchReplay(params: {
 }
 
 export function releaseTelegramMessageDispatchReplay(params: {
-  claims?: readonly TelegramMessageDispatchReplayClaim[];
+  claims?: readonly ChannelReplayClaimHandle[];
   error?: unknown;
 }): void {
   for (const claim of new Set(params.claims ?? [])) {

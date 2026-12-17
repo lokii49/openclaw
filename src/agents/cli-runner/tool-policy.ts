@@ -1,56 +1,41 @@
-import { normalizeToolName } from "../tool-policy.js";
+import { type ToolGrant, isExactToolGrant } from "../../shared/tool-grant.js";
+import type { ResolvedCliBackend } from "../cli-backends.js";
+import { normalizeToolPolicyName, readToolAllowlistIntersection } from "../tool-policy.js";
+import type { RunCliAgentParams } from "./types.js";
 
-/** Transport prefix CLI harnesses use for loopback OpenClaw MCP tool names. */
-export const OPENCLAW_MCP_TOOL_PREFIX = "mcp__openclaw__";
-
-/** Strips the loopback MCP transport prefix so observers see gateway tool names. */
-export function stripOpenClawMcpToolPrefix(toolName: string): string {
-  return toolName.startsWith(OPENCLAW_MCP_TOOL_PREFIX)
-    ? toolName.slice(OPENCLAW_MCP_TOOL_PREFIX.length)
-    : toolName;
+export function normalizeCliToolName(toolName: string): string {
+  return normalizeToolPolicyName(
+    toolName.replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2").replace(/([a-z0-9])([A-Z])/g, "$1_$2"),
+  );
 }
 
-/**
- * Derives the loopback MCP grant allowlist from a selectable-backend MCP
- * permission list. Wildcards keep the full session-scoped surface; entries for
- * other MCP servers are not loopback-governed and drop out. A non-wildcard
- * list that leaves no loopback names fails closed (empty allowlist).
- */
-export function resolveLoopbackToolsAllowFromMcpPermissions(
-  mcp: readonly string[] | undefined,
-): string[] | undefined {
-  if (!mcp) {
-    return undefined;
+export function resolveCliRuntimeToolsAllow(toolsAllow?: ToolGrant): ToolGrant | undefined {
+  if (toolsAllow === undefined || isExactToolGrant(toolsAllow)) {
+    return toolsAllow;
   }
-  const names = new Set<string>();
-  for (const entry of mcp) {
-    const trimmed = entry.trim();
-    if (!trimmed) {
-      continue;
-    }
-    if (trimmed === "*" || trimmed === `${OPENCLAW_MCP_TOOL_PREFIX}*`) {
-      return undefined;
-    }
-    if (trimmed.startsWith("mcp__") && !trimmed.startsWith(OPENCLAW_MCP_TOOL_PREFIX)) {
-      continue;
-    }
-    const name = normalizeToolName(stripOpenClawMcpToolPrefix(trimmed));
-    if (name) {
-      names.add(name);
-    }
-  }
-  return [...names];
+  const restrictions = readToolAllowlistIntersection(toolsAllow) ?? [toolsAllow];
+  const unrestricted = restrictions.every((list) =>
+    list.some((name) => normalizeToolPolicyName(name) === "*"),
+  );
+  return unrestricted ? undefined : toolsAllow;
 }
 
-/** CLI backends cannot enforce runtime caps; keep only real restrictions. */
-export function resolveCliRuntimeToolsAllow(
-  toolsAllow?: string[],
-  toolsAllowIsDefault?: boolean,
-): string[] | undefined {
-  if (toolsAllow === undefined || toolsAllowIsDefault) {
-    return undefined;
+export function isCliNativeToolCallable(
+  run: Pick<
+    RunCliAgentParams,
+    "cliToolAvailability" | "trustedInternalHandoff" | "toolExecutionAllow"
+  >,
+  toolName: string,
+  backend: Pick<ResolvedCliBackend, "projectNativeToolAuthority">,
+): boolean {
+  if (run.toolExecutionAllow) {
+    return false;
   }
-  return toolsAllow.some((toolName) => normalizeToolName(toolName) === "*")
-    ? undefined
-    : toolsAllow;
+  if (!run.cliToolAvailability) {
+    return true;
+  }
+  return (
+    run.cliToolAvailability.native.includes(toolName) &&
+    !(run.trustedInternalHandoff && backend.projectNativeToolAuthority?.([toolName]).length)
+  );
 }

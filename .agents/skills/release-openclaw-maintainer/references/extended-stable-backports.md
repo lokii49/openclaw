@@ -1,38 +1,130 @@
 # Extended-Stable Backport Preparation
 
-Prepare the next npm maintenance patch for the active `extended-stable` line.
-Discover the complete candidate set, obtain maintainer approval, and prepare
-the approved commits as one coordinated PR. Treat commits as canonical; use
-PRs, issues, ClawSweeper reports, and advisories as supporting context.
+Prepare the next Gateway patch for the active `extended-stable` line: the
+`openclaw` npm package, official npm plugins, and matching Docker Gateway
+images. Discover the complete candidate set, obtain approval, and apply individual
+backports directly to the canonical release branch, without backport PRs.
+Commits are canonical; PRs, issues, ClawSweeper reports, and advisories provide
+context.
+
+Read `backport-discovery.md` first. Its evidence-driven inventory, detached
+baseline applicability probes, advisory reconciliation, and durable unreleased
+ledger are mandatory for this maintenance line; this reference adds the
+extended-stable package and publication constraints.
 
 ## Boundaries
 
+- Generally select only P0 and P1 product backports, plus all applicable
+  release-tooling and validation changes regardless of severity; use the shared
+  [release-track selection policy](backport-discovery.md#select-by-release-track).
 - Read `docs/reference/RELEASING.md`,
   `scripts/openclaw-npm-extended-stable-release.mjs`, and the relevant release
   workflows from a pinned current `origin/main` before resolving the line.
-- Target npm `extended-stable` and the canonical
-  `extended-stable/YYYY.M.33` branch. The user-facing `extended-stable` update
-  channel resolves that selector; user-facing `stable` continues to resolve
-  npm `latest`.
+- Target npm and Docker `extended-stable` on
+  `extended-stable/YYYY.M.33`; user-facing `stable` remains npm `latest`.
 - Cover the core `openclaw` package and every npm-publishable official plugin
   included by the canonical `all-publishable` release inventory at the same
   exact version.
-- Exclude ClawHub publication, GitHub Releases, native apps, Docker images,
-  mobile artifacts, website downloads, and private-repository dist-tags.
-- Review the complete mainline delta. Do not stop after the first obvious
-  fixes or consider public PRs the complete source set.
-- Present the full proposed release set before changing release refs.
-- Never push directly to the canonical branch, create a release tag, publish a
-  package, or mutate an npm dist-tag during discovery or staging.
+- Carry the complete current-main Docker release-channel unit in the tagged
+  tree: workflow, promoter, policy, shared release-version classifier, tests,
+  and workflow validation. GitHub evaluates tag-push workflows from that tree.
+- Exclude ClawHub publication, native-app artifacts, website downloads, npm
+  `latest`, and private-repository dist-tags. The shared release pipeline
+  attaches dependency and validation evidence to the non-Latest GitHub Release.
+- Review the complete mainline delta using the shared evidence-driven audit.
+  Do not stop after the first obvious fixes or consider public PRs, titles, or
+  dependency bumps the complete source set.
+- Present the full proposed release set before changing release refs, or obtain
+  explicit approval for dependency-closed groups under the
+  [shared intake procedure](backport-discovery.md#decide-and-present-the-set).
+  Progressive integration does not shorten the complete mainline audit.
+- Discovery is read-only. After set approval, push individual backports directly
+  to the canonical branch. Preparation does not authorize release tags, package
+  publication, or npm dist-tag mutation.
 - Never use `bypass_extended_stable_guard=true` for production.
 - Reject features, broad refactors, speculative hardening, and changes that
-  require new config, migrations, APIs, protocols, dependencies, runtime
-  requirements, or operator action.
+  require new runtime requirements or operator action. Schema, config, SDK, and
+  dependency changes follow the [shared rules](backport-discovery.md#decide-and-present-the-set).
 - Read `SECURITY.md` and use `$security-triage` for security candidates. Route
   unpublished advisory work through `$openclaw-ghsa-maintainer`; never expose
   private details before the security owner authorizes disclosure.
 - Use `$openclaw-testing` for proof selection, `$autoreview` before handoff,
   and `$openclaw-pr-maintainer` for GitHub operations.
+
+## Flag SDK and Config Backports
+
+Extended-stable is a maintenance line, not an API or configuration delivery
+vehicle. Treat every backport that changes either surface as a visible
+**SDK/config backport warning**:
+
+- the public plugin SDK: exports, entrypoints, declarations, rendered API
+  differences, plugin contracts, or public package export metadata;
+- configuration/defaults: schema or help text, generated config baselines,
+  config keys/defaults, plugin/channel configuration metadata, doctor
+  migrations, or compatibility behavior.
+
+When a mainline fix touches one of these areas, first find the branch-local
+form that fixes the published bug without changing the SDK or config contract.
+Use the already-shipped SDK seam and existing configuration, or keep the repair
+inside the affected plugin/runtime. Do not add an SDK helper, export, config
+key, default, migration, compatibility alias, or generated baseline update
+merely because it makes a backport apply. If a surface change remains useful,
+flag it rather than treating a clean cherry-pick as enough evidence.
+
+The release ledger must show the warning, source commit, published
+maintenance-line impact, no-surface-change adaptation considered, affected
+public SDK/config records, focused proof, and the release agent's decision. Treat a
+consumer bug that happens to need a new SDK/config capability as particularly
+high risk; a material security or reliability defect owned by the SDK/config
+surface is important context, not an implicit approval.
+
+Before qualification, collect this evidence against the exact canonical branch
+tip recorded before applying any candidates. The first command is optional
+owner-path context for investigating a warning. Capture both commits in the
+release checkout, then run the comparison from the checkout pinned to the
+current `origin/main` tooling SHA so older maintenance branches do not supply
+obsolete release tooling:
+
+```bash
+baseline_sha=<canonical-extended-stable-tip-before-backports>
+candidate_sha=$(git rev-parse HEAD)
+
+# Run the remaining commands from the pinned current-main tooling checkout.
+git diff --name-status "$baseline_sha".."$candidate_sha" -- \
+  src/plugin-sdk \
+  src/plugins/contracts \
+  src/config \
+  src/commands/doctor \
+  scripts/lib/plugin-sdk-entrypoints.json \
+  scripts/lib/plugin-sdk-private-local-only-subpaths.json \
+  scripts/lib/plugin-sdk-deprecated-public-subpaths.json \
+  scripts/generate-config-doc-baseline.ts \
+  docs/.generated/config-baseline.sha256 \
+  docs/.generated/config-baseline.counts.json
+
+pnpm plugin-sdk:api:diff -- \
+  --base "$baseline_sha" \
+  --head "$candidate_sha" \
+  --json .artifacts/extended-stable-plugin-sdk-api-diff.json
+
+git diff --numstat "$baseline_sha".."$candidate_sha" -- \
+  docs/.generated/config-baseline.sha256 \
+  docs/.generated/config-baseline.counts.json
+```
+
+Any Plugin SDK API change in the readable report, or nonempty config-manifest
+output, is the warning. Include the report and changed config records in the
+release ledger, then either remove the unnecessary surface change
+or record why it was accepted. Owner-path output without a public
+API or config-manifest change is optional review context, not a warning by
+itself. A recorded decision is not a reusable waiver.
+
+Do not use a SHA of all SDK/config source as an automated warning: it would
+noise on harmless implementation-only repairs. The exact-SHA readable SDK diff
+and config hash manifest are the stable public-contract signals. If this becomes
+CI, run the comparison after `pnpm release:prep` and put the changed records
+and the required decision in the release ledger; do not add a
+caller-controlled bypass.
 
 ## Resolve the Active Line
 
@@ -78,7 +170,8 @@ fi
 ```
 
 Do not use GitHub's latest nonprerelease Release as the source of truth. The
-extended-stable lane intentionally creates no GitHub Release. In bootstrap
+npm `extended-stable` selector remains authoritative for the active line; its
+evidence-bearing GitHub Release is always created with `latest=false`. In bootstrap
 mode, record the approving maintainer and approved base commit. Stop before
 discovery or mutation if npm, the canonical branch, tags, package versions,
 approved base, or protected `main` disagree.
@@ -93,10 +186,10 @@ order:
 3. an explicitly audited maintainer-provided mainline cursor when histories are
    unrelated.
 
-Never reuse a cursor from an open, abandoned, partially landed, or rejected PR.
-Load unresolved `blocked` candidates from the accepted prior evidence before
-classifying new commits. Advance the cursor only when those candidates remain
-durably recorded for the next run.
+Never reuse a cursor from an incomplete, abandoned, partially applied, or rejected
+backport set.
+Load any candidates left unresolved by accepted prior evidence before classifying
+new commits, and give each a final decision in this run.
 
 ```bash
 scan_end=$(git rev-parse origin/main)
@@ -112,9 +205,14 @@ git cherry "<canonical-extended-stable-ref>" "$scan_end" "$scan_start"
 
 If no auditable start exists, stop rather than guessing from dates or titles.
 
-Create an uncommitted scratch ledger with one row per non-equivalent commit.
-Process deterministic batches of at most 100 commits. Record each SHA, subject,
-changed paths, first-pass decision, and missing evidence.
+Use the [shared backport ledger](backport-ledger.md) for candidate
+assessments and carry-forward decisions, retaining the complete staging inventory
+from `backport-discovery.md` with one row per non-equivalent commit. If ledger
+access is unavailable, keep the decisions with that local evidence. Process
+deterministic batches of at most 100 commits. Record each SHA, subject, changed
+paths, first-pass decision, applicability result, exclusions, and missing
+evidence. Keep public security rows opaque and private advisory detail only in
+the approved security record.
 
 ```bash
 ledger_dir=$(mktemp -d)
@@ -125,10 +223,13 @@ split -l 100 "$ledger_dir/all-commits.txt" "$ledger_dir/batch-"
 ```
 
 Review every ledger entry's subject and changed-file summary. Inspect the full
-diff and surrounding code for every plausible security or reliability fix.
-Account for merges, squash commits, direct commits, reordered patches,
-branch-specific equivalents, and companion commits that `git cherry` misses.
-Do not finish while any entry remains unclassified.
+diff and surrounding code for every plausible security or reliability fix, and
+mechanically probe each security- or reliability-signalled production diff in a
+detached baseline worktree as required by `backport-discovery.md`. Separately
+review conventional `fix`, `perf`, and `doctor` commits in the high-risk paths
+named there. Account for merges, squash commits, direct commits, reordered
+patches, branch-specific equivalents, and companion commits that `git cherry`
+misses. Do not finish while any entry remains unclassified.
 
 Also inspect direct maintainer/security commits, linked PRs and issues,
 ClawSweeper findings, companion fixes, callers, siblings, tests, and dependency
@@ -136,9 +237,13 @@ contracts.
 
 ## Filter by Publication Surface
 
-Include only fixes that affect the core package or an npm-publishable official
-plugin in the exact release inventory. Prove package inclusion rather than
-inferring it from the source path alone.
+For product fixes, include only changes that affect the core package, an
+npm-publishable official plugin in the exact release inventory, or the official
+Docker image/runtime path. Prove package or image inclusion rather than
+inferring it from the source path alone. Applicable release-tooling and
+validation changes are also included even when they do not ship in those
+artifacts; use the shared release-process improvement rules for branch
+backports and independently pinned Q/P tooling.
 
 - Do not exclude `extensions/**` by path. Determine whether the package appears
   in the canonical `all-publishable` inventory.
@@ -146,10 +251,15 @@ inferring it from the source path alone.
   at the same intended version and can verify its exact package and selector.
 - Treat ClawHub-only, external, private, or otherwise unlisted plugin changes as
   out of scope.
-- Treat native-only, Docker-only, mobile-only, website-only, and GitHub
-  Release-only fixes as `skip` for this npm-only line.
-- Treat cross-repository or package-topology uncertainty as `blocked` until the
-  shipped npm surface and release owner are proven.
+- Treat macOS-app-only, Windows-Hub-only, mobile-only, website-only, and GitHub
+  Release-only product fixes as `skip` for this Gateway extended-stable line.
+  Do not apply this exclusion to tooling or validation used by this line.
+- Include applicable GitHub Release automation changes as release tooling, not
+  product backports. Keep independently pinned publishing tooling P on trusted
+  `main`; backport branch-owned changes when the selected tooling route needs them.
+- Resolve cross-repository or package-topology uncertainty by proving the
+  shipped npm surface and release owner; if it cannot be proven, `skip` with
+  that reason.
 
 Prioritize crashes, hangs, restart loops, data/session/message loss,
 auth/provider failures, serious mature-behavior regressions,
@@ -173,7 +283,7 @@ private refs into the public ledger, branch, PR, or chat output.
 
 ## Assess Every Plausible Fix
 
-For each candidate, prove:
+For each product candidate, prove:
 
 1. The faulty behavior exists in the published extended-stable package set or
    canonical branch.
@@ -190,58 +300,89 @@ Classify each plausible fix as:
 - `backport`: applicable, material, isolated, npm-shipped, and testable;
 - `already-covered`: commit or equivalent behavior is present;
 - `not-affected`: the published package set does not contain the defect;
-- `blocked`: useful, but adaptation, package scope, or proof is incomplete;
-- `skip`: feature, low-impact change, refactor, or out-of-scope surface.
+- `skip`: feature, low-impact change, refactor, out-of-scope surface, or
+  too-risky adaptation.
 
 Do not infer that a clean cherry-pick is safe. Treat config/default, persisted
 state, plugin/API boundary, protocol, dependency, packaging, installer, and
-cross-repository changes as high risk requiring maintainer judgment.
+cross-repository changes as high risk: weigh them with care and record the
+decision. Collapse
+overlapping or dependent commits to the smallest final fix before proposing it.
 
 ## Present the Full Release Set
 
-Before mutation, report:
+Before each approved integration, report the proposed set or exact group:
 
 | Source commit | Decision | Published impact | Dependencies | Adaptation | Proof |
 | ------------- | -------- | ---------------- | ------------ | ---------- | ----- |
 
 Include the published npm selector/version, canonical branch, intended patch,
 protected `main` version, scan bounds, total commits, batch count, dependency
-order, complete proposed set, blocked/high-risk decisions, carry-forward items,
+order, proposed set or exact group, current inventory coverage, unfinished audit
+scope, high-risk decisions,
 affected core/plugin packages, out-of-scope publication surfaces, and
 confidential security status.
 
 Use PR links when they exist, but retain source commit identities in internal
-evidence. Obtain explicit maintainer approval for the complete release set
-before changing branches.
+evidence. Obtain explicit maintainer approval for the complete categorized
+ledger and release set, or for exact dependency-closed groups under the shared
+intake procedure. Keep the remaining inventory open until fully accounted for;
+complete the inventory and final selection before freezing the candidate.
 
 ## Prepare the Approved Patch Set
 
 1. Resolve the exact target commit. In existing-line mode, use the canonical
    remote head. In bootstrap mode, use the approved base commit; after release
    set approval, create the canonical branch from that exact commit if it is
-   still absent. Re-fetch and verify it before creating a separate staging
-   branch.
+   still absent. Re-fetch and verify it before applying backports in an isolated
+   checkout of that canonical branch; do not create a staging PR branch.
 2. Apply each approved public source commit in dependency order with
-   `git cherry-pick -x`. Keep commits separate and avoid unrelated cleanup.
+   `git cherry-pick -x`, one at a time directly to the canonical branch. Keep
+   commits separate and avoid unrelated cleanup; no backport PRs.
 3. Compare every result with the source diff and maintenance branch. Return a
-   candidate to `blocked` if adaptation becomes architectural.
+   candidate to `skip` if adaptation becomes architectural.
 4. Backport or add focused regression tests where practical. Run focused proof
    per fix, then combined changed-surface and release-relevant checks. Use
    Crabbox/Testbox for broad, package, cross-OS, release, or E2E proof.
-5. Set the intended root version and run `pnpm release:prep` on the same staging
-   branch. Verify every publishable official extension package has that exact
-   version. Do not create the tag or dispatch publication before the PR lands.
-6. Run `$autoreview` until no accepted/actionable findings remain.
-7. Open one coordinated PR targeting the canonical extended-stable branch.
-   Never target `main` and never push the target branch directly.
-8. Keep unpublished security work in the approved private advisory fork until
+5. Set the intended root version and run `pnpm release:prep` on the canonical
+   release branch. Verify every publishable official plugin package has that
+   exact version. Commit release metadata directly; tagging and publication
+   still require final qualification and their existing authority.
+6. Run the **Flag SDK and Config Backports** comparison against the recorded
+   canonical tip. For nonempty manifest output, attach the warning evidence and
+   the recorded decision before continuing.
+7. Run `$autoreview` until no accepted/actionable findings remain.
+8. Push the separate backport and release-preparation commits directly to the
+   canonical extended-stable branch and verify the remote tip. Do not open a
+   coordinated PR, including for the initial backports or CI stabilization.
+9. Keep unpublished security work in the approved private advisory fork until
    disclosure is authorized.
 
-The PR body must list the intended maintenance tag, exact npm publication
+The release ledger must list the intended maintenance tag, exact npm publication
 inventory, every source commit and optional PR, impact, adaptations, focused
-and combined proof, security status, rollback considerations, and exact scan
-bounds. Record unresolved blocked candidates so the next run carries them
-forward.
+and combined proof, security status, rollback considerations, exact scan
+bounds, and the SDK/config warning result. For a flagged candidate, include the
+changed path/manifest records, owner-boundary reason, focused proof, and
+decision; otherwise state that the warning comparison was empty.
+Update the durable ledger with branch/tag/version/SHA provenance and every
+candidate's final decision. Dispatch npm preflight
+only after the canonical branch or tag has that exact final version and SHA.
+
+## Stabilize the landed candidate
+
+Keep product backports separate from release-tooling compatibility. After the
+individual backports reach the canonical branch:
+
+1. Verify the branch tip, root/plugin versions, and complete Docker
+   release-channel unit identify one candidate.
+2. Run focused proof, npm preflight, and complete branch-owned validation.
+3. Repair CI after backporting without opening a release-branch PR. Follow
+   [backports and new fixes](../SKILL.md#backports-and-new-fixes): direct backports
+   for existing main fixes; individual main PRs first for new fixes, or urgent
+   direct release fixes with owned post-release forward-ports. Keep frozen-target
+   tooling repairs minimal; retry external failures without changing the candidate.
+4. Record repairs and omitted unsupported scenarios. Any branch change requires
+   new exact-head evidence. Tag only the final green tip.
 
 ## Handoff
 
@@ -249,22 +390,17 @@ Report:
 
 - mode, published `openclaw@extended-stable` version or approved bootstrap
   base, and canonical branch;
-- intended maintenance tag and final staging head;
-- included, skipped, blocked, not-affected, and already-covered candidates;
+- intended maintenance tag and verified canonical branch head;
+- included, skipped, not-affected, and already-covered candidates;
 - affected core/plugin packages, adaptations, and commit order;
 - proof commands, run IDs, and autoreview result;
+- candidate-stabilization failures, their classification, every workflow or
+  harness compatibility repair, and superseded validation runs;
 - remaining security, release, or maintainer approvals;
-- the coordinated PR URL or why no PR was opened;
-- explicit confirmation that no non-npm publication is planned.
+- source-to-backport commit mapping and any owned post-release forward-ports;
+- exact intended Docker images and aliases, GitHub Release evidence assets, and
+  explicit confirmation that no native or ClawHub artifacts are planned.
 
-After the PR lands, continue with this skill's canonical extended-stable
-release flow. Require exact branch-tip/tag/package identity; run npm preflight
-and Full Release Validation from the canonical branch; publish every
-npm-publishable official plugin from the exact release SHA; publish the
-prepared core tarball with the referenced successful run IDs; verify every
-exact package and `extended-stable` selector; and preserve the generated
-core `openclaw` selector-repair command. Repair missing or stale official-
-plugin selectors on already-published versions with the approved credential-
-isolated release tooling for manual tag repair; the OIDC source workflow cannot
-mutate those tags. Never republish an immutable version when only a selector
-needs repair.
+Then follow the parent skill's publish and recovery sequence. Keep exact
+branch/tag/package/run identity, never republish for selector repair, and move
+only the `extended-stable*` Docker aliases.

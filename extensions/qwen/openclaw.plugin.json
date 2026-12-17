@@ -1,6 +1,6 @@
 {
   "id": "qwen",
-  "icon": "https://cdn.simpleicons.org/qwen",
+  "categories": ["models"],
   "activation": {
     "onStartup": false
   },
@@ -13,6 +13,14 @@
     "qwen-token-plan",
     "bailian-token-plan"
   ],
+  "providerNames": {
+    "qwen": "Qwen Cloud",
+    "qwencloud": "Qwen Cloud",
+    "modelstudio": "Qwen Cloud",
+    "dashscope": "Qwen Cloud",
+    "qwen-token-plan": "Qwen Token Plan",
+    "bailian-token-plan": "Alibaba Cloud Token Plan"
+  },
   "providerEndpoints": [
     {
       "endpointClass": "modelstudio-native",
@@ -49,14 +57,61 @@
     }
   },
   "modelCatalog": {
+    "modelsDev": {
+      "qwen": "alibaba-coding-plan",
+      "qwen-token-plan": "alibaba-token-plan"
+    },
     "suppressions": [
       {
         "provider": "qwen",
+        "model": "qwen3.8-max",
+        "reason": "qwen3.8-max is not supported on the Qwen Coding Plan endpoint; use a Standard pay-as-you-go or Token Plan endpoint.",
+        "when": {
+          "baseUrlHosts": [
+            "coding.dashscope.aliyuncs.com",
+            "coding-intl.dashscope.aliyuncs.com"
+          ]
+        }
+      },
+      {
+        "provider": "qwen",
+        "model": "qwen3.8-flash",
+        "reason": "qwen3.8-flash is not supported on the Qwen Coding Plan endpoint; use a Standard pay-as-you-go or Token Plan endpoint.",
+        "when": {
+          "baseUrlHosts": [
+            "coding.dashscope.aliyuncs.com",
+            "coding-intl.dashscope.aliyuncs.com"
+          ]
+        }
+      },
+      {
+        "provider": "modelstudio",
+        "model": "qwen3.8-max",
+        "reason": "qwen3.8-max is not supported on the Qwen Coding Plan endpoint; use a Standard pay-as-you-go or Token Plan endpoint.",
+        "when": {
+          "baseUrlHosts": [
+            "coding.dashscope.aliyuncs.com",
+            "coding-intl.dashscope.aliyuncs.com"
+          ]
+        }
+      },
+      {
+        "provider": "modelstudio",
+        "model": "qwen3.8-flash",
+        "reason": "qwen3.8-flash is not supported on the Qwen Coding Plan endpoint; use a Standard pay-as-you-go or Token Plan endpoint.",
+        "when": {
+          "baseUrlHosts": [
+            "coding.dashscope.aliyuncs.com",
+            "coding-intl.dashscope.aliyuncs.com"
+          ]
+        }
+      },
+      {
+        "provider": "qwen",
         "model": "qwen3.6-flash",
         "reason": "qwen3.6-flash is not supported on the Qwen Coding Plan endpoint; use a Standard pay-as-you-go Qwen endpoint.",
         "when": {
-          "baseUrlHosts": ["coding.dashscope.aliyuncs.com", "coding-intl.dashscope.aliyuncs.com"],
-          "providerConfigApiIn": ["qwen", "modelstudio"]
+          "baseUrlHosts": ["coding.dashscope.aliyuncs.com", "coding-intl.dashscope.aliyuncs.com"]
         }
       },
       {
@@ -64,8 +119,7 @@
         "model": "qwen3.7-max",
         "reason": "qwen3.7-max is not supported on the Qwen Coding Plan endpoint; use a Standard pay-as-you-go Qwen endpoint.",
         "when": {
-          "baseUrlHosts": ["coding.dashscope.aliyuncs.com", "coding-intl.dashscope.aliyuncs.com"],
-          "providerConfigApiIn": ["qwen", "modelstudio"]
+          "baseUrlHosts": ["coding.dashscope.aliyuncs.com", "coding-intl.dashscope.aliyuncs.com"]
         }
       },
       {
@@ -73,8 +127,7 @@
         "model": "qwen3.6-flash",
         "reason": "qwen3.6-flash is not supported on the Qwen Coding Plan endpoint; use a Standard pay-as-you-go Qwen endpoint.",
         "when": {
-          "baseUrlHosts": ["coding.dashscope.aliyuncs.com", "coding-intl.dashscope.aliyuncs.com"],
-          "providerConfigApiIn": ["qwen", "modelstudio"]
+          "baseUrlHosts": ["coding.dashscope.aliyuncs.com", "coding-intl.dashscope.aliyuncs.com"]
         }
       },
       {
@@ -82,127 +135,271 @@
         "model": "qwen3.7-max",
         "reason": "qwen3.7-max is not supported on the Qwen Coding Plan endpoint; use a Standard pay-as-you-go Qwen endpoint.",
         "when": {
-          "baseUrlHosts": ["coding.dashscope.aliyuncs.com", "coding-intl.dashscope.aliyuncs.com"],
-          "providerConfigApiIn": ["qwen", "modelstudio"]
+          "baseUrlHosts": ["coding.dashscope.aliyuncs.com", "coding-intl.dashscope.aliyuncs.com"]
         }
       }
     ],
     "providers": {
-      "qwen-token-plan": {
-        "baseUrl": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+      "qwen": {
+        "baseUrl": "https://coding-intl.dashscope.aliyuncs.com/v1",
         "api": "openai-completions",
         "models": [
           {
-            "id": "qwen3.7-max",
-            "name": "qwen3.7-max",
-            "reasoning": true,
-            "input": ["text"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 1000000,
-            "maxTokens": 65536
-          },
-          {
-            "id": "qwen3.7-plus",
-            "name": "qwen3.7-plus",
-            "reasoning": true,
+            "id": "qwen3.5-plus",
+            "name": "Qwen3.5 Plus",
+            "reasoning": false,
             "input": ["text", "image"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 1000000,
-            "maxTokens": 65536
-          },
-          {
-            "id": "qwen3.6-plus",
-            "name": "qwen3.6-plus",
-            "reasoning": true,
-            "input": ["text", "image"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
             "contextWindow": 1000000,
             "maxTokens": 65536
           },
           {
             "id": "qwen3.6-flash",
-            "name": "qwen3.6-flash",
+            "name": "Qwen3.6 Flash",
             "reasoning": true,
             "input": ["text", "image"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
             "contextWindow": 1000000,
             "maxTokens": 65536
           },
           {
-            "id": "deepseek-v4-pro",
-            "name": "deepseek-v4-pro",
+            "id": "qwen3.6-plus",
+            "name": "Qwen3.6 Plus",
             "reasoning": true,
-            "input": ["text"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "input": ["text", "image"],
             "contextWindow": 1000000,
-            "maxTokens": 393216
-          },
-          {
-            "id": "deepseek-v4-flash",
-            "name": "deepseek-v4-flash",
-            "reasoning": true,
-            "input": ["text"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 1000000,
-            "maxTokens": 393216
-          },
-          {
-            "id": "deepseek-v3.2",
-            "name": "deepseek-v3.2",
-            "reasoning": true,
-            "input": ["text"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 131072,
             "maxTokens": 65536
           },
           {
-            "id": "kimi-k2.7-code",
-            "name": "kimi-k2.7-code",
-            "reasoning": true,
-            "input": ["text", "image"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 262144,
-            "maxTokens": 98304
-          },
-          {
-            "id": "kimi-k2.6",
-            "name": "kimi-k2.6",
-            "reasoning": true,
-            "input": ["text", "image"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 262144,
-            "maxTokens": 98304
-          },
-          {
-            "id": "kimi-k2.5",
-            "name": "kimi-k2.5",
-            "reasoning": true,
-            "input": ["text", "image"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 262144,
-            "maxTokens": 98304
-          },
-          {
-            "id": "glm-5.2",
-            "name": "glm-5.2",
+            "id": "qwen3.7-max",
+            "name": "Qwen3.7 Max",
             "reasoning": true,
             "input": ["text"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
             "contextWindow": 1000000,
-            "maxTokens": 131072
+            "maxTokens": 65536
           },
           {
-            "id": "glm-5.1",
-            "name": "glm-5.1",
+            "id": "qwen3.7-plus",
+            "name": "Qwen3.7 Plus",
+            "reasoning": true,
+            "input": ["text", "image"],
+            "contextWindow": 1000000,
+            "maxTokens": 65536
+          },
+          {
+            "id": "qwen3.8-max",
+            "name": "Qwen3.8 Max",
+            "reasoning": true,
+            "input": ["text", "image"],
+            "contextWindow": 1000000,
+            "maxTokens": 131072,
+            "thinkingLevelMap": {
+              "minimal": "low",
+              "high": "xhigh",
+              "max": "xhigh"
+            },
+            "compat": {
+              "codeMode": "capable",
+              "supportsReasoningEffort": true,
+              "supportedReasoningEfforts": [
+                "low",
+                "medium",
+                "xhigh"
+              ],
+              "reasoningEffortMap": {
+                "minimal": "low",
+                "high": "xhigh",
+                "max": "xhigh"
+              }
+            }
+          },
+          {
+            "id": "qwen3.8-flash",
+            "name": "Qwen3.8 Flash",
+            "reasoning": true,
+            "input": ["text", "image"],
+            "contextWindow": 1000000,
+            "maxTokens": 131072,
+            "thinkingLevelMap": {
+              "minimal": "low",
+              "high": "xhigh",
+              "max": "xhigh"
+            },
+            "compat": {
+              "supportsReasoningEffort": true,
+              "supportedReasoningEfforts": [
+                "low",
+                "medium",
+                "xhigh"
+              ],
+              "reasoningEffortMap": {
+                "minimal": "low",
+                "high": "xhigh",
+                "max": "xhigh"
+              }
+            }
+          },
+          {
+            "id": "qwen3-max-2026-01-23",
+            "name": "Qwen3 Max 2026-01-23",
+            "reasoning": false,
+            "input": ["text"],
+            "contextWindow": 262144,
+            "maxTokens": 65536
+          },
+          {
+            "id": "qwen3-coder-next",
+            "name": "Qwen3 Coder Next",
+            "reasoning": false,
+            "input": ["text"],
+            "contextWindow": 262144,
+            "maxTokens": 65536
+          },
+          {
+            "id": "qwen3-coder-plus",
+            "name": "Qwen3 Coder Plus",
+            "reasoning": false,
+            "input": ["text"],
+            "contextWindow": 1000000,
+            "maxTokens": 65536
+          },
+          {
+            "id": "MiniMax-M2.5",
+            "name": "MiniMax M2.5",
             "reasoning": true,
             "input": ["text"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 202752,
-            "maxTokens": 131072
+            "contextWindow": 1000000,
+            "maxTokens": 65536
           },
           {
             "id": "glm-5",
-            "name": "glm-5",
+            "name": "GLM-5",
+            "reasoning": false,
+            "input": ["text"],
+            "contextWindow": 202752,
+            "maxTokens": 16384
+          },
+          {
+            "id": "glm-4.7",
+            "name": "GLM-4.7",
+            "reasoning": false,
+            "input": ["text"],
+            "contextWindow": 202752,
+            "maxTokens": 16384
+          },
+          {
+            "id": "kimi-k2.5",
+            "name": "Kimi K2.5",
+            "reasoning": false,
+            "input": ["text", "image"],
+            "contextWindow": 262144,
+            "maxTokens": 32768
+          }
+        ]
+      },
+      "qwen-token-plan": {
+        "baseUrl": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        "api": "openai-completions",
+        "models": [
+          {
+            "id": "qwen3.7-plus",
+            "name": "Qwen3.7 Plus",
+            "reasoning": true,
+            "input": ["text", "image"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1000000,
+            "maxTokens": 65536
+          },
+          {
+            "id": "qwen3.8-max",
+            "name": "Qwen3.8 Max",
+            "reasoning": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "cost": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0
+            },
+            "contextWindow": 1000000,
+            "maxTokens": 131072,
+            "thinkingLevelMap": {
+              "minimal": "low",
+              "high": "xhigh",
+              "max": "xhigh"
+            },
+            "compat": {
+              "codeMode": "capable",
+              "supportsReasoningEffort": true,
+              "supportedReasoningEfforts": [
+                "low",
+                "medium",
+                "xhigh"
+              ],
+              "reasoningEffortMap": {
+                "minimal": "low",
+                "high": "xhigh",
+                "max": "xhigh"
+              }
+            }
+          },
+          {
+            "id": "qwen3.8-flash",
+            "name": "Qwen3.8 Flash",
+            "reasoning": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "cost": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0
+            },
+            "contextWindow": 1000000,
+            "maxTokens": 131072,
+            "thinkingLevelMap": {
+              "minimal": "low",
+              "high": "xhigh",
+              "max": "xhigh"
+            },
+            "compat": {
+              "supportsReasoningEffort": true,
+              "supportedReasoningEfforts": [
+                "low",
+                "medium",
+                "xhigh"
+              ],
+              "reasoningEffortMap": {
+                "minimal": "low",
+                "high": "xhigh",
+                "max": "xhigh"
+              }
+            }
+          },
+          {
+            "id": "qwen3.6-plus",
+            "name": "Qwen3.6 Plus",
+            "reasoning": true,
+            "input": ["text", "image"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1000000,
+            "maxTokens": 65536
+          },
+          {
+            "id": "kimi-k2.5",
+            "name": "Kimi K2.5",
+            "reasoning": true,
+            "input": ["text", "image"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 262144,
+            "maxTokens": 98304
+          },
+          {
+            "id": "glm-5",
+            "name": "GLM-5",
             "reasoning": true,
             "input": ["text"],
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
@@ -211,7 +408,7 @@
           },
           {
             "id": "MiniMax-M2.5",
-            "name": "MiniMax-M2.5",
+            "name": "MiniMax M2.5",
             "reasoning": true,
             "input": ["text"],
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
@@ -222,12 +419,24 @@
       }
     },
     "discovery": {
-      "qwen-token-plan": "static"
+      "qwen": "runtime",
+      "qwen-token-plan": "refreshable"
+    }
+  },
+  "modelPricing": {
+    "providers": {
+      "qwen": { "modelsDev": { "provider": "alibaba" } },
+      "qwen-token-plan": { "modelsDev": { "provider": "alibaba" } }
     }
   },
   "contracts": {
     "mediaUnderstandingProviders": ["qwen"],
     "videoGenerationProviders": ["qwen"]
+  },
+  "videoGenerationProviderMetadata": {
+    "qwen": {
+      "authSignals": [{ "provider": "qwen" }]
+    }
   },
   "mediaUnderstandingProviderMetadata": {
     "qwen": {

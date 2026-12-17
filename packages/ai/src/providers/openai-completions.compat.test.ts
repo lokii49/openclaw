@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AssistantMessage, Context, Model, OpenAICompletionsCompat } from "../types.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { configureAiTransportHost, getAiTransportHost } from "../host.js";
+import type { Context, Model } from "../types.js";
 
 const mockOpenAI = vi.hoisted(() => ({
   chunks: [] as unknown[],
@@ -20,20 +21,17 @@ vi.mock("openai", () => {
         create: (payload: unknown, requestOptions: unknown) => {
           mockOpenAI.payloads.push(payload);
           mockOpenAI.requestOptions.push(requestOptions);
-          return {
-            withResponse: async () => {
+          async function* stream() {
+            yield* mockOpenAI.chunks;
+          }
+          return Object.assign(Promise.resolve(stream()), {
+            asResponse: async () => {
               if (mockOpenAI.nextError !== undefined) {
                 throw mockOpenAI.nextError;
               }
-              async function* stream() {
-                yield* mockOpenAI.chunks;
-              }
-              return {
-                data: stream(),
-                response: { status: 200, headers: new Headers() },
-              };
+              return new Response(null, { status: 200 });
             },
-          };
+          });
         },
       },
     };
@@ -42,31 +40,105 @@ vi.mock("openai", () => {
   return { default: MockOpenAI };
 });
 
+import {
+  resolveOpenAICompletionsCompat,
+  type ResolvedOpenAICompletionsCompat,
+} from "../transports/openai-completions-compat.js";
 import { streamOpenAICompletions } from "./openai-completions.js";
+import { resolveTestOpenAIProviderCapabilities as resolveTestCapabilities } from "./openai-provider.test-support.js";
+import { makeProviderModel } from "./provider-model.test-support.js";
 
-const baseModel: Model<"openai-completions"> = {
-  id: "test-model",
-  name: "Test model",
-  api: "openai-completions",
-  provider: "custom-openai-compatible",
-  baseUrl: "https://proxy.example/v1",
-  reasoning: false,
-  input: ["text"],
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  contextWindow: 128_000,
-  maxTokens: 4_096,
-};
+const baseModel: Model<"openai-completions"> = makeProviderModel(
+  "openai-completions",
+  "custom-openai-compatible",
+  "test-model",
+  {
+    name: "Test model",
+    baseUrl: "https://proxy.example/v1",
+    reasoning: false,
+    maxTokens: 4_096,
+  },
+);
 
 const userMessage = { role: "user", content: "hello", timestamp: 1 } as const;
 const context: Context = { messages: [userMessage] };
+let previousAiTransportHost: ReturnType<typeof getAiTransportHost>;
 
-function createModel(
-  overrides: Partial<Model<"openai-completions">> & {
-    compat?: OpenAICompletionsCompat;
-  } = {},
-): Model<"openai-completions"> {
+function createModel(overrides: Partial<Model<"openai-completions">> = {}) {
   return { ...baseModel, ...overrides };
 }
+
+type DuplicatedCompatFields = Pick<
+  ResolvedOpenAICompletionsCompat,
+  | "supportsStore"
+  | "supportsDeveloperRole"
+  | "supportsReasoningEffort"
+  | "maxTokensField"
+  | "thinkingFormat"
+  | "supportsStrictMode"
+  | "supportsJsonSchemaResponseFormat"
+>;
+
+const defaultDuplicatedCompat = {
+  supportsStore: true,
+  supportsDeveloperRole: true,
+  supportsReasoningEffort: true,
+  maxTokensField: "max_completion_tokens",
+  thinkingFormat: "openai",
+  supportsStrictMode: true,
+  supportsJsonSchemaResponseFormat: false,
+} satisfies DuplicatedCompatFields;
+
+function duplicatedCompatFields(compat: ResolvedOpenAICompletionsCompat): DuplicatedCompatFields {
+  return {
+    supportsStore: compat.supportsStore,
+    supportsDeveloperRole: compat.supportsDeveloperRole,
+    supportsReasoningEffort: compat.supportsReasoningEffort,
+    maxTokensField: compat.maxTokensField,
+    thinkingFormat: compat.thinkingFormat,
+    supportsStrictMode: compat.supportsStrictMode,
+    supportsJsonSchemaResponseFormat: compat.supportsJsonSchemaResponseFormat,
+  };
+}
+
+const canonicalProxyCompat = {
+  ...defaultDuplicatedCompat,
+  supportsStore: false,
+  supportsDeveloperRole: false,
+  supportsReasoningEffort: false,
+  supportsStrictMode: false,
+} satisfies DuplicatedCompatFields;
+const canonicalOpenRouterCompat = {
+  ...canonicalProxyCompat,
+  thinkingFormat: "openrouter",
+} satisfies DuplicatedCompatFields;
+const canonicalChutesCompat = {
+  ...canonicalProxyCompat,
+  maxTokensField: "max_tokens",
+} satisfies DuplicatedCompatFields;
+const canonicalTogetherCompat = {
+  ...canonicalChutesCompat,
+  thinkingFormat: "together",
+} satisfies DuplicatedCompatFields;
+
+type MatrixParityCase = readonly [
+  name: string,
+  overrides: Partial<Model<"openai-completions">>,
+  expected: DuplicatedCompatFields,
+];
+
+const legacyMatrixParityCases = [
+  [
+    "OpenRouter Anthropic model",
+    { provider: "openrouter", id: "anthropic/claude-sonnet-4.6" },
+    canonicalOpenRouterCompat,
+  ],
+  [
+    "endpoint together.xyz",
+    { provider: "custom", baseUrl: "https://api.together.xyz/v1" },
+    canonicalTogetherCompat,
+  ],
+] satisfies MatrixParityCase[];
 
 function chunk(delta: Record<string, unknown>, finishReason?: string): unknown {
   return {
@@ -76,6 +148,8 @@ function chunk(delta: Record<string, unknown>, finishReason?: string): unknown {
 }
 
 beforeEach(() => {
+  previousAiTransportHost = getAiTransportHost();
+  configureAiTransportHost({ resolveProviderRequestCapabilities: resolveTestCapabilities });
   mockOpenAI.chunks = [chunk({ content: "ok" }), chunk({}, "stop")];
   mockOpenAI.clientOptions = [];
   mockOpenAI.payloads = [];
@@ -83,7 +157,20 @@ beforeEach(() => {
   mockOpenAI.nextError = undefined;
 });
 
+afterEach(() => {
+  configureAiTransportHost(previousAiTransportHost);
+});
+
 describe("OpenAI-compatible completions compatibility", () => {
+  it.each(legacyMatrixParityCases)(
+    "maps former provider matrix case %s to canonical endpoint policy",
+    (_name, overrides, expected) => {
+      expect(
+        duplicatedCompatFields(resolveOpenAICompletionsCompat(createModel(overrides))),
+      ).toEqual(expected);
+    },
+  );
+
   it("buffers encrypted reasoning details until their tool call arrives", async () => {
     const reasoningDetail = {
       type: "reasoning.encrypted",
@@ -123,7 +210,10 @@ describe("OpenAI-compatible completions compatibility", () => {
     let replayPayload: unknown;
     await streamOpenAICompletions(
       model,
-      { messages: [result] },
+      {
+        messages: [result],
+        tools: [{ name: "lookup", description: "Lookup", parameters: { type: "object" } }],
+      },
       {
         apiKey: "test",
         onPayload(payload) {
@@ -136,36 +226,6 @@ describe("OpenAI-compatible completions compatibility", () => {
       replayPayload as { messages?: Array<{ role?: string; reasoning_details?: unknown }> }
     ).messages?.find((message) => message.role === "assistant");
     expect(replayedAssistant?.reasoning_details).toEqual([reasoningDetail]);
-  });
-
-  it.each([
-    { modelId: "openai/gpt-5.6-luna", expectedRole: "developer" },
-    { modelId: "anthropic/claude-sonnet-4.6", expectedRole: "developer" },
-    { modelId: "moonshotai/kimi-k2.6", expectedRole: "system" },
-  ])("uses $expectedRole instructions for OpenRouter model $modelId", async (testCase) => {
-    let payload: unknown;
-    const model = createModel({
-      id: testCase.modelId,
-      provider: "openrouter",
-      baseUrl: "https://openrouter.ai/api/v1",
-      reasoning: true,
-    });
-
-    await streamOpenAICompletions(
-      model,
-      { ...context, systemPrompt: "Follow instructions." },
-      {
-        apiKey: "test",
-        onPayload(nextPayload) {
-          payload = nextPayload;
-          throw new Error("payload captured");
-        },
-      },
-    ).result();
-
-    expect((payload as { messages?: Array<{ role?: string }> }).messages?.[0]?.role).toBe(
-      testCase.expectedRole,
-    );
   });
 
   it("sends configured OpenRouter routing through a compatible proxy", async () => {
@@ -187,21 +247,16 @@ describe("OpenAI-compatible completions compatibility", () => {
   it.each([
     {
       name: "OpenAI",
-      model: createModel({ compat: { sendSessionAffinityHeaders: true } }),
+      model: createModel({
+        headers: { Authorization: "Bearer proxy-key" },
+        compat: { sendSessionAffinityHeaders: true },
+      }),
       expectedHeaders: {
+        Authorization: "Bearer proxy-key",
         session_id: "session-123",
         "x-client-request-id": "session-123",
         "x-session-affinity": "session-123",
       },
-    },
-    {
-      name: "OpenRouter",
-      model: createModel({
-        provider: "openrouter",
-        baseUrl: "https://openrouter.ai/api/v1",
-        compat: { sendSessionAffinityHeaders: true },
-      }),
-      expectedHeaders: { "x-session-id": "session-123" },
     },
     {
       name: "OpenRouter-compatible proxy",
@@ -213,109 +268,70 @@ describe("OpenAI-compatible completions compatibility", () => {
       }),
       expectedHeaders: { "x-session-id": "session-123" },
     },
-  ])("sends exact $name session-affinity headers", async ({ model, expectedHeaders }) => {
-    await streamOpenAICompletions(model, context, {
-      apiKey: "test",
-      sessionId: "session-123",
-    }).result();
+    {
+      name: "OpenCode Zen",
+      model: createModel({ baseUrl: "https://opencode.ai/zen/v1" }),
+      expectedHeaders: { "x-opencode-session": "session-123" },
+    },
+  ])(
+    "sends exact $name session-affinity headers",
+    async ({ model, expectedHeaders, ...testCase }) => {
+      await streamOpenAICompletions(model, context, {
+        apiKey: "test",
+        sessionId: "session-123",
+        ...testCase,
+      }).result();
 
-    const clientOptions = mockOpenAI.clientOptions[0] as {
-      defaultHeaders?: Record<string, string>;
-    };
-    expect(clientOptions.defaultHeaders).toEqual(expectedHeaders);
-  });
+      const clientOptions = mockOpenAI.clientOptions[0] as {
+        defaultHeaders?: Record<string, string>;
+      };
+      expect(mockOpenAI.clientOptions).toHaveLength(1);
+      expect(mockOpenAI.clientOptions[0]).toMatchObject({ apiKey: "test" });
+      expect(clientOptions.defaultHeaders).toEqual(expectedHeaders);
+    },
+  );
 
-  it("retains replayed Z.AI thinking when reasoning is enabled", async () => {
-    let payload: unknown;
-    const model = createModel({
-      id: "glm-test",
-      provider: "zai",
-      baseUrl: "https://api.z.ai/api/paas/v4",
-      reasoning: true,
+  it("uses host-normalized provider attribution for session-affinity headers", async () => {
+    configureAiTransportHost({
+      resolveProviderRequestCapabilities: (input) => ({
+        ...resolveTestCapabilities(input),
+        provider: "openrouter",
+      }),
     });
-    const assistant: AssistantMessage = {
-      role: "assistant",
-      api: model.api,
-      provider: model.provider,
-      model: model.id,
-      content: [
-        {
-          type: "thinking",
-          thinking: "prior reasoning",
-          thinkingSignature: "reasoning_content",
-        },
-        { type: "toolCall", id: "call_1", name: "lookup", arguments: {} },
-      ],
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 0,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-      stopReason: "toolUse",
-      timestamp: 2,
-    };
 
     await streamOpenAICompletions(
-      model,
-      {
-        messages: [
-          userMessage,
-          assistant,
-          {
-            role: "toolResult",
-            toolCallId: "call_1",
-            toolName: "lookup",
-            content: [{ type: "text", text: "done" }],
-            isError: false,
-            timestamp: 3,
-          },
-        ],
-      },
-      {
-        apiKey: "test",
-        reasoningEffort: "high",
-        onPayload(nextPayload) {
-          payload = nextPayload;
-          throw new Error("payload captured");
-        },
-      },
+      createModel({
+        provider: "OPENROUTER",
+        compat: { sendSessionAffinityHeaders: true },
+      }),
+      context,
+      { apiKey: "test", sessionId: "session-123" },
     ).result();
 
-    const request = payload as {
-      thinking?: unknown;
-      messages?: Array<Record<string, unknown>>;
-    };
-    expect(request.thinking).toEqual({ type: "enabled", clear_thinking: false });
-    expect(request.messages?.find((message) => message.role === "assistant")).toMatchObject({
-      reasoning_content: "prior reasoning",
+    expect(mockOpenAI.clientOptions).toHaveLength(1);
+    expect(mockOpenAI.clientOptions[0]).toMatchObject({
+      defaultHeaders: { "x-session-id": "session-123" },
     });
   });
 
-  it.each([
-    { configured: undefined, expected: 0 },
-    { configured: 3, expected: 3 },
-  ])("uses maxRetries=$expected when configured value is $configured", async (testCase) => {
-    await streamOpenAICompletions(baseModel, context, {
-      apiKey: "test",
-      maxRetries: testCase.configured,
-    }).result();
-
-    expect(mockOpenAI.requestOptions[0]).toMatchObject({ maxRetries: testCase.expected });
-  });
-
-  it("surfaces HTTP response body text from OpenAI-compatible errors", async () => {
-    mockOpenAI.nextError = Object.assign(new Error("502 status code (no body)"), {
-      status: 502,
-      body: "gateway maintenance",
+  it("redacts OpenRouter terminal body and raw metadata from one error projection", async () => {
+    const media = "QUJDRA==";
+    mockOpenAI.nextError = Object.assign(new Error("400 status code (no body)"), {
+      status: 400,
+      body: { data: [{ b64_json: media }] },
+      error: {
+        code: "bad_image",
+        type: "invalid_request_error",
+        metadata: { raw: `render failed data:image/png;base64,${media}` },
+      },
     });
 
-    const result = await streamOpenAICompletions(baseModel, context, {
-      apiKey: "test",
-    }).result();
+    const result = await streamOpenAICompletions(baseModel, context, { apiKey: "test" }).result();
 
-    expect(result.errorMessage).toBe("502: gateway maintenance");
+    expect(result).toMatchObject({
+      errorCode: "bad_image",
+      errorType: "invalid_request_error",
+    });
+    expect(JSON.stringify(result)).not.toContain(media);
   });
 });

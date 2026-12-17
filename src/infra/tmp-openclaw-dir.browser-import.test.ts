@@ -1,4 +1,3 @@
-// Covers browser-safe importing of temp-dir helpers with fs shims.
 import { Buffer } from "node:buffer";
 import crypto from "node:crypto";
 import { expectDefined } from "@openclaw/normalization-core";
@@ -20,7 +19,7 @@ describe("tmp-openclaw-dir browser-safe import", () => {
           loader: "js",
         }));
         pluginBuild.onLoad({ filter: /^node:os$/, namespace: "node-browser-shim" }, () => ({
-          contents: 'export const tmpdir = () => "/tmp";',
+          contents: 'export const tmpdir = () => "/tmp"; export default { tmpdir };',
           loader: "js",
         }));
         pluginBuild.onLoad({ filter: /^node:path$/, namespace: "node-browser-shim" }, () => ({
@@ -37,9 +36,9 @@ describe("tmp-openclaw-dir browser-safe import", () => {
       plugins: [nodeShimPlugin],
       stdin: {
         contents: `
-          import { POSIX_OPENCLAW_TMP_DIR, resolvePreferredOpenClawTmpDir } from "./src/infra/tmp-openclaw-dir.ts";
+          import { DEFAULT_POSIX_TMP_ROOT, resolvePreferredOpenClawTmpDir } from "./src/infra/tmp-openclaw-dir.ts";
           globalThis.${resultKey} = {
-            posixTmpDir: POSIX_OPENCLAW_TMP_DIR,
+            posixTmpDir: DEFAULT_POSIX_TMP_ROOT,
             resolverType: typeof resolvePreferredOpenClawTmpDir,
           };
         `,

@@ -1,27 +1,29 @@
-// Exposes generic path guard helpers with fs-safe defaults.
 import path from "node:path";
-import "./fs-safe-defaults.js";
+import { isPathInside } from "@openclaw/fs-safe/path";
 
-// Generic path guard facade for containment checks and safe relative paths.
 export {
+  hasNodeErrorCode,
   isNotFoundPathError,
-  isPathInside,
   normalizeWindowsPathForComparison,
   safeStatSync,
 } from "@openclaw/fs-safe/path";
+export { isPathInside };
 
-/**
- * Normalize a Windows path for boundary math whose result is handed back to callers.
- *
- * Unlike `normalizeWindowsPathForComparison`, this preserves case: `path.win32.relative`
- * already matches roots case-insensitively, so lowercasing only corrupts the returned
- * relative path — and callers create files from it on a case-preserving filesystem.
- * Extended-length prefix stripping stays, or `\\?\`-prefixed inputs read as boundary escapes.
- */
+export function relativePathEscapesRoot(relativePath: string): boolean {
+  return (
+    relativePath === ".." ||
+    relativePath.startsWith("../") ||
+    relativePath.startsWith("..\\") ||
+    path.isAbsolute(relativePath)
+  );
+}
+
+export function isPathStrictlyInside(root: string, target: string): boolean {
+  return isPathInside(root, target) && !isPathInside(target, root);
+}
+
 export function normalizeWindowsPathPreservingCase(input: string): string {
-  // Mirrors normalizeWindowsPathForComparison step for step, minus the lowercasing,
-  // so the only behavior that shifts is the case of the characters handed back.
-  const normalized = path.win32.normalize(input).trim();
+  const normalized = path.win32.normalize(input);
   if (!normalized.startsWith("\\\\?\\")) {
     return normalized;
   }

@@ -1,127 +1,185 @@
-import { describe, expect, it, vi } from "vitest";
-import type { TemplateContext } from "../templating.js";
+import { expectDefined } from "@openclaw/normalization-core";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  getDiagnosticSessionActivitySnapshot,
+  markDiagnosticEmbeddedRunStarted,
+  resetDiagnosticRunActivityForTest,
+} from "../../logging/diagnostic-run-activity.js";
+import { markDiagnosticModelStartedForTest } from "../../logging/diagnostic-run-activity.test-support.js";
+import { POSSIBLE_TOOL_SIDE_EFFECTS_NOTE } from "../../shared/assistant-error-format.js";
+import type { PartialReplyPayload } from "../get-reply-options.types.js";
 import type { GetReplyOptions } from "../types.js";
 import {
   setupAgentRunnerExecutionTestState,
-  getRunAgentTurnWithFallback,
+  getExecuteAgentTurnForTest,
   createMockTypingSignaler,
-  createFollowupRun,
-  requireRecord,
   expectRecordFields,
   expectNoMockCallWithFields,
-  requireMockCallArgWithFields,
   createMinimalRunAgentTurnParams,
 } from "./agent-runner-execution.test-support.js";
-import type {
-  FallbackRunnerParams,
-  EmbeddedAgentParams,
-} from "./agent-runner-execution.test-support.js";
+import type { EmbeddedAgentParams } from "./agent-runner-execution.test-support.js";
+import type { AgentTurnParams } from "./agent-runner-execution.types.js";
 
-const state = setupAgentRunnerExecutionTestState();
+const sanitizerState = vi.hoisted(() => ({
+  sanitizeUserFacingText: vi.fn(),
+}));
 
-describe("runAgentTurnWithFallback: lifecycle progress", () => {
-  it("forwards item lifecycle events to reply options", async () => {
-    const onItemEvent = vi.fn();
+vi.mock("../../agents/embedded-agent-helpers/sanitize-user-facing-text.js", async () => {
+  const actual = await vi.importActual<
+    typeof import("../../agents/embedded-agent-helpers/sanitize-user-facing-text.js")
+  >("../../agents/embedded-agent-helpers/sanitize-user-facing-text.js");
+  sanitizerState.sanitizeUserFacingText.mockImplementation(actual.sanitizeUserFacingText);
+  return {
+    ...actual,
+    sanitizeUserFacingText: (...args: Parameters<typeof actual.sanitizeUserFacingText>) =>
+      sanitizerState.sanitizeUserFacingText(...args),
+  };
+});
+
+const state = await setupAgentRunnerExecutionTestState();
+const executeAgentTurn = await getExecuteAgentTurnForTest();
+const emitAgentEvent = vi.mocked((await import("../../infra/agent-events.js")).emitAgentEvent);
+const finalResult = () => ({ payloads: [{ text: "final" }], meta: {} });
+type AgentEvent = Parameters<NonNullable<EmbeddedAgentParams["onAgentEvent"]>>[0];
+
+async function sendEvents(params: EmbeddedAgentParams, events: AgentEvent[]) {
+  for (const event of events) {
+    await params.onAgentEvent?.(event);
+  }
+  return finalResult();
+}
+
+function mockEvents(events: AgentEvent[]) {
+  state.runEmbeddedAgentMock.mockImplementationOnce((params: EmbeddedAgentParams) =>
+    sendEvents(params, events),
+  );
+}
+
+function toolStart(name: string, args: Record<string, unknown>, extra = {}): AgentEvent {
+  return { stream: "tool", data: { name, phase: "start", args, ...extra } };
+}
+
+function itemStart(name: string, extra: Record<string, unknown>): AgentEvent {
+  return { stream: "item", data: { name, phase: "start", status: "running", ...extra } };
+}
+
+function lifecycle(data: Record<string, unknown>): AgentEvent {
+  return { stream: "lifecycle", data };
+}
+
+function terminalEventsForRun(runId: string) {
+  return emitAgentEvent.mock.calls
+    .map(([event]) => event)
+    .filter(
+      (event) =>
+        event.runId === runId &&
+        event.stream === "lifecycle" &&
+        (event.data.phase === "end" || event.data.phase === "error"),
+    );
+}
+
+function terminalData(runId: string, sessionKey?: string) {
+  const events = terminalEventsForRun(runId);
+  expect(events).toHaveLength(1);
+  const event = expectDefined(events[0], "terminal event");
+  if (sessionKey) {
+    expectRecordFields(event, { sessionKey });
+  }
+  return event.data;
+}
+
+beforeEach(() => {
+  sanitizerState.sanitizeUserFacingText.mockClear();
+  resetDiagnosticRunActivityForTest();
+});
+
+async function executeTestTurn(
+  params?: Parameters<typeof createMinimalRunAgentTurnParams>[0],
+  overrides?: Partial<AgentTurnParams>,
+) {
+  return executeAgentTurn({ ...createMinimalRunAgentTurnParams(params), ...overrides });
+}
+
+function executeOptions(opts: GetReplyOptions) {
+  return executeTestTurn({ opts }, { commandBody: "hello" });
+}
+
+describe("executeAgentTurn: lifecycle progress", () => {
+  it("keeps operational agent events from resetting repeated request evidence", async () => {
     state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
-      await params.onAgentEvent?.({
-        stream: "item",
-        data: {
-          itemId: "tool:read-1",
-          toolCallId: "read-1",
-          kind: "tool",
-          title: "read",
-          name: "read",
-          phase: "start",
-          status: "running",
+      const sessionId = params.sessionId ?? "session";
+      const sessionKey = params.sessionKey ?? "main";
+      markDiagnosticEmbeddedRunStarted({ sessionId, sessionKey, runId: params.runId });
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        markDiagnosticModelStartedForTest({
+          sessionId,
+          sessionKey,
+          runId: params.runId,
+          provider: "mock",
+          model: "request-model",
+          observationUnit: "request",
+        });
+      }
+      expect(
+        getDiagnosticSessionActivitySnapshot({ sessionId, sessionKey })
+          .repeatedRequestNoProgressAgeMs,
+      ).toBe(0);
+
+      for (const event of [
+        {
+          stream: "item",
+          data: { kind: "preamble", phase: "update", progressText: "Working" },
         },
-      });
-      return { payloads: [{ text: "final" }], meta: {} };
+        { stream: "tool", data: { phase: "start", name: "read", toolCallId: "call-1" } },
+        {
+          stream: "tool",
+          data: { phase: "result", name: "read", toolCallId: "call-1", isError: false },
+        },
+        { stream: "item", data: { phase: "end", status: "completed", itemId: "item-1" } },
+        { stream: "thinking", data: { delta: "internal" } },
+        { stream: "custom.runtime", data: { status: "ready" } },
+      ]) {
+        await params.onAgentEvent?.(event);
+      }
+      expect(
+        getDiagnosticSessionActivitySnapshot({ sessionId, sessionKey })
+          .repeatedRequestNoProgressAgeMs,
+      ).toBeGreaterThanOrEqual(0);
+      return finalResult();
     });
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const pendingToolTasks = new Set<Promise<void>>();
-    const typingSignals = createMockTypingSignaler();
-    const result = await runAgentTurnWithFallback({
-      commandBody: "hello",
-      followupRun: createFollowupRun(),
-      sessionCtx: {
-        Provider: "whatsapp",
-        MessageSid: "msg",
-      } as unknown as TemplateContext,
-      opts: {
-        onItemEvent,
-      } satisfies GetReplyOptions,
-      typingSignals,
-      blockReplyPipeline: null,
-      blockStreamingEnabled: false,
-      resolvedBlockStreamingBreak: "message_end",
-      applyReplyToMode: (payload) => payload,
-      shouldEmitToolResult: () => true,
-      shouldEmitToolOutput: () => false,
-      pendingToolTasks,
-      resetSessionAfterRoleOrderingConflict: async () => false,
-      isHeartbeat: false,
-      sessionKey: "main",
-      getActiveSessionEntry: () => undefined,
-      resolvedVerboseLevel: "off",
-    });
-
-    await Promise.all(pendingToolTasks);
-
-    expect(result.kind).toBe("success");
-    expect(onItemEvent).toHaveBeenCalledWith({
-      itemId: "tool:read-1",
-      toolCallId: "read-1",
-      kind: "tool",
-      title: "read",
-      name: "read",
-      phase: "start",
-      status: "running",
-    });
+    await executeTestTurn();
   });
 
-  it("skips channel item progress when a matching tool event carries the progress", async () => {
+  it("forwards suppression facts alongside the matching raw tool event", async () => {
     const onItemEvent = vi.fn();
     const onToolStart = vi.fn();
-    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
-      await params.onAgentEvent?.({
-        stream: "item",
-        data: {
-          itemId: "cmd-1",
-          toolCallId: "cmd-1",
-          kind: "command",
-          title: "Command",
-          name: "bash",
-          phase: "start",
-          status: "running",
-          suppressChannelProgress: true,
-        },
-      });
-      await params.onAgentEvent?.({
-        stream: "tool",
-        data: {
-          itemId: "cmd-1",
-          toolCallId: "cmd-1",
-          name: "bash",
-          phase: "start",
-          args: { command: "pnpm test" },
-        },
-      });
-      return { payloads: [{ text: "final" }], meta: {} };
-    });
-
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      ...createMinimalRunAgentTurnParams({
-        opts: {
-          onItemEvent,
-          onToolStart,
-        } satisfies GetReplyOptions,
+    mockEvents([
+      itemStart("bash", {
+        itemId: "cmd-1",
+        toolCallId: "cmd-1",
+        kind: "command",
+        title: "Command",
+        suppressChannelProgress: true,
       }),
+      toolStart(
+        "bash",
+        { command: "pnpm test" },
+        {
+          itemId: "cmd-1",
+          toolCallId: "cmd-1",
+        },
+      ),
+    ]);
+
+    const result = await executeTestTurn({
+      opts: { onItemEvent, onToolStart } satisfies GetReplyOptions,
     });
 
     expect(result.kind).toBe("success");
-    expect(onItemEvent).not.toHaveBeenCalled();
+    expect(onItemEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ itemId: "cmd-1", suppressChannelProgress: true }),
+    );
     expect(onToolStart).toHaveBeenCalledWith({
       itemId: "cmd-1",
       toolCallId: "cmd-1",
@@ -132,116 +190,28 @@ describe("runAgentTurnWithFallback: lifecycle progress", () => {
     });
   });
 
-  it("preserves suppressed item progress when no tool-start callback is registered", async () => {
-    const onItemEvent = vi.fn();
-    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
-      await params.onAgentEvent?.({
-        stream: "item",
-        data: {
-          itemId: "cmd-1",
-          toolCallId: "cmd-1",
-          kind: "command",
-          title: "Command",
-          name: "bash",
-          phase: "start",
-          status: "running",
-          suppressChannelProgress: true,
-        },
-      });
-      await params.onAgentEvent?.({
-        stream: "tool",
-        data: {
-          itemId: "cmd-1",
-          toolCallId: "cmd-1",
-          name: "bash",
-          phase: "start",
-          args: { command: "pnpm test" },
-        },
-      });
-      return { payloads: [{ text: "final" }], meta: {} };
-    });
-
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      ...createMinimalRunAgentTurnParams({
-        opts: {
-          onItemEvent,
-        } satisfies GetReplyOptions,
-      }),
-    });
-
-    expect(result.kind).toBe("success");
-    expect(onItemEvent).toHaveBeenCalledWith({
-      itemId: "cmd-1",
-      toolCallId: "cmd-1",
-      kind: "command",
-      title: "Command",
-      name: "bash",
-      phase: "start",
-      status: "running",
-    });
-  });
-
-  it("hides internal lifecycle events while preserving visible tool progress", async () => {
+  it("forwards quiet item facts while keeping hidden raw tool starts private", async () => {
     const onItemEvent = vi.fn();
     const onToolStart = vi.fn();
-    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
-      await params.onAgentEvent?.({
-        stream: "tool",
-        data: {
-          name: "exec",
-          phase: "start",
-          args: { command: "pwd" },
-        },
-      });
-      await params.onAgentEvent?.({
-        stream: "item",
-        data: {
-          itemId: "tool:exec-1",
-          kind: "tool",
-          title: "exec pwd",
-          name: "exec",
-          phase: "start",
-          status: "running",
-        },
-      });
-      await params.onAgentEvent?.({
-        stream: "tool",
-        data: {
-          name: "wait",
-          phase: "start",
-          args: { runId: "ordinary_wait" },
-        },
-      });
-      await params.onAgentEvent?.({
-        stream: "tool",
-        data: {
-          name: "wait",
-          phase: "start",
-          args: { runId: "cm_1" },
-          hideFromChannelProgress: true,
-        },
-      });
-      await params.onAgentEvent?.({
-        stream: "item",
-        data: {
-          itemId: "tool:wait-1",
-          kind: "tool",
-          title: "wait",
-          name: "wait",
-          phase: "start",
-          status: "running",
-          hideFromChannelProgress: true,
-        },
-      });
-      return { payloads: [{ text: "final" }], meta: {} };
-    });
-
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      ...createMinimalRunAgentTurnParams({
-        opts: { onItemEvent, onToolStart } satisfies GetReplyOptions,
+    mockEvents([
+      toolStart("exec", { command: "pwd" }),
+      itemStart("exec", {
+        itemId: "tool:exec-1",
+        kind: "tool",
+        title: "exec pwd",
       }),
+      toolStart("wait", { runId: "ordinary_wait" }),
+      toolStart("wait", { runId: "cm_1" }, { hideFromChannelProgress: true }),
+      itemStart("wait", {
+        itemId: "tool:wait-1",
+        kind: "tool",
+        title: "wait",
+        hideFromChannelProgress: true,
+      }),
+    ]);
+
+    const result = await executeTestTurn({
+      opts: { onItemEvent, onToolStart } satisfies GetReplyOptions,
     });
 
     expect(result.kind).toBe("success");
@@ -252,45 +222,13 @@ describe("runAgentTurnWithFallback: lifecycle progress", () => {
     expect(onToolStart).toHaveBeenCalledWith(
       expect.objectContaining({ name: "wait", phase: "start" }),
     );
-    expect(onItemEvent).toHaveBeenCalledTimes(1);
+    expect(onItemEvent).toHaveBeenCalledTimes(2);
     expect(onItemEvent).toHaveBeenCalledWith(
       expect.objectContaining({ name: "exec", phase: "start" }),
     );
-  });
-
-  it("forwards raw tool progress detail mode to tool-start reply options", async () => {
-    const onToolStart = vi.fn();
-    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
-      await params.onAgentEvent?.({
-        stream: "tool",
-        data: {
-          name: "exec",
-          phase: "start",
-          args: { command: "pnpm test -- --watch=false" },
-        },
-      });
-      return { payloads: [{ text: "final" }], meta: {} };
-    });
-
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      ...createMinimalRunAgentTurnParams({
-        opts: {
-          onToolStart,
-        } satisfies GetReplyOptions,
-      }),
-      toolProgressDetail: "raw",
-    });
-
-    expect(result.kind).toBe("success");
-    expect(onToolStart).toHaveBeenCalledWith({
-      itemId: undefined,
-      toolCallId: undefined,
-      name: "exec",
-      phase: "start",
-      args: { command: "pnpm test -- --watch=false" },
-      detailMode: "raw",
-    });
+    expect(onItemEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "wait", hideFromChannelProgress: true }),
+    );
   });
 
   it("fires tool-start progress before slow typing signals resolve for best-effort agent events", async () => {
@@ -304,26 +242,14 @@ describe("runAgentTurnWithFallback: lifecycle progress", () => {
         }),
     );
     state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
-      void params.onAgentEvent?.({
-        stream: "tool",
-        data: {
-          name: "exec",
-          phase: "start",
-          args: { command: "echo hi" },
-        },
-      });
+      void params.onAgentEvent?.(toolStart("exec", { command: "echo hi" }));
       await Promise.resolve();
       await Promise.resolve();
-      return { payloads: [{ text: "final" }], meta: {} };
+      return finalResult();
     });
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      ...createMinimalRunAgentTurnParams({
-        opts: {
-          onToolStart,
-        } satisfies GetReplyOptions,
-      }),
+    const result = await executeTestTurn({
+      opts: { onToolStart } satisfies GetReplyOptions,
       typingSignals,
     });
 
@@ -342,9 +268,11 @@ describe("runAgentTurnWithFallback: lifecycle progress", () => {
       await Promise.resolve();
     }
   });
-
   it("starts presentation callbacks in source order while typing signals are slow", async () => {
     const callbackOrder: string[] = [];
+    const record = (event: string) => () => {
+      callbackOrder.push(event);
+    };
     let releaseTyping: (() => void) | undefined;
     const typingPending = new Promise<void>((resolve) => {
       releaseTyping = resolve;
@@ -360,41 +288,21 @@ describe("runAgentTurnWithFallback: lifecycle progress", () => {
       void params.onPartialReply?.({ text: "answer before tool" });
       void params.onReasoningStream?.({ text: "reasoning before tool" });
       void params.onReasoningEnd?.();
-      void params.onAgentEvent?.({
-        stream: "tool",
-        data: {
-          name: "exec",
-          phase: "start",
-          args: { command: "echo hi" },
-        },
-      });
+      void params.onAgentEvent?.(toolStart("exec", { command: "echo hi" }));
       await Promise.resolve();
       await Promise.resolve();
-      return { payloads: [{ text: "final" }], meta: {} };
+      return finalResult();
     });
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      ...createMinimalRunAgentTurnParams({
-        opts: {
-          preserveProgressCallbackStartOrder: true,
-          onAssistantMessageStart: () => {
-            callbackOrder.push("message-start");
-          },
-          onPartialReply: () => {
-            callbackOrder.push("partial");
-          },
-          onReasoningStream: () => {
-            callbackOrder.push("reasoning");
-          },
-          onReasoningEnd: () => {
-            callbackOrder.push("reasoning-end");
-          },
-          onToolStart: () => {
-            callbackOrder.push("tool");
-          },
-        } satisfies GetReplyOptions,
-      }),
+    const result = await executeTestTurn({
+      opts: {
+        preserveProgressCallbackStartOrder: true,
+        onAssistantMessageStart: record("message-start"),
+        onPartialReply: record("partial"),
+        onReasoningStream: record("reasoning"),
+        onReasoningEnd: record("reasoning-end"),
+        onToolStart: record("tool"),
+      } satisfies GetReplyOptions,
       typingSignals,
     });
 
@@ -413,25 +321,70 @@ describe("runAgentTurnWithFallback: lifecycle progress", () => {
     }
   });
 
+  it("keeps an answer preview behind tool notices waiting to enter delivery", async () => {
+    const firstNotice = "First tool notice";
+    const secondNotice = "Second tool notice";
+    const answerPreview = "Answer preview";
+    const firstNoticeWaiting = Promise.withResolvers<void>();
+    const releaseFirstNotice = Promise.withResolvers<void>();
+    const visible: string[] = [];
+    let visibleWhileNoticeWasWaiting: string[] | undefined;
+    const typingSignals = createMockTypingSignaler();
+    vi.mocked(typingSignals.signalTextDelta).mockImplementation(async (text) => {
+      if (text === firstNotice) {
+        firstNoticeWaiting.resolve();
+        await releaseFirstNotice.promise;
+      }
+    });
+
+    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
+      const onToolResult = expectDefined(params.onToolResult, "tool result callback");
+      const onPartialReply = expectDefined(params.onPartialReply, "partial reply callback");
+      const notices = [onToolResult({ text: firstNotice }), onToolResult({ text: secondNotice })];
+      await firstNoticeWaiting.promise;
+      const preview = onPartialReply({ text: answerPreview });
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      visibleWhileNoticeWasWaiting = [...visible];
+      releaseFirstNotice.resolve();
+      await Promise.all([...notices, preview]);
+      return finalResult();
+    });
+
+    const result = await executeTestTurn({
+      typingSignals,
+      opts: {
+        preserveProgressCallbackStartOrder: true,
+        onToolResult: ({ text }) => {
+          visible.push(text ?? "");
+        },
+        onPartialReply: ({ text }) => {
+          visible.push(text ?? "");
+        },
+      },
+    });
+
+    expect(result.kind).toBe("success");
+    expect(visibleWhileNoticeWasWaiting).toEqual([]);
+    expect(visible).toEqual([firstNotice, secondNotice, answerPreview]);
+  });
+
   it("starts typing when a presentation callback throws inline", async () => {
     state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
       await expect(params.onPartialReply?.({ text: "before failure" })).rejects.toThrow(
         "presentation failed",
       );
-      return { payloads: [{ text: "final" }], meta: {} };
+      return finalResult();
     });
     const typingSignals = createMockTypingSignaler();
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-
-    const result = await runAgentTurnWithFallback({
-      ...createMinimalRunAgentTurnParams({
-        opts: {
-          preserveProgressCallbackStartOrder: true,
-          onPartialReply: () => {
-            throw new Error("presentation failed");
-          },
+    const result = await executeTestTurn({
+      opts: {
+        preserveProgressCallbackStartOrder: true,
+        onPartialReply: () => {
+          throw new Error("presentation failed");
         },
-      }),
+      },
       typingSignals,
     });
 
@@ -439,44 +392,46 @@ describe("runAgentTurnWithFallback: lifecycle progress", () => {
     expect(typingSignals.signalTextDelta).toHaveBeenCalledWith("before failure");
   });
 
-  it("leaves Codex app-server telemetry publication to the harness", async () => {
-    const agentEvents = await import("../../infra/agent-events.js");
-    const emitAgentEvent = vi.mocked(agentEvents.emitAgentEvent);
+  it("materializes sanitizer-empty partial text to undefined", async () => {
+    let captured: PartialReplyPayload | undefined;
+    const typingSignals = createMockTypingSignaler();
     state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
-      await params.onAgentEvent?.({
+      await params.onPartialReply?.({ text: "[tool calls omitted]" });
+      return { payloads: [], meta: {} };
+    });
+
+    await executeTestTurn(
+      {
+        opts: {
+          onPartialReply: (payload) => {
+            captured = payload;
+          },
+        },
+      },
+      { typingSignals },
+    );
+
+    expect(captured).toBeDefined();
+    expect(sanitizerState.sanitizeUserFacingText).not.toHaveBeenCalled();
+    expect(captured?.text).toBeUndefined();
+    expect(captured?.text).toBeUndefined();
+    expect(sanitizerState.sanitizeUserFacingText).toHaveBeenCalledTimes(1);
+    expect(typingSignals.signalTextDelta).toHaveBeenCalledWith("[tool calls omitted]");
+  });
+
+  it("leaves Codex app-server telemetry publication to the harness", async () => {
+    mockEvents([
+      {
         stream: "codex_app_server.guardian",
         sessionKey: "agent:main:subagent:codex-child",
         data: {
           phase: "blocked",
           message: "command requires approval",
         },
-      });
-      return { payloads: [{ text: "final" }], meta: {} };
-    });
+      },
+    ]);
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      commandBody: "hello",
-      followupRun: createFollowupRun(),
-      sessionCtx: {
-        Provider: "whatsapp",
-        MessageSid: "msg",
-      } as unknown as TemplateContext,
-      opts: { runId: "run-codex" } as GetReplyOptions,
-      typingSignals: createMockTypingSignaler(),
-      blockReplyPipeline: null,
-      blockStreamingEnabled: false,
-      resolvedBlockStreamingBreak: "message_end",
-      applyReplyToMode: (payload) => payload,
-      shouldEmitToolResult: () => true,
-      shouldEmitToolOutput: () => false,
-      pendingToolTasks: new Set(),
-      resetSessionAfterRoleOrderingConflict: async () => false,
-      isHeartbeat: false,
-      sessionKey: "main",
-      getActiveSessionEntry: () => undefined,
-      resolvedVerboseLevel: "off",
-    });
+    const result = await executeOptions({ runId: "run-codex" });
 
     expect(result.kind).toBe("success");
     expectNoMockCallWithFields(emitAgentEvent, {
@@ -485,104 +440,257 @@ describe("runAgentTurnWithFallback: lifecycle progress", () => {
     });
   });
 
-  it("emits an embedded lifecycle terminal backstop when the runner returns without one", async () => {
-    const agentEvents = await import("../../infra/agent-events.js");
-    const emitAgentEvent = vi.mocked(agentEvents.emitAgentEvent);
+  it("publishes the timeout explanation and records failed dispatch through the lifecycle backstop", async () => {
+    const onAgentRunTerminalOutcome = vi.fn();
+    const timeoutText = "Request timed out before a response was generated. Please try again.";
     state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
-      await params.onAgentEvent?.({
-        stream: "lifecycle",
-        data: { phase: "start", startedAt: 1_000 },
-      });
+      await params.onAgentEvent?.(lifecycle({ phase: "start", startedAt: 1_000 }));
       return {
-        payloads: [{ text: "Request timed out before a response was generated.", isError: true }],
-        meta: { aborted: true, livenessState: "blocked", replayInvalid: true },
+        payloads: [
+          { text: "An earlier tool failed.", isError: true },
+          { text: timeoutText, isError: true },
+        ],
+        meta: {
+          error: { kind: "incomplete_turn", message: timeoutText, fallbackSafe: false },
+          aborted: false,
+          stopReason: "timeout",
+          timeoutPhase: "provider",
+          providerStarted: true,
+          livenessState: "blocked",
+          replayInvalid: false,
+        },
       };
     });
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      commandBody: "hello",
-      followupRun: createFollowupRun(),
-      sessionCtx: {
-        Provider: "whatsapp",
-        MessageSid: "msg",
-      } as unknown as TemplateContext,
-      opts: { runId: "run-timeout" } as GetReplyOptions,
-      typingSignals: createMockTypingSignaler(),
-      blockReplyPipeline: null,
-      blockStreamingEnabled: false,
-      resolvedBlockStreamingBreak: "message_end",
-      applyReplyToMode: (payload) => payload,
-      shouldEmitToolResult: () => true,
-      shouldEmitToolOutput: () => false,
-      pendingToolTasks: new Set(),
-      resetSessionAfterRoleOrderingConflict: async () => false,
-      isHeartbeat: false,
-      sessionKey: "main",
-      getActiveSessionEntry: () => undefined,
-      resolvedVerboseLevel: "off",
-    });
+    const result = await executeOptions({ runId: "run-timeout", onAgentRunTerminalOutcome });
 
     expect(result.kind).toBe("success");
-    const lifecycleEvent = requireRecord(
-      requireMockCallArgWithFields(
-        emitAgentEvent,
-        { runId: "run-timeout", sessionKey: "main", stream: "lifecycle" },
-        "agent event",
-      ),
-      "agent event",
-    );
-    expectRecordFields(lifecycleEvent, {
-      runId: "run-timeout",
-      sessionKey: "main",
-      stream: "lifecycle",
-    });
-    const lifecycleData = requireRecord(lifecycleEvent.data, "lifecycle data");
+    expect(onAgentRunTerminalOutcome).toHaveBeenCalledExactlyOnceWith("failed");
+    const lifecycleData = terminalData("run-timeout", "main");
     expectRecordFields(lifecycleData, {
-      phase: "end",
+      phase: "error",
+      error: timeoutText,
       startedAt: 1_000,
-      aborted: true,
+      aborted: false,
+      stopReason: "timeout",
+      timeoutPhase: "provider",
+      providerStarted: true,
       livenessState: "blocked",
-      replayInvalid: true,
+      replayInvalid: false,
     });
     expect(typeof lifecycleData.endedAt).toBe("number");
   });
 
+  it.each([false, true])("keeps the settled refusal warning (deferred=%s)", async (deferred) => {
+    const refusal =
+      "The provider refused this request (category: reasoning_extraction). Revise the request and try again.";
+    const settled = `${refusal} ${POSSIBLE_TOOL_SIDE_EFFECTS_NOTE}`;
+    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
+      await sendEvents(params, [
+        lifecycle({ phase: "start" }),
+        ...(deferred ? [lifecycle({ phase: "finishing", error: refusal })] : []),
+      ]);
+      return {
+        payloads: [{ text: refusal, isError: true }],
+        meta: {
+          error: { kind: "incomplete_turn", message: settled, fallbackSafe: false },
+          stopReason: "error",
+        },
+      };
+    });
+    await executeTestTurn({ opts: { runId: "run-settled-refusal" } });
+    expectRecordFields(terminalData("run-settled-refusal"), { phase: "error", error: settled });
+  });
+
+  it("preserves the selected fallback without a lifecycle callback", async () => {
+    const text = "No tool ran for that call. Check the request and try again.";
+    const refusal =
+      "The provider refused this request (category: reasoning_extraction). Revise the request and try again.";
+    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
+      await sendEvents(params, [lifecycle({ phase: "start" })]);
+      return {
+        payloads: [{ text, isError: true }],
+        meta: {
+          error: { kind: "incomplete_turn", message: refusal, fallbackSafe: false },
+          stopReason: "error",
+        },
+      };
+    });
+    const result = await executeTestTurn({ opts: { runId: "run-selected-payload" } });
+    expect(result).toMatchObject({ runResult: { payloads: [{ text, isError: true }] } });
+    expectRecordFields(terminalData("run-selected-payload"), { phase: "error", error: text });
+  });
+
+  it("preserves explicit deferred guidance over distinct timeout metadata and payload errors", async () => {
+    const deferredError = "Reconnect the selected provider, then try again.";
+    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
+      await sendEvents(params, [
+        lifecycle({ phase: "start" }),
+        lifecycle({ phase: "finishing", error: deferredError, livenessState: "blocked" }),
+      ]);
+      return {
+        payloads: [{ text: "Rendered payload diagnostic.", isError: true }],
+        meta: {
+          error: { kind: "incomplete_turn", message: "Internal provider diagnostic." },
+          stopReason: "timeout",
+          timeoutPhase: "provider",
+        },
+      };
+    });
+
+    await executeTestTurn({ opts: { runId: "run-deferred-diagnostic" } });
+
+    const terminalEvents = terminalEventsForRun("run-deferred-diagnostic");
+    expect(terminalEvents).toHaveLength(1);
+    const lifecycleEvent = expectDefined(terminalEvents[0], "terminal lifecycle event");
+    expectRecordFields(lifecycleEvent.data, {
+      phase: "error",
+      error: deferredError,
+    });
+    expect(JSON.stringify(lifecycleEvent)).not.toContain("Internal provider diagnostic.");
+    expect(JSON.stringify(lifecycleEvent)).not.toContain("Rendered payload diagnostic.");
+  });
+
+  it("keeps the request limit visible in both chat history and the channel reply", async () => {
+    const runId = "run-provider-request-ceiling";
+    const text =
+      "This request needs 12,444 tokens. Your limit is 8,000. Try another model or provider.";
+    state.isContextOverflowErrorMock.mockReturnValue(true);
+    state.runEmbeddedAgentMock.mockResolvedValueOnce({
+      payloads: [{ text, isError: true }],
+      meta: {
+        error: {
+          kind: "context_overflow",
+          message: "413 Request too large on tokens per minute (TPM): Limit 8000, Requested 12444",
+        },
+      },
+    });
+
+    expect(await executeTestTurn({ opts: { runId } })).toMatchObject({
+      kind: "final",
+      payload: { text },
+    });
+    expect(terminalData(runId)).toMatchObject({ errorNotice: text, summaryAsTitle: true });
+  });
+
+  it.each([false, true])("keeps the recovery notice (overflow: %s)", async (overflow) => {
+    state.isContextOverflowErrorMock.mockReturnValue(overflow);
+    const recoveryText = overflow
+      ? "Auto-compaction failed after the provider rejected the prompt, so this conversation no longer fits. Use /reset (or /new) to start a fresh session, or use a larger-context model."
+      : "Auto-compaction could not reach the model provider before the next model request. Try again or run /compact.";
+    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
+      await sendEvents(params, [
+        lifecycle({ phase: "start" }),
+        lifecycle({
+          phase: "finishing",
+          error:
+            "Context overflow: prompt too large for the model. Try /reset (or /new) to start a fresh session, or use a larger-context model.",
+        }),
+      ]);
+      return {
+        payloads: [{ text: recoveryText, isError: true }],
+        meta: {
+          finalAssistantVisibleText: recoveryText,
+          error: {
+            kind: "compaction_failure",
+            message: overflow
+              ? "Summarization failed: request exceeds the maximum size"
+              : "Auto-compaction failed: 502",
+          },
+        },
+      };
+    });
+
+    expect(
+      await executeTestTurn({ opts: { runId: "run-compaction-recovery-failure" } }),
+    ).toMatchObject({
+      runResult: { payloads: [{ text: recoveryText, isError: true }] },
+    });
+
+    const terminalEvents = terminalEventsForRun("run-compaction-recovery-failure");
+    expect(terminalEvents).toHaveLength(1);
+    expectRecordFields(expectDefined(terminalEvents[0], "terminal lifecycle event").data, {
+      phase: "error",
+      error: recoveryText,
+      errorNotice: recoveryText,
+    });
+  });
+
+  it("does not turn a tool error into terminal failure for a successful run", async () => {
+    const stopReason = "completed";
+    const aborted = false;
+    const onAgentRunTerminalOutcome = vi.fn();
+    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
+      await params.onAgentEvent?.(lifecycle({ phase: "start" }));
+      return {
+        payloads: [
+          { text: "A tool timed out before the run settled.", isError: true },
+          { text: "Settled output." },
+        ],
+        meta: { stopReason, aborted, replayInvalid: false },
+      };
+    });
+
+    const result = await executeTestTurn({
+      opts: { runId: "run-tool-diagnostic", onAgentRunTerminalOutcome },
+    });
+
+    expect(result.kind).toBe("success");
+    expect(onAgentRunTerminalOutcome).not.toHaveBeenCalledWith("failed");
+    const lifecycleData = terminalData("run-tool-diagnostic");
+    expectRecordFields(lifecycleData, {
+      phase: "end",
+      stopReason,
+      aborted,
+      replayInvalid: false,
+    });
+    expect(lifecycleData).not.toHaveProperty("error");
+  });
+
+  it("shows only the successful reply after a transient provider retry", async () => {
+    const onBlockReply = vi.fn();
+    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
+      await sendEvents(params, [
+        lifecycle({ phase: "start", startedAt: 1_000 }),
+        lifecycle({
+          phase: "finishing",
+          error: "provider rejected the first attempt",
+          livenessState: "blocked",
+          aborted: false,
+        }),
+        lifecycle({ phase: "start", startedAt: 2_000 }),
+        lifecycle({ phase: "finishing", livenessState: "working", aborted: false }),
+      ]);
+      return {
+        payloads: [{ text: "recovered" }],
+        meta: { stopReason: "stop", livenessState: "working", aborted: false },
+      };
+    });
+
+    const result = await executeOptions({ runId: "run-recovered", onBlockReply });
+
+    expect(result.kind).toBe("success");
+    if (result.kind === "success") {
+      expect(result.runResult.payloads).toEqual([{ text: "recovered" }]);
+    }
+    expect(onBlockReply).not.toHaveBeenCalled();
+    expectRecordFields(terminalData("run-recovered", "main"), {
+      phase: "end",
+      startedAt: 2_000,
+      stopReason: "stop",
+      livenessState: "working",
+      aborted: false,
+    });
+  });
+
   it("uses a rebound lifecycle generation for embedded terminal events", async () => {
-    const agentEvents = await import("../../infra/agent-events.js");
-    const emitAgentEvent = vi.mocked(agentEvents.emitAgentEvent);
     state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
       params.onExecutionStarted?.({ lifecycleGeneration: "post-restart" });
-      await params.onAgentEvent?.({
-        stream: "lifecycle",
-        data: { phase: "start", startedAt: 1_000 },
-      });
+      await params.onAgentEvent?.(lifecycle({ phase: "start", startedAt: 1_000 }));
       throw new Error("rebound failure");
     });
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      commandBody: "hello",
-      followupRun: createFollowupRun(),
-      sessionCtx: {
-        Provider: "whatsapp",
-        MessageSid: "msg",
-      } as unknown as TemplateContext,
-      opts: { runId: "run-rebound" } as GetReplyOptions,
-      typingSignals: createMockTypingSignaler(),
-      blockReplyPipeline: null,
-      blockStreamingEnabled: false,
-      resolvedBlockStreamingBreak: "message_end",
-      applyReplyToMode: (payload) => payload,
-      shouldEmitToolResult: () => true,
-      shouldEmitToolOutput: () => false,
-      pendingToolTasks: new Set(),
-      resetSessionAfterRoleOrderingConflict: async () => false,
-      isHeartbeat: false,
-      sessionKey: "main",
-      getActiveSessionEntry: () => undefined,
-      resolvedVerboseLevel: "off",
-    });
+    const result = await executeOptions({ runId: "run-rebound" });
 
     expect(result.kind).toBe("final");
     const lifecycleEvents = emitAgentEvent.mock.calls
@@ -594,176 +702,21 @@ describe("runAgentTurnWithFallback: lifecycle progress", () => {
           (event.data.phase === "error" || event.data.fallbackExhaustedFailure === true),
       );
     expect(lifecycleEvents.length).toBeGreaterThan(0);
-    expect(lifecycleEvents).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          lifecycleGeneration: "post-restart",
-        }),
-      ]),
-    );
     expect(lifecycleEvents.every((event) => event.lifecycleGeneration === "post-restart")).toBe(
       true,
     );
   });
 
   it("does not duplicate embedded lifecycle terminal events already reported by the runner", async () => {
-    const agentEvents = await import("../../infra/agent-events.js");
-    const emitAgentEvent = vi.mocked(agentEvents.emitAgentEvent);
-    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
-      await params.onAgentEvent?.({
-        stream: "lifecycle",
-        data: { phase: "start", startedAt: 1_000 },
-      });
-      await params.onAgentEvent?.({
-        stream: "lifecycle",
-        data: { phase: "end", endedAt: 1_500 },
-      });
-      return { payloads: [{ text: "final" }], meta: {} };
-    });
+    mockEvents([
+      lifecycle({ phase: "start", startedAt: 1_000 }),
+      lifecycle({ phase: "end", endedAt: 1_500 }),
+    ]);
 
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const result = await runAgentTurnWithFallback({
-      commandBody: "hello",
-      followupRun: createFollowupRun(),
-      sessionCtx: {
-        Provider: "whatsapp",
-        MessageSid: "msg",
-      } as unknown as TemplateContext,
-      opts: { runId: "run-complete" } as GetReplyOptions,
-      typingSignals: createMockTypingSignaler(),
-      blockReplyPipeline: null,
-      blockStreamingEnabled: false,
-      resolvedBlockStreamingBreak: "message_end",
-      applyReplyToMode: (payload) => payload,
-      shouldEmitToolResult: () => true,
-      shouldEmitToolOutput: () => false,
-      pendingToolTasks: new Set(),
-      resetSessionAfterRoleOrderingConflict: async () => false,
-      isHeartbeat: false,
-      sessionKey: "main",
-      getActiveSessionEntry: () => undefined,
-      resolvedVerboseLevel: "off",
-    });
+    const result = await executeOptions({ runId: "run-complete" });
 
     expect(result.kind).toBe("success");
-    expectNoMockCallWithFields(emitAgentEvent, {
-      runId: "run-complete",
-      stream: "lifecycle",
-    });
-  });
-
-  it("preserves GPT ack-turn final prose without reply-side truncation", async () => {
-    state.runWithModelFallbackMock.mockImplementationOnce(async (params: FallbackRunnerParams) => ({
-      result: await params.run("openai", "gpt-5.4"),
-      provider: "openai",
-      model: "gpt-5.4",
-      attempts: [],
-    }));
-    state.runEmbeddedAgentMock.mockImplementationOnce(async () => ({
-      payloads: [
-        {
-          text: [
-            "I updated the prompt overlay and tightened the runtime guard.",
-            "I also added the ack-turn fast path so short approvals skip the recap.",
-            "The reply-side output now keeps long prose-heavy GPT confirmations intact.",
-            "I updated tests for the overlay, retry guard, and reply normalization.",
-            "Everything is wired together and ready for verification.",
-          ].join(" "),
-        },
-      ],
-      meta: {},
-    }));
-
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const followupRun = createFollowupRun();
-    followupRun.run.provider = "openai";
-    followupRun.run.model = "gpt-5.4";
-    const result = await runAgentTurnWithFallback({
-      commandBody: "ok do it",
-      followupRun,
-      sessionCtx: {
-        Provider: "whatsapp",
-        MessageSid: "msg",
-      } as unknown as TemplateContext,
-      opts: {},
-      typingSignals: createMockTypingSignaler(),
-      blockReplyPipeline: null,
-      blockStreamingEnabled: false,
-      resolvedBlockStreamingBreak: "message_end",
-      applyReplyToMode: (payload) => payload,
-      shouldEmitToolResult: () => true,
-      shouldEmitToolOutput: () => false,
-      pendingToolTasks: new Set(),
-      resetSessionAfterRoleOrderingConflict: async () => false,
-      isHeartbeat: false,
-      sessionKey: "main",
-      getActiveSessionEntry: () => undefined,
-      resolvedVerboseLevel: "off",
-    });
-
-    expect(result.kind).toBe("success");
-    if (result.kind === "success") {
-      expect(result.runResult.payloads?.[0]?.text).toBe(
-        [
-          "I updated the prompt overlay and tightened the runtime guard.",
-          "I also added the ack-turn fast path so short approvals skip the recap.",
-          "The reply-side output now keeps long prose-heavy GPT confirmations intact.",
-          "I updated tests for the overlay, retry guard, and reply normalization.",
-          "Everything is wired together and ready for verification.",
-        ].join(" "),
-      );
-    }
-  });
-
-  it("does not trim GPT replies when the user asked for depth", async () => {
-    state.runWithModelFallbackMock.mockImplementationOnce(async (params: FallbackRunnerParams) => ({
-      result: await params.run("openai", "gpt-5.4"),
-      provider: "openai",
-      model: "gpt-5.4",
-      attempts: [],
-    }));
-    const longDetailedReply = [
-      "Here is the detailed breakdown.",
-      "First, the runner now detects short approval turns and skips the recap path.",
-      "Second, the reply layer scores long prose-heavy GPT confirmations and trims them only in chat-style turns.",
-      "Third, code fences and richer structured outputs are left untouched so technical answers stay intact.",
-      "Finally, the overlay reinforces that this is a live chat and nudges the model toward short natural replies.",
-    ].join(" ");
-    state.runEmbeddedAgentMock.mockImplementationOnce(async () => ({
-      payloads: [{ text: longDetailedReply }],
-      meta: {},
-    }));
-
-    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
-    const followupRun = createFollowupRun();
-    followupRun.run.provider = "openai";
-    followupRun.run.model = "gpt-5.4";
-    const result = await runAgentTurnWithFallback({
-      commandBody: "explain in detail what changed",
-      followupRun,
-      sessionCtx: {
-        Provider: "whatsapp",
-        MessageSid: "msg",
-      } as unknown as TemplateContext,
-      opts: {},
-      typingSignals: createMockTypingSignaler(),
-      blockReplyPipeline: null,
-      blockStreamingEnabled: false,
-      resolvedBlockStreamingBreak: "message_end",
-      applyReplyToMode: (payload) => payload,
-      shouldEmitToolResult: () => true,
-      shouldEmitToolOutput: () => false,
-      pendingToolTasks: new Set(),
-      resetSessionAfterRoleOrderingConflict: async () => false,
-      isHeartbeat: false,
-      sessionKey: "main",
-      getActiveSessionEntry: () => undefined,
-      resolvedVerboseLevel: "off",
-    });
-
-    expect(result.kind).toBe("success");
-    if (result.kind === "success") {
-      expect(result.runResult.payloads?.[0]?.text).toBe(longDetailedReply);
-    }
+    const terminalEvents = terminalEventsForRun("run-complete");
+    expect(terminalEvents).toEqual([]);
   });
 });

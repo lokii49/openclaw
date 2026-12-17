@@ -1,219 +1,499 @@
-import type { UpdateChannel } from "../../infra/update-channels.js";
+import fs from "node:fs/promises";
+import path from "node:path";
+import {
+  gitReleaseForwardingEntry,
+  GIT_RELEASE_LAUNCHER,
+  resolveGitReleasePrefix,
+} from "../../infra/git-release-paths.js";
+import { restoreInterruptedNpmPackageRootLink } from "../../infra/package-update-npm-root.js";
+import { DEV_BRANCH, type UpdateChannel } from "../../infra/update-channels.js";
+import {
+  isFullGitObjectId,
+  resolveDevUpdateTargetRevision,
+  type DevUpdateTarget,
+} from "../../infra/update-dev-target.js";
+import {
+  readGitUpdateFetchTarget,
+  resolveGitUpdateTrackingRef,
+} from "../../infra/update-git-metadata.js";
 import {
   createGlobalInstallEnv,
-  globalInstallArgs,
   resolveGlobalInstallTarget,
-  resolvePnpmGlobalDirFromGlobalRoot,
+  type ResolvedGlobalInstallTarget,
 } from "../../infra/update-global.js";
-import { runGatewayUpdate, type UpdateRunResult } from "../../infra/update-runner.js";
+import {
+  DEFAULT_UPDATE_STEP_TIMEOUT_MS,
+  UPDATE_RUNNER_TIMEOUT_MS,
+} from "../../infra/update-run-timeouts.js";
+import { buildUpdateCommandRunner } from "../../infra/update-runner-command.js";
+import { createGitStepFactory } from "../../infra/update-runner-git-commands.js";
+import { updateGitRelease } from "../../infra/update-runner-git-release.js";
+import { readGitTargetSchemaVersions } from "../../infra/update-runner-git-schema.js";
+import {
+  readBranchName,
+  readGitReleaseSource,
+  readRemoteTagRevisions,
+  selectChannelTag,
+} from "../../infra/update-runner-git-target.js";
+import type {
+  CommandRunner as UpdateRunnerCommandRunner,
+  UpdateRunnerOptions,
+  UpdateRunResult,
+  UpdateStepProgress,
+} from "../../infra/update-runner-types.js";
+import { createSystemPackageOwnershipInspection } from "../../infra/update-system-package-ownership.js";
+import { runCommandWithTimeout } from "../../process/exec.js";
 import { defaultRuntime } from "../../runtime.js";
 import {
-  OPENCLAW_DATABASE_SCHEMA_DOCS_URL,
-  preflightOpenClawDatabaseSchemas,
-  type IncompatibleOpenClawDatabase,
-  type IndeterminateOpenClawDatabase,
-  type OpenClawDatabaseSchemaPreflight,
-} from "../../state/openclaw-database-preflight.js";
-import type { OpenClawSchemaVersions } from "../../state/openclaw-schema-versions.js";
-import { createUpdateProgress, printResult } from "./progress.js";
+  OPENCLAW_STATE_SCHEMA_VERSION,
+  OPENCLAW_AGENT_SCHEMA_VERSION,
+  type OpenClawSchemaVersions,
+} from "../../state/openclaw-schema-versions.js";
+import { resolveGitReleaseCheckout, retireStandaloneGitWrapper } from "../../update/git-wrapper.js";
 import {
-  createGlobalCommandRunner,
   ensureGitCheckout,
   resolveGitInstallDir,
   resolveGlobalManager,
-  runUpdateStep,
-  type UpdateCommandOptions,
+  UpdatePreMutationError,
 } from "./shared.js";
-import { UpdateCommandAbort, type PreManagedServiceStop } from "./update-command-service.js";
+import { readPackageUpdateIdentity } from "./update-command-package-identity.js";
+import { readOriginalUpdateRecovery } from "./update-command-recovery.js";
 
-const DEFAULT_UPDATE_STEP_TIMEOUT_MS = 30 * 60_000;
+type GitInspectionParams = {
+  runCommand: UpdateRunnerCommandRunner;
+  root: string;
+  timeoutMs: number;
+};
 
-type BeforeGitMutation = (target: {
-  schemaVersions?: OpenClawSchemaVersions;
-  metadataUnreadable?: string;
-}) => Promise<{
-  allowGatewayServiceRepair?: boolean;
-  allowGatewayActivation?: boolean;
-} | void>;
-
-export function formatSchemaRefusalLines(
-  schemas: {
-    incompatible: readonly IncompatibleOpenClawDatabase[];
-    indeterminate: readonly IndeterminateOpenClawDatabase[];
-  },
-  dryRun = false,
-): string[] {
-  const prefix = dryRun ? "Would refuse update" : "Update refused";
-  return [
-    ...schemas.incompatible.map((database) => {
-      const agent = database.agentId ? ` (agent ${database.agentId})` : "";
-      return `${prefix}: ${database.kind} database${agent} ${database.path} has schema ${database.foundVersion}; target supports ${database.supportedVersion}; writer build ${database.writerAppVersion ?? "unknown"}.`;
-    }),
-    ...schemas.indeterminate.map(
-      (database) =>
-        `${prefix}: could not inspect ${database.kind} database ${database.path}: ${database.reason}; retry once the gateway releases it.`,
-    ),
-    OPENCLAW_DATABASE_SCHEMA_DOCS_URL,
-    "Installing manually via npm bypasses this guard; back up first and verify compatibility.",
-  ];
+async function runReadOnlyGitCommand(params: GitInspectionParams & { args: string[] }) {
+  return params
+    .runCommand(["git", "-C", params.root, ...params.args], {
+      cwd: params.root,
+      timeoutMs: params.timeoutMs,
+    })
+    .catch(() => null);
 }
 
-export function checkTargetDatabaseSchemas(
-  supportedVersions: OpenClawSchemaVersions | undefined,
-  env: NodeJS.ProcessEnv = process.env,
-): OpenClawDatabaseSchemaPreflight {
-  return supportedVersions
-    ? preflightOpenClawDatabaseSchemas({ env, supportedVersions })
-    : { incompatible: [], indeterminate: [] };
-}
+type RemoteRevisionResolution =
+  | { status: "ok"; revision: string }
+  | { status: "missing" }
+  | { status: "unreadable"; reason: string; failureCode?: "target-git-cache-stale" };
 
-export function hasSchemaRefusal(schemas: OpenClawDatabaseSchemaPreflight): boolean {
-  return schemas.incompatible.length > 0 || schemas.indeterminate.length > 0;
-}
-
-export function createBeforeGitMutation(params: {
-  roots: readonly string[];
-  shouldRestart: boolean;
-  stopManagedService: (roots: readonly string[]) => Promise<void>;
-  getPreManagedServiceStop: () => PreManagedServiceStop | undefined;
-  markSchemaRefusalAfterStop: () => void;
-}): BeforeGitMutation {
-  return async (target) => {
-    if (target?.metadataUnreadable) {
-      defaultRuntime.error(
-        `Update refused: could not inspect the target's schema support (${target.metadataUnreadable}). Retry, or see ${OPENCLAW_DATABASE_SCHEMA_DOCS_URL}.`,
-      );
-      defaultRuntime.exit(1);
-      throw new UpdateCommandAbort();
-    }
-    const preStopSchemas = checkTargetDatabaseSchemas(target?.schemaVersions);
-    if (hasSchemaRefusal(preStopSchemas)) {
-      defaultRuntime.error(formatSchemaRefusalLines(preStopSchemas).join("\n"));
-      defaultRuntime.exit(1);
-      throw new UpdateCommandAbort();
-    }
-    await params.stopManagedService(params.roots);
-    const preManagedServiceStop = params.getPreManagedServiceStop();
-    const postStopSchemas = checkTargetDatabaseSchemas(
-      target?.schemaVersions,
-      preManagedServiceStop?.serviceEnv ?? process.env,
-    );
-    if (hasSchemaRefusal(postStopSchemas)) {
-      params.markSchemaRefusalAfterStop();
-      defaultRuntime.error(formatSchemaRefusalLines(postStopSchemas).join("\n"));
-      throw new UpdateCommandAbort();
-    }
-    return {
-      // Only a positively owned service may be rewritten. Activation
-      // additionally requires this update to have stopped it.
-      allowGatewayServiceRepair: preManagedServiceStop?.serviceMatchesMutationRoot === true,
-      allowGatewayActivation:
-        params.shouldRestart &&
-        preManagedServiceStop?.stopped === true &&
-        preManagedServiceStop.serviceMatchesMutationRoot === true,
-    };
+async function resolveCurrentRemoteBranchRevision(
+  params: GitInspectionParams & { useDevDefault: boolean },
+): Promise<RemoteRevisionResolution> {
+  const readGit = async (...args: string[]) => {
+    const result = await runReadOnlyGitCommand({ ...params, args });
+    return result?.code === 0 ? result.stdout.trim() || null : null;
   };
+  const source = await readGitUpdateFetchTarget(readGit, DEV_BRANCH, params.useDevDefault);
+  if (!source) {
+    return { status: "missing" };
+  }
+  const trackingRef = await resolveGitUpdateTrackingRef(readGit, DEV_BRANCH, source);
+  const localRevision = trackingRef ? await readGit("rev-parse", trackingRef) : null;
+  if (source.remote === ".") {
+    return localRevision ? { status: "ok", revision: localRevision } : { status: "missing" };
+  }
+  const remoteLabel = `${source.remote}/${source.mergeRef.replace(/^refs\/heads\//u, "")}`;
+  const remoteResult = await readGit("ls-remote", "--exit-code", source.remote, source.mergeRef);
+  const remoteRevision = remoteResult
+    ? readExactRemoteRevision(remoteResult, source.mergeRef)
+    : null;
+  if (!remoteRevision) {
+    return {
+      status: "unreadable",
+      reason: `could not inspect current remote target ${remoteLabel}`,
+    };
+  }
+  return localRevision === remoteRevision
+    ? { status: "ok", revision: remoteRevision }
+    : {
+        status: "unreadable",
+        reason: `cached ${trackingRef?.replace(/^refs\/remotes\//u, "") ?? "Git target"} differs from current remote ${remoteLabel}`,
+        failureCode: "target-git-cache-stale",
+      };
 }
 
-export async function runGitUpdate(params: {
+function readExactRemoteRevision(stdout: string, ref: string): string | null {
+  const matches = stdout
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/u))
+    .filter((parts) => parts.length === 2 && parts[1] === ref)
+    .map((parts) => parts[0] ?? "")
+    .filter((sha) => /^[0-9a-f]{40,64}$/iu.test(sha));
+  return matches.length === 1 ? (matches[0] ?? null) : null;
+}
+
+async function resolveCurrentRemoteTagRevision(
+  params: GitInspectionParams & {
+    channel: Exclude<UpdateChannel, "dev" | "extended-stable">;
+    releaseTag?: string;
+  },
+): Promise<{ revision?: string; metadataUnreadable?: string }> {
+  if (params.releaseTag) {
+    const step = createGitStepFactory(params.root, (name, argv, cwd) => ({
+      name,
+      argv,
+      cwd,
+      runCommand: params.runCommand,
+      timeoutMs: params.timeoutMs,
+      stepIndex: 0,
+      totalSteps: 0,
+    }));
+    const source = await readGitReleaseSource(step, params.releaseTag);
+    return source?.revision
+      ? { revision: source.revision }
+      : { metadataUnreadable: "could not resolve the selected Git release tag" };
+  }
+  const remoteList = await runReadOnlyGitCommand({ ...params, args: ["remote"] });
+  if (remoteList?.code !== 0) {
+    return { metadataUnreadable: "could not inspect configured Git remotes" };
+  }
+  const remotes = remoteList.stdout
+    .split("\n")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  if (remotes.length === 0) {
+    return { metadataUnreadable: "could not resolve a remote for the selected Git release" };
+  }
+  const tagRevisions = new Map<string, string>();
+  for (const remote of remotes) {
+    const result = await runReadOnlyGitCommand({
+      ...params,
+      args: ["ls-remote", "--tags", "--", remote, "refs/tags/v*"],
+    });
+    const remoteTags = result?.code === 0 ? readRemoteTagRevisions(result.stdout) : null;
+    if (!remoteTags) {
+      return { metadataUnreadable: `could not inspect current release tags from ${remote}` };
+    }
+    for (const [tag, revision] of remoteTags) {
+      const existing = tagRevisions.get(tag);
+      if (existing && existing !== revision) {
+        return { metadataUnreadable: `release tag ${tag} resolves differently across remotes` };
+      }
+      tagRevisions.set(tag, revision);
+    }
+  }
+  const tag = selectChannelTag([...tagRevisions.keys()], params.channel);
+  const revision = tag && tagRevisions.get(tag);
+  return revision
+    ? { revision }
+    : { metadataUnreadable: "could not resolve the selected Git release tag" };
+}
+
+export async function inspectGitDryRunTargetSchemaVersions(params: {
+  root: string;
+  timeoutMs: number;
+  channel: UpdateChannel;
+  devTarget?: DevUpdateTarget;
+  releaseTag?: string;
+}): Promise<{
+  version?: string;
+  schemaVersions?: OpenClawSchemaVersions;
+  nodeEngine?: string | null;
+  metadataUnreadable?: string;
+  failureCode?: "target-git-cache-stale";
+}> {
+  const { runCommand: runUpdateCommand } = await buildUpdateCommandRunner();
+  const runCommand: UpdateRunnerCommandRunner = (argv, options) =>
+    runUpdateCommand(argv, {
+      ...options,
+      env: { ...options.env, GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1" },
+    });
+  let revision: string | null = null;
+  if (params.channel === "extended-stable") {
+    return { metadataUnreadable: "extended-stable is unavailable for Git updates" };
+  }
+  const root = params.releaseTag
+    ? await resolveGitReleaseCheckout(params.root, params.root, params.timeoutMs)
+    : params.root;
+  const tagChannel = params.releaseTag ? "stable" : params.channel;
+  if (tagChannel !== "dev") {
+    const resolved = await resolveCurrentRemoteTagRevision({
+      runCommand,
+      root,
+      timeoutMs: params.timeoutMs,
+      channel: tagChannel,
+      releaseTag: params.releaseTag,
+    });
+    if (resolved.metadataUnreadable) {
+      return { metadataUnreadable: resolved.metadataUnreadable };
+    }
+    revision = resolved.revision ?? null;
+  } else if (params.devTarget) {
+    const selected = resolveDevUpdateTargetRevision(params.devTarget);
+    if (!isFullGitObjectId(selected)) {
+      return { metadataUnreadable: "the explicit symbolic Git target requires a fetch to verify" };
+    }
+    const object = await runReadOnlyGitCommand({
+      runCommand,
+      root,
+      timeoutMs: params.timeoutMs,
+      args: ["cat-file", "-t", selected],
+    });
+    if (object?.code !== 0 || object.stdout.trim() !== "commit") {
+      return { metadataUnreadable: "the selected Git object is not a locally available commit" };
+    }
+    revision = selected;
+  } else {
+    const branch = await readBranchName(runCommand, root, params.timeoutMs);
+    const resolved = await resolveCurrentRemoteBranchRevision({
+      runCommand,
+      root,
+      timeoutMs: params.timeoutMs,
+      useDevDefault: branch !== DEV_BRANCH,
+    });
+    if (resolved.status === "ok") {
+      revision = resolved.revision;
+    } else if (resolved.status === "unreadable") {
+      return { metadataUnreadable: resolved.reason, failureCode: resolved.failureCode };
+    }
+  }
+  if (!revision) {
+    return { metadataUnreadable: "could not resolve the selected Git target" };
+  }
+  const target = await readGitTargetSchemaVersions({
+    runCommand,
+    root,
+    revision,
+    timeoutMs: params.timeoutMs,
+  });
+  return target.status === "ok"
+    ? {
+        version: target.version,
+        schemaVersions: target.schemaVersions,
+        nodeEngine: target.nodeEngine,
+      }
+    : {
+        metadataUnreadable: target.reason,
+        ...(target.reason.startsWith("git show ")
+          ? { failureCode: "target-git-cache-stale" as const }
+          : {}),
+      };
+}
+
+export async function updateGitInstall(params: {
   root: string;
   switchToGit: boolean;
+  deferReleaseActivation?: boolean;
   installKind: "git" | "package" | "unknown";
   timeoutMs: number | undefined;
   startedAt: number;
-  progress: ReturnType<typeof createUpdateProgress>["progress"];
+  progress: UpdateStepProgress;
   channel: UpdateChannel;
-  tag: string;
-  showProgress: boolean;
-  opts: UpdateCommandOptions;
-  stop: () => void;
-  devTargetRef?: string;
-  beforeGitMutation?: BeforeGitMutation;
-  allowGatewayServiceRepair: boolean;
-  allowGatewayActivation: boolean;
+  devTarget?: DevUpdateTarget;
+  beforeGitMutation: UpdateRunnerOptions["beforeGitMutation"];
+  validateCandidate: UpdateRunnerOptions["validateCandidate"];
+  assertCurrent?: () => void;
+  nodeRunner?: string;
+  inspectGitTarget: (
+    target: Parameters<UpdateRunnerOptions["inspectGitTarget"]>[0],
+    installTarget?: ResolvedGlobalInstallTarget,
+  ) => Promise<void>;
 }): Promise<UpdateRunResult> {
+  const assertCurrent = params.assertCurrent;
   const updateRoot = params.switchToGit ? resolveGitInstallDir() : params.root;
   const effectiveTimeout = params.timeoutMs ?? DEFAULT_UPDATE_STEP_TIMEOUT_MS;
-  const installEnv = await createGlobalInstallEnv();
-
-  const cloneStep = params.switchToGit
+  const pkgOwnership = createSystemPackageOwnershipInspection(effectiveTimeout);
+  await pkgOwnership.assertUnowned(updateRoot);
+  const installTarget = params.switchToGit
+    ? await resolveGlobalInstallTarget({
+        manager: await resolveGlobalManager({
+          root: params.root,
+          installKind: params.installKind,
+          timeoutMs: effectiveTimeout,
+          pkgOwnership,
+        }),
+        runCommand: runCommandWithTimeout,
+        timeoutMs: effectiveTimeout,
+        pkgRoot: params.root,
+        pkgOwnership,
+      })
+    : null;
+  const previousPackage = installTarget
+    ? await readPackageUpdateIdentity(installTarget.packageRoot ?? params.root)
+    : undefined;
+  const checkout = params.switchToGit
     ? await ensureGitCheckout({
         dir: updateRoot,
-        env: installEnv,
+        assertCurrent,
+        env: await createGlobalInstallEnv(undefined, installTarget ?? {}),
         timeoutMs: effectiveTimeout,
         progress: params.progress,
       })
     : null;
-
-  if (cloneStep && cloneStep.exitCode !== 0) {
-    const result: UpdateRunResult = {
+  const cloneSteps = checkout?.step ? [checkout.step] : [];
+  if (checkout?.step && checkout.step.exitCode !== 0) {
+    return {
       status: "error",
       mode: "git",
-      root: updateRoot,
-      reason: cloneStep.name,
-      steps: [cloneStep],
-      durationMs: Date.now() - params.startedAt,
-    };
-    params.stop();
-    printResult(result, { ...params.opts, hideSteps: params.showProgress });
-    defaultRuntime.exit(1);
-    return result;
-  }
-
-  const updateResult = await runGatewayUpdate({
-    cwd: updateRoot,
-    argv1: params.switchToGit ? undefined : process.argv[1],
-    timeoutMs: params.timeoutMs,
-    progress: params.progress,
-    channel: params.channel,
-    tag: params.tag,
-    devTargetRef: params.devTargetRef,
-    deferConfiguredPluginInstallRepair: true,
-    allowGatewayServiceRepair: params.allowGatewayServiceRepair,
-    allowGatewayActivation: params.allowGatewayActivation,
-    beforeGitMutation: params.beforeGitMutation,
-  });
-  const steps = [...(cloneStep ? [cloneStep] : []), ...updateResult.steps];
-
-  if (params.switchToGit && updateResult.status === "ok") {
-    const manager = await resolveGlobalManager({
       root: params.root,
-      installKind: params.installKind,
-      timeoutMs: effectiveTimeout,
-    });
-    const runCommand = createGlobalCommandRunner();
-    const installTarget = await resolveGlobalInstallTarget({
-      manager,
-      runCommand,
-      timeoutMs: effectiveTimeout,
-      pkgRoot: params.root,
-    });
-    const installLocation =
-      installTarget.manager === "pnpm"
-        ? resolvePnpmGlobalDirFromGlobalRoot(installTarget.globalRoot)
-        : null;
-    const installStep = await runUpdateStep({
-      name: "global install",
-      argv: globalInstallArgs(installTarget, updateRoot, undefined, installLocation, updateRoot),
-      cwd: updateRoot,
-      env: installEnv,
-      timeoutMs: effectiveTimeout,
-      progress: params.progress,
-    });
-    steps.push(installStep);
-
-    const failedStep = installStep.exitCode !== 0 ? installStep : null;
-    return {
-      ...updateResult,
-      status: updateResult.status === "ok" && !failedStep ? "ok" : "error",
-      steps,
+      reason: "git-clone-failed",
+      recovery: await readOriginalUpdateRecovery(params, effectiveTimeout),
+      steps: cloneSteps,
       durationMs: Date.now() - params.startedAt,
     };
   }
-
+  const gitRoot = checkout?.checkoutDir ?? updateRoot;
+  const result = await updateGitRelease({
+    ...(await buildUpdateCommandRunner(undefined, assertCurrent)),
+    gitRoot,
+    previousPackageRoot: installTarget ? (installTarget.packageRoot ?? params.root) : undefined,
+    timeoutMs: params.timeoutMs ?? UPDATE_RUNNER_TIMEOUT_MS,
+    startedAt: params.startedAt,
+    opts: {
+      deferReleaseActivation: params.deferReleaseActivation,
+      releaseNode: params.nodeRunner,
+      timeoutMs: params.timeoutMs,
+      progress: params.progress,
+      channel: params.channel,
+      devTarget: params.devTarget,
+      beforeGitMutation: async (target) => {
+        await params.beforeGitMutation(target);
+        await createSystemPackageOwnershipInspection(effectiveTimeout).assertUnowned(gitRoot);
+        assertCurrent?.();
+      },
+      inspectGitTarget: async (target) => {
+        if (
+          params.devTarget?.mode === "detached" &&
+          params.devTarget.cursor &&
+          target.schemaVersions &&
+          (target.schemaVersions.state > OPENCLAW_STATE_SCHEMA_VERSION ||
+            target.schemaVersions.agent > OPENCLAW_AGENT_SCHEMA_VERSION)
+        ) {
+          throw new UpdatePreMutationError(
+            "requires-release-trial",
+            "This fallback raises a database schema. Select it directly for a release trial.",
+          );
+        }
+        await params.inspectGitTarget(target, installTarget ?? undefined);
+      },
+      validateCandidate: params.validateCandidate,
+    },
+  });
+  const steps = [...cloneSteps, ...result.steps];
+  if (result.status === "ok" && result.root) {
+    const realOf = (entry: string) => fs.realpath(entry).catch(() => path.resolve(entry));
+    const releaseDriven = !path
+      .relative(await realOf(resolveGitReleasePrefix()), await realOf(gitRoot))
+      .startsWith("..");
+    const checkoutRoot = releaseDriven
+      ? await resolveGitReleaseCheckout(result.root, gitRoot, effectiveTimeout)
+      : gitRoot;
+    const releaseRoot = result.root;
+    const packageRoots = installTarget?.packageRoot
+      ? [installTarget.packageRoot]
+      : await findGlobalPackagesLinkedTo(checkoutRoot, effectiveTimeout);
+    const warnings = [
+      ...(await Promise.all(
+        packageRoots.map((packageRoot) =>
+          exposeGlobalPackageThroughRelease(packageRoot, releaseRoot, checkoutRoot),
+        ),
+      )),
+      (
+        await retireStandaloneGitWrapper({
+          previousRoot: checkoutRoot,
+          replacementRoot: result.root,
+          assertCurrent,
+        })
+      ).error,
+    ].filter((warning): warning is string => Boolean(warning));
+    for (const warning of warnings) {
+      defaultRuntime.error(`Warning: ${warning}`);
+      steps.push({
+        name: "git-release-cli",
+        command: "point `openclaw` on PATH at the release launcher",
+        cwd: checkoutRoot,
+        durationMs: 0,
+        exitCode: 0,
+        advisory: { kind: "recoverable-maintenance", message: warning },
+      });
+    }
+  }
   return {
-    ...updateResult,
+    ...result,
+    before: previousPackage ?? result.before,
     steps,
     durationMs: Date.now() - params.startedAt,
   };
+}
+
+async function findGlobalPackagesLinkedTo(checkout: string, timeoutMs: number) {
+  const linked = new Set<string>();
+  for (const manager of ["npm", "pnpm", "bun"] as const) {
+    const target = await resolveGlobalInstallTarget({
+      manager,
+      runCommand: runCommandWithTimeout,
+      timeoutMs,
+    }).catch(() => null);
+    const packageRoot = target?.packageRoot;
+    if (!packageRoot) {
+      continue;
+    }
+    if (!(await fs.lstat(packageRoot).catch(() => null))) {
+      await restoreInterruptedNpmPackageRootLink(
+        path.dirname(packageRoot),
+        packageRoot,
+        checkout,
+        false,
+      ).catch(() => undefined);
+    }
+    if (await isLinkTo(packageRoot, checkout)) {
+      linked.add(packageRoot);
+    }
+  }
+  return [...linked];
+}
+
+async function isLinkTo(link: string, dir: string): Promise<boolean> {
+  if (!(await fs.lstat(link).catch(() => null))?.isSymbolicLink()) {
+    return false;
+  }
+  const [linked, real] = await Promise.all(
+    [link, dir].map((entry) => fs.realpath(entry).catch(() => null)),
+  );
+  return linked !== null && linked === real;
+}
+
+export async function exposeGlobalPackageThroughRelease(
+  packageRoot: string,
+  slot: string,
+  checkout: string,
+): Promise<string | undefined> {
+  const launcher = path.join(path.dirname(slot), GIT_RELEASE_LAUNCHER);
+  const contents = gitReleaseForwardingEntry(launcher);
+  const linked = await isLinkTo(packageRoot, checkout);
+  const stage = `${packageRoot}.release-${process.pid}`;
+  const backup = path.join(
+    path.dirname(packageRoot),
+    `.openclaw.package-backup-${process.pid}-${Date.now()}`,
+  );
+  let moved = false;
+  try {
+    if (linked) {
+      await fs.mkdir(path.join(stage, "dist"), { recursive: true });
+      await fs.writeFile(
+        path.join(stage, "package.json"),
+        `${JSON.stringify({ name: "openclaw", private: true, type: "module", bin: { openclaw: "openclaw.mjs" } })}\n`,
+      );
+      await fs.writeFile(path.join(stage, "dist", "index.js"), contents);
+      await fs.writeFile(path.join(stage, "openclaw.mjs"), contents, { mode: 0o755 });
+      await fs.rename(packageRoot, backup);
+      moved = true;
+      await fs.rename(stage, packageRoot);
+      moved = false;
+      await fs.unlink(backup).catch(() => {});
+    } else {
+      await fs.writeFile(stage, contents, { mode: 0o755 });
+      await fs.rename(stage, path.join(packageRoot, "openclaw.mjs"));
+    }
+    return undefined;
+  } catch (error) {
+    if (moved) {
+      await fs.rename(backup, packageRoot).catch(() => {});
+    }
+    await fs.rm(stage, { recursive: true, force: true }).catch(() => {});
+    return `${packageRoot} could not start ${launcher} (${String(error)}); \`openclaw\` on PATH still starts the previous build.`;
+  }
 }

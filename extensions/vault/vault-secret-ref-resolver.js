@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { text as consumeText } from "node:stream/consumers";
 import { readSecretFileSync } from "@openclaw/fs-safe/secret";
 import { parseVaultSecretId } from "./vault-secret-id.js";
 
@@ -10,31 +11,16 @@ const VAULT_ERROR_BODY_MAX_BYTES = 64 * 1024;
 class VaultProviderError extends Error {}
 class VaultForbiddenError extends Error {}
 
-function readStdin() {
-  return new Promise((resolve, reject) => {
-    let input = "";
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", (chunk) => {
-      input += String(chunk);
-    });
-    process.stdin.on("error", reject);
-    process.stdin.on("end", () => resolve(input));
-  });
-}
-
 function writeResponse(response) {
   process.stdout.write(`${JSON.stringify(response)}\n`);
 }
 
-function parseRequest(input) {
+function parseRequestIds(input) {
   const parsed = JSON.parse(input);
   if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.ids)) {
     throw new Error("invalid exec SecretRef request");
   }
-  return {
-    protocolVersion: 1,
-    ids: parsed.ids.filter((id) => typeof id === "string" && id.length > 0),
-  };
+  return parsed.ids.filter((id) => typeof id === "string" && id.length > 0);
 }
 
 function normalizeVaultAddress() {
@@ -55,7 +41,7 @@ function normalizeVaultAddress() {
   return address;
 }
 
-function normalizeOptionalString(value) {
+function normalizeVaultOptionalString(value) {
   return value?.trim() || undefined;
 }
 
@@ -74,7 +60,7 @@ function readVaultCredentialFile(filePath, label, emptyMessage) {
 }
 
 function resolveVaultAuthMethod() {
-  const method = normalizeOptionalString(process.env.OPENCLAW_VAULT_AUTH_METHOD) ?? "token";
+  const method = normalizeVaultOptionalString(process.env.OPENCLAW_VAULT_AUTH_METHOD) ?? "token";
   if (
     method === "token" ||
     method === "token_file" ||
@@ -95,7 +81,7 @@ function resolveVaultTokenEnv() {
 }
 
 function resolveVaultTokenFile() {
-  const tokenFile = normalizeOptionalString(process.env.VAULT_TOKEN_FILE);
+  const tokenFile = normalizeVaultOptionalString(process.env.VAULT_TOKEN_FILE);
   if (!tokenFile) {
     throw new Error("VAULT_TOKEN_FILE is required.");
   }
@@ -153,9 +139,7 @@ async function readVaultErrorPayload(response) {
   if (Number.isFinite(contentLength) && contentLength > VAULT_ERROR_BODY_MAX_BYTES) {
     try {
       await response.body?.cancel();
-    } catch {
-      // The fetch timeout still owns a stuck or failed cancellation.
-    }
+    } catch {}
     return undefined;
   }
   const reader = response.body?.getReader();
@@ -175,9 +159,7 @@ async function readVaultErrorPayload(response) {
     if (bytesRead > VAULT_ERROR_BODY_MAX_BYTES) {
       try {
         await reader.cancel();
-      } catch {
-        // The fetch timeout still owns a stuck or failed cancellation.
-      }
+      } catch {}
       return undefined;
     }
     text += decoder.decode(value, { stream: true });
@@ -229,7 +211,7 @@ function resolveVaultAuthMount(method) {
 }
 
 function resolveVaultAuthRole(method) {
-  const role = normalizeOptionalString(process.env.OPENCLAW_VAULT_AUTH_ROLE);
+  const role = normalizeVaultOptionalString(process.env.OPENCLAW_VAULT_AUTH_ROLE);
   if (!role) {
     throw new Error(`OPENCLAW_VAULT_AUTH_ROLE is required for ${method} auth.`);
   }
@@ -238,7 +220,7 @@ function resolveVaultAuthRole(method) {
 
 function resolveVaultJwt(method) {
   const jwtFile =
-    normalizeOptionalString(process.env.OPENCLAW_VAULT_JWT_FILE) ??
+    normalizeVaultOptionalString(process.env.OPENCLAW_VAULT_JWT_FILE) ??
     (method === "kubernetes" ? KUBERNETES_SERVICE_ACCOUNT_TOKEN_PATH : undefined);
   if (!jwtFile) {
     throw new Error("OPENCLAW_VAULT_JWT_FILE is required for jwt auth.");
@@ -286,10 +268,9 @@ async function resolveVaultClientToken(baseUrl) {
       return resolveVaultTokenFile();
     case "jwt":
       return await resolveVaultTokenFromJwt(baseUrl, "jwt");
-    case "kubernetes":
+    default:
       return await resolveVaultTokenFromJwt(baseUrl, "kubernetes");
   }
-  throw new Error("Unsupported Vault auth method.");
 }
 
 async function classifyVaultClientToken(baseUrl, vaultToken) {
@@ -312,12 +293,10 @@ async function classifyVaultClientToken(baseUrl, vaultToken) {
   if (response.status === 401 || isInvalidVaultTokenPayload(payload)) {
     return "invalid";
   }
-  // Token introspection is advisory. Preserve the concrete per-id ACL failures
-  // when this probe is denied, unavailable, or otherwise inconclusive.
   return "unknown";
 }
 
-function readStringField(payload, parsedId) {
+function readVaultStringField(payload, parsedId) {
   const record = payload;
   const data = resolveKvVersion() === 2 ? record?.data?.data : record?.data;
   const value = data?.[parsedId.field];
@@ -366,7 +345,7 @@ async function readVaultSecret(baseUrl, vaultToken, id) {
     }
     throw new Error(`Vault read failed for "${id}" (${response.status}).`);
   }
-  return readStringField(payload, parsedId);
+  return readVaultStringField(payload, parsedId);
 }
 
 async function resolveFromVault(ids) {
@@ -374,8 +353,6 @@ async function resolveFromVault(ids) {
   if (ids.length === 0) {
     return response;
   }
-  // Address and authentication are provider-wide. Let those failures terminate the
-  // subprocess so OpenClaw fans one provider diagnostic out to every affected owner.
   const baseUrl = normalizeVaultAddress();
   const vaultToken = await resolveVaultClientToken(baseUrl);
   const results = await Promise.all(
@@ -394,8 +371,6 @@ async function resolveFromVault(ids) {
   );
   const providerFailures = results.filter((result) => result.providerFailure);
   const firstProviderFailure = providerFailures[0];
-  // A batch-wide outage is provider-scoped only when every requested read failed that way.
-  // Mixed results retain their values and per-id failures instead of misclassifying all owners.
   if (firstProviderFailure && providerFailures.length === results.length) {
     throw firstProviderFailure.error;
   }
@@ -417,9 +392,9 @@ async function resolveFromVault(ids) {
 }
 
 async function main() {
-  const input = await readStdin();
-  const request = parseRequest(input);
-  writeResponse(await resolveFromVault(request.ids));
+  const input = await consumeText(process.stdin.setEncoding("utf8"));
+  const ids = parseRequestIds(input);
+  writeResponse(await resolveFromVault(ids));
 }
 
 /** @param {unknown} error */

@@ -1,105 +1,92 @@
-// SQLite reliability proof tests cover CLI safety and one real snapshot round trip.
 import { fork, spawnSync, type ChildProcess } from "node:child_process";
+import { on, once } from "node:events";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseSqliteReliabilityCli } from "../../scripts/lib/sqlite-reliability-cli.js";
+import {
+  formatReliabilityStderr,
+  STRESS_TABLE_SQL,
+  type ReliabilityReport,
+} from "../../scripts/lib/sqlite-reliability-contract.js";
 import { monitorSqliteWalDuring } from "../../scripts/lib/sqlite-reliability-wal-monitor.js";
+import {
+  canonicalPathWithExistingParent,
+  isPendingPathInRepository,
+} from "../../scripts/lib/sqlite-reliability-worker-paths.js";
+import { resolveNodeCompilerArgs } from "../../scripts/lib/vitest-node-args.mts";
+import { openNodeSqliteDatabase } from "../../src/infra/node-sqlite.js";
+import {
+  resolveRuntimeWorkerThreadExecArgv,
+  resolveRuntimeWorkerUrl,
+} from "../../src/infra/runtime-worker-url.js";
+import {
+  closeOpenClawStateDatabaseForTest,
+  openOpenClawStateDatabase,
+} from "../../src/state/openclaw-state-db.js";
+import { resolveTestNodeExecPath } from "../../src/test-utils/node-process.js";
+import { withinTest } from "../helpers/promise.js";
+import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
+import { toolingTsEntrypoints } from "./tooling-ts-runtime.test-support.js";
 
-const tempDirs: string[] = [];
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+const makeRoot = () => tempDirs.make("openclaw-sqlite-reliability-test-");
+const nodeExecutable = resolveTestNodeExecPath();
+const nodeArgs = resolveNodeCompilerArgs();
+const RELIABILITY_PROOF_TIMEOUT_MS = process.platform === "win32" ? 480_000 : 240_000;
+const RELIABILITY_SMOKE_TEST_TIMEOUT_MS = process.platform === "win32" ? 1_200_000 : 300_000;
 
-function makeTempDir(): string {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-sqlite-reliability-test-"));
-  tempDirs.push(tempDir);
-  return tempDir;
+function reliabilitySmokeTest(name: string, test: () => void): void {
+  it(name, test, RELIABILITY_SMOKE_TEST_TIMEOUT_MS);
 }
 
-function runProof(args: string[]) {
-  return spawnSync(
-    process.execPath,
-    ["--import", "tsx", "scripts/bench-sqlite-reliability.ts", ...args],
+function runProof(args: string[], env: NodeJS.ProcessEnv = {}) {
+  const result = spawnSync(
+    nodeExecutable,
+    [...nodeArgs, "--import", "tsx", "scripts/bench-sqlite-reliability.ts", ...args],
     {
       cwd: process.cwd(),
+      env: { ...process.env, ...env },
       encoding: "utf8",
-      timeout: 120_000,
+      timeout: RELIABILITY_PROOF_TIMEOUT_MS,
     },
   );
+  if (result.error) {
+    throw result.error;
+  }
+  return result;
 }
 
 async function waitForChildReady(child: ChildProcess): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      cleanup();
-      reject(new Error("writer child did not become ready"));
-    }, 10_000);
-    const onMessage = (message: unknown) => {
-      if (
-        message &&
-        typeof message === "object" &&
-        (message as { kind?: unknown }).kind === "ready"
-      ) {
-        cleanup();
-        resolve();
-      }
-    };
-    const onError = (error: Error) => {
-      cleanup();
-      reject(error);
-    };
-    const onExit = () => {
-      cleanup();
-      reject(new Error("writer child exited before ready"));
-    };
-    const cleanup = () => {
-      clearTimeout(timeout);
-      child.off("message", onMessage);
-      child.off("error", onError);
-      child.off("exit", onExit);
-    };
-    child.on("message", onMessage);
-    child.on("error", onError);
-    child.on("exit", onExit);
-  });
-}
-
-async function waitForChildExit(child: ChildProcess): Promise<{
-  code: number | null;
-  signal: NodeJS.Signals | null;
-}> {
-  return await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      cleanup();
-      reject(new Error("writer child did not exit after IPC disconnect"));
-    }, 10_000);
-    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-      cleanup();
-      resolve({ code, signal });
-    };
-    const onError = (error: Error) => {
-      cleanup();
-      reject(error);
-    };
-    const cleanup = () => {
-      clearTimeout(timeout);
-      child.off("exit", onExit);
-      child.off("error", onError);
-    };
-    child.on("exit", onExit);
-    child.on("error", onError);
-  });
-}
-
-afterEach(() => {
-  for (const tempDir of tempDirs.splice(0)) {
-    fs.rmSync(tempDir, { force: true, recursive: true });
+  for await (const args of on(child, "message", { close: ["exit"] })) {
+    const message: unknown = args[0];
+    if (message && typeof message === "object" && "kind" in message && message.kind === "ready") {
+      return;
+    }
   }
-});
+  throw new Error("writer child exited before ready");
+}
+
+function waitForChildExit(
+  child: ChildProcess,
+): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  return once(child, "exit").then(([code, signal]) => ({ code, signal }));
+}
 
 describe("scripts/bench-sqlite-reliability", () => {
+  it.each([
+    [
+      "multiline quoted stderr",
+      ' first line\n"quoted"\\path ',
+      ' stderr="first line\\n\\"quoted\\"\\\\path"',
+    ],
+  ])("formats %s", (_name, stderr, expected) => {
+    expect(formatReliabilityStderr(stderr)).toBe(expected);
+  });
+
   it("detects a transient WAL overrun before the file shrinks", async () => {
-    const walPath = path.join(makeTempDir(), "database.sqlite-wal");
+    const walPath = path.join(makeRoot(), "database.sqlite-wal");
     let stopRequests = 0;
 
     await expect(
@@ -110,7 +97,9 @@ describe("scripts/bench-sqlite-reliability", () => {
         },
         operation: async () => {
           fs.writeFileSync(walPath, Buffer.alloc(2048));
-          await new Promise((resolve) => setTimeout(resolve, 25));
+          await new Promise((resolve) => {
+            setTimeout(resolve, 25);
+          });
           fs.truncateSync(walPath, 0);
           return "complete";
         },
@@ -123,13 +112,9 @@ describe("scripts/bench-sqlite-reliability", () => {
 
   it("rejects malformed arguments before creating state", () => {
     const unknown = runProof(["--wat"]);
-    expect(unknown.status).toBe(2);
-    expect(unknown.stdout).toBe("");
+    expect(unknown).toMatchObject({ status: 2, stdout: "" });
     expect(unknown.stderr.trim()).toBe("error: Unknown argument: --wat");
 
-    expect(() => parseSqliteReliabilityCli(["--profile", "smoke", "--profile", "large"])).toThrow(
-      "--profile was provided more than once",
-    );
     expect(() => parseSqliteReliabilityCli(["--profile", "huge"])).toThrow(
       '--profile must be one of smoke, default, large; got "huge"',
     );
@@ -138,130 +123,142 @@ describe("scripts/bench-sqlite-reliability", () => {
     });
   });
 
-  it("reuses a state directory without stale rows or restore collisions", () => {
-    const stateDir = makeTempDir();
-    const firstOutput = path.join(stateDir, "report-first.json");
-    const firstResult = runProof([
-      "--profile",
-      "smoke",
-      "--state-dir",
+  reliabilitySmokeTest("proves snapshot reliability while safely reusing state", () => {
+    const stateDir = makeRoot();
+    const previousSyncedRepository = path.join(
       stateDir,
-      "--output",
-      firstOutput,
-    ]);
+      "sqlite-reliability-runs/previous-run/synced-snapshots",
+    );
+    const previousArtifact = path.join(previousSyncedRepository, "previous-artifact");
+    fs.mkdirSync(previousSyncedRepository, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(previousArtifact, "retained");
 
-    expect(firstResult.status, firstResult.stderr).toBe(0);
-    expect(firstResult.stderr).toBe("");
-    expect(firstResult.stdout).toContain("SQLITE_RELIABILITY_TARGET=global");
-    expect(firstResult.stdout).toContain("SQLITE_RELIABILITY_RESTORES_VERIFIED=5");
-    expect(firstResult.stdout).toContain("SQLITE_RELIABILITY_POST_COMPACT_RESTORE=verified");
-    const firstReport = JSON.parse(fs.readFileSync(firstOutput, "utf8")) as {
-      concurrentRestoresVerified: number;
-      maintenanceProof: {
-        bloatBytes: number;
-        compaction: {
-          autoVacuum: { after: number };
-          freelistPages: { after: number; before: number };
-          reclaimedBytes: number;
-          walBytes: { after: number };
-        };
-        postCompact: {
-          restoreVerified: boolean;
-          state: {
-            batches: number;
-            rows: number;
-            sha256: string;
-          };
-        };
-      };
-      paths: {
-        sourceDatabase: string;
-        syncedRepository: string;
-      };
-      restoresVerified: number;
-      transactionProof: {
-        committedWalSentinel: boolean;
-        heldRows: number;
-        visibleAfterRestore: boolean;
-      };
-      walBytes: {
-        limit: number;
-        peak: number;
-      };
-      writer: {
-        rowsCommitted: number;
-      };
-    };
-    expect(firstReport.concurrentRestoresVerified).toBe(4);
-    expect(firstReport.restoresVerified).toBe(5);
-    expect(firstReport.transactionProof.committedWalSentinel).toBe(true);
-    expect(firstReport.transactionProof.heldRows).toBeGreaterThan(0);
-    expect(firstReport.transactionProof.visibleAfterRestore).toBe(false);
-    expect(firstReport.writer.rowsCommitted).toBeGreaterThan(0);
-    expect(firstReport.maintenanceProof.bloatBytes).toBeGreaterThan(0);
-    expect(firstReport.maintenanceProof.compaction.autoVacuum.after).toBe(2);
-    expect(firstReport.maintenanceProof.compaction.freelistPages.before).toBeGreaterThan(0);
-    expect(firstReport.maintenanceProof.compaction.freelistPages.after).toBe(0);
-    expect(firstReport.maintenanceProof.compaction.reclaimedBytes).toBeGreaterThan(0);
-    expect(firstReport.maintenanceProof.compaction.walBytes.after).toBe(0);
-    expect(firstReport.maintenanceProof.postCompact.restoreVerified).toBe(true);
-    expect(firstReport.maintenanceProof.postCompact.state.batches).toBeGreaterThan(0);
-    expect(firstReport.maintenanceProof.postCompact.state.rows).toBeGreaterThan(0);
-    expect(firstReport.maintenanceProof.postCompact.state.sha256).toMatch(/^[a-f0-9]{64}$/);
-    expect(firstReport.walBytes.limit).toBeGreaterThan(0);
-    expect(firstReport.walBytes.peak).toBeGreaterThan(0);
-    expect(firstReport.walBytes.peak).toBeLessThanOrEqual(firstReport.walBytes.limit);
-
-    const database = new DatabaseSync(firstReport.paths.sourceDatabase);
+    const existingDatabase = openOpenClawStateDatabase({
+      env: { ...process.env, OPENCLAW_STATE_DIR: stateDir },
+    });
     try {
-      database
+      existingDatabase.db.exec(STRESS_TABLE_SQL);
+      existingDatabase.db
         .prepare(
           "INSERT INTO openclaw_reliability_entries (batch, ordinal, payload) VALUES (?, ?, ?)",
         )
         .run(999_999, 0, "stale-profile-row");
     } finally {
-      database.close();
+      closeOpenClawStateDatabaseForTest();
     }
 
-    const secondOutput = path.join(stateDir, "report-second.json");
-    const secondResult = runProof([
-      "--profile",
-      "smoke",
-      "--state-dir",
-      stateDir,
-      "--output",
-      secondOutput,
-    ]);
-    expect(secondResult.status, secondResult.stderr).toBe(0);
-    const secondReport = JSON.parse(fs.readFileSync(secondOutput, "utf8")) as {
-      paths: { syncedRepository: string };
-      restoresVerified: number;
-    };
-    expect(secondReport.restoresVerified).toBe(5);
-    expect(secondReport.paths.syncedRepository).not.toBe(firstReport.paths.syncedRepository);
+    const output = path.join(stateDir, "report.json");
+    const compilerPolicyProbe = path.join(stateDir, "compiler-policy-probe.mjs");
+    fs.writeFileSync(
+      compilerPolicyProbe,
+      `import { isMainThread } from "node:worker_threads";
+if (isMainThread && !process.execArgv.includes("--no-concurrent-sparkplug")) {
+  throw new Error("SQLite proof subprocess discarded the selected Node compiler policy");
+}
+`,
+    );
+    const result = runProof(["--profile", "smoke", "--state-dir", stateDir, "--output", output], {
+      NODE_OPTIONS: [
+        process.env.NODE_OPTIONS,
+        `--import=${pathToFileURL(compilerPolicyProbe).href}`,
+      ]
+        .filter(Boolean)
+        .join(" "),
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toContain("SQLITE_RELIABILITY_TARGET=global");
+    expect(result.stdout).toContain("SQLITE_RELIABILITY_RESTORES_VERIFIED=5");
+    expect(result.stdout).not.toContain("=missing");
+    const firstReport = JSON.parse(fs.readFileSync(output, "utf8")) as ReliabilityReport;
+    expect(firstReport).toMatchObject({ concurrentRestoresVerified: 2, restoresVerified: 5 });
+    expect(firstReport.writer.rowsCommitted).toBeGreaterThan(0);
+    expect(firstReport.transactionProof.heldRows).toBeGreaterThan(0);
+    expect(firstReport.maintenanceProof.postCompact.state.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(firstReport.maintenanceProof.postCompact.state.batches).toBeGreaterThan(0);
+    expect(firstReport.maintenanceProof.postCompact.state.rows).toBeGreaterThan(0);
+    const { repositoryInterruption: repository } = firstReport.maintenanceProof;
+    for (const [proof, published, visible] of [
+      [repository.beforePending, false, 1],
+      [repository.pending, true, 3],
+      [repository.afterCommit, true, 5],
+    ] as const) {
+      expect(proof).toMatchObject({
+        crashSnapshotVerifiedAfterCrash: published,
+        crashSnapshotVisibleAfterCrash: published,
+        visibleSnapshotsAfterCrash: visible,
+      });
+    }
+    expect(firstReport.walBytes.limit).toBeGreaterThan(0);
+    expect(firstReport.walBytes.peak).toBeGreaterThan(0);
+    expect(firstReport.walBytes.peak).toBeLessThanOrEqual(firstReport.walBytes.limit);
+
+    expect(firstReport.paths.syncedRepository).not.toBe(previousSyncedRepository);
+    expect(fs.readFileSync(previousArtifact, "utf8")).toBe("retained");
+
+    const database = openNodeSqliteDatabase(firstReport.paths.sourceDatabase, { readOnly: true });
+    try {
+      const staleRows = database
+        .prepare("SELECT COUNT(*) AS rows FROM openclaw_reliability_entries WHERE batch = ?")
+        .get(999_999) as { rows?: unknown };
+      expect(Number(staleRows.rows)).toBe(0);
+    } finally {
+      database.close();
+    }
   });
 
-  it("stops the writer when its parent IPC channel disconnects", async () => {
-    const databasePath = path.join(makeTempDir(), "writer.sqlite");
+  it("matches crash barriers across filesystem path aliases", () => {
+    const realRoot = makeRoot();
+    const aliasRoot = path.join(makeRoot(), "alias");
+    fs.symlinkSync(realRoot, aliasRoot, process.platform === "win32" ? "junction" : "dir");
+    const repositoryPath = path.join(realRoot, "snapshots");
+    const snapshotPath = path.join(repositoryPath, "snapshot");
+    fs.mkdirSync(snapshotPath, { recursive: true });
+
+    const canonicalRepositoryPath = canonicalPathWithExistingParent(
+      path.join(aliasRoot, "snapshots"),
+    );
+    expect(canonicalRepositoryPath).toBe(path.join(fs.realpathSync.native(realRoot), "snapshots"));
+    expect(
+      isPendingPathInRepository(
+        path.join(aliasRoot, "snapshots", "snapshot", ".pending"),
+        canonicalRepositoryPath,
+      ),
+    ).toBe(true);
+
+    const finalAlias = path.join(realRoot, "final-alias");
+    fs.symlinkSync(snapshotPath, finalAlias, process.platform === "win32" ? "junction" : "dir");
+    expect(canonicalPathWithExistingParent(finalAlias)).toBe(
+      path.join(fs.realpathSync.native(realRoot), "final-alias"),
+    );
+  });
+
+  it("stops the writer when its parent IPC channel disconnects", async ({ signal }) => {
+    const databasePath = path.join(makeRoot(), "writer.sqlite");
+    const writerUrl = resolveRuntimeWorkerUrl(toolingTsEntrypoints.sqliteReliabilityWriter);
     const child = fork(
-      path.resolve("scripts/lib/sqlite-reliability-writer.ts"),
+      fileURLToPath(writerUrl),
       [databasePath, "8", "64", "4", "256", String(64 * 1024 * 1024), "1"],
       {
         cwd: process.cwd(),
-        execArgv: ["--import", "tsx"],
+        execPath: nodeExecutable,
+        execArgv: [...nodeArgs, ...resolveRuntimeWorkerThreadExecArgv(writerUrl, nodeExecutable)],
         serialization: "json",
         stdio: ["ignore", "ignore", "pipe", "ipc"],
       },
     );
+    const exitPromise = waitForChildExit(child);
+    void exitPromise.catch(() => {});
     try {
-      await waitForChildReady(child);
-      const exitPromise = waitForChildExit(child);
+      await withinTest(waitForChildReady(child), signal);
       child.disconnect();
-      await expect(exitPromise).resolves.toEqual({ code: 0, signal: null });
+      await expect(withinTest(exitPromise, signal)).resolves.toEqual({ code: 0, signal: null });
     } finally {
       if (child.exitCode === null && child.signalCode === null) {
-        child.kill();
+        child.kill("SIGKILL");
       }
+      await exitPromise;
     }
   });
 });

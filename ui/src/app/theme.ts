@@ -1,56 +1,74 @@
-// Control UI module implements theme behavior.
-export type ThemeName = "claw" | "knot" | "dash" | "custom";
-export type ThemeMode = "system" | "light" | "dark";
-export type ResolvedTheme =
-  | "dark"
-  | "light"
-  | "openknot"
-  | "openknot-light"
-  | "dash"
-  | "dash-light"
-  | "custom"
-  | "custom-light";
-
-const VALID_THEME_NAMES = new Set<ThemeName>(["claw", "knot", "dash", "custom"]);
-const VALID_THEME_MODES = new Set<ThemeMode>(["system", "light", "dark"]);
-
-function prefersLightScheme(): boolean {
-  if (typeof globalThis.matchMedia !== "function") {
-    return false;
-  }
-  return globalThis.matchMedia("(prefers-color-scheme: light)").matches;
-}
+import {
+  isBuiltinThemeId,
+  isThemeId,
+  normalizeThemeMode,
+  type BuiltinThemeId,
+  type ThemeId,
+  type ThemeMode,
+} from "../../../packages/gateway-protocol/src/theme-ids.ts";
+import { listen } from "../lib/reactive/listener.ts";
+import { inferControlUiPublicAssetPath } from "./public-assets.ts";
+export type ThemeName = ThemeId | "custom";
+export type { ThemeMode };
+type ThemeFamily = Exclude<BuiltinThemeId, "claw" | "knot"> | "openknot" | "custom";
+type ResolvedTheme = "dark" | "light" | ThemeFamily | `${ThemeFamily}-light`;
 
 export function parseThemeSelection(
   themeRaw: unknown,
   modeRaw: unknown,
 ): { theme: ThemeName; mode: ThemeMode } {
-  const theme = typeof themeRaw === "string" ? themeRaw : "";
-  const mode = typeof modeRaw === "string" ? modeRaw : "";
-
-  const normalizedTheme = VALID_THEME_NAMES.has(theme as ThemeName) ? (theme as ThemeName) : "claw";
-  const normalizedMode = VALID_THEME_MODES.has(mode as ThemeMode) ? (mode as ThemeMode) : "system";
+  const normalizedTheme = themeRaw === "custom" || isThemeId(themeRaw) ? themeRaw : "claw";
+  const normalizedMode = normalizeThemeMode(modeRaw) ?? "system";
 
   return { theme: normalizedTheme, mode: normalizedMode };
 }
 
-function resolveMode(mode: ThemeMode): "light" | "dark" {
-  if (mode === "system") {
-    return prefersLightScheme() ? "light" : "dark";
+export function resolveTheme(theme: ThemeName, mode: ThemeMode): ResolvedTheme {
+  let resolvedMode = mode;
+  if (resolvedMode === "system") {
+    resolvedMode = globalThis.matchMedia("(prefers-color-scheme: light)").matches
+      ? "light"
+      : "dark";
   }
-  return mode;
+  if (theme === "claw") {
+    return resolvedMode;
+  }
+  const family = !isBuiltinThemeId(theme) ? "custom" : theme === "knot" ? "openknot" : theme;
+  return resolvedMode === "light" ? `${family}-light` : family;
 }
 
-export function resolveTheme(theme: ThemeName, mode: ThemeMode): ResolvedTheme {
-  const resolvedMode = resolveMode(mode);
-  if (theme === "claw") {
-    return resolvedMode === "light" ? "light" : "dark";
+export function syncThemePaletteStylesheet(theme: ThemeName, ready: () => void): void {
+  const nativeIOS =
+    typeof document !== "undefined" &&
+    document.documentElement.classList.contains("openclaw-native-ios");
+  if (
+    typeof document === "undefined" ||
+    (!nativeIOS && (theme === "claw" || !isBuiltinThemeId(theme)))
+  ) {
+    ready();
+    return;
   }
-  if (theme === "knot") {
-    return resolvedMode === "light" ? "openknot-light" : "openknot";
+  const palette = nativeIOS ? "native-ios" : theme;
+  const id = `openclaw-theme-palette-${palette}`;
+  const existing = document.getElementById(id);
+  if (existing instanceof HTMLLinkElement && existing.sheet) {
+    ready();
+    return;
   }
-  if (theme === "dash") {
-    return resolvedMode === "light" ? "dash-light" : "dash";
+  const link = existing instanceof HTMLLinkElement ? existing : document.createElement("link");
+  const finish = (event: Event) => {
+    stops.forEach((stop) => stop());
+    if (event.type === "error") {
+      console.error(`Theme palette failed to load; reload to retry: ${link.href}`);
+      link.remove();
+    }
+    ready();
+  };
+  const stops = [listen(link, "load", finish), listen(link, "error", finish)];
+  if (!existing) {
+    link.id = id;
+    link.rel = "stylesheet";
+    link.href = inferControlUiPublicAssetPath(`themes/${palette}.css`);
+    document.head.append(link);
   }
-  return resolvedMode === "light" ? "custom-light" : "custom";
 }

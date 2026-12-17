@@ -1,6 +1,6 @@
 // Generated file. Do not edit directly.
 // Source: src/infra/host-env-security-policy.json
-// Regenerate: node scripts/generate-host-env-security-policy-swift.mjs --write
+// Regenerate: node --import tsx scripts/generate-host-env-security-policy-swift.mts --write
 
 import Foundation
 
@@ -59,8 +59,10 @@ enum HostEnvSecurityPolicy {
         "CORECLR_PROFILER_PATH",
         "CPATH",
         "CPLUS_INCLUDE_PATH",
+        "CPP",
         "CURL_HOME",
         "CXX",
+        "CXXCPP",
         "C_INCLUDE_PATH",
         "DATABASE_URL",
         "DENO_DIR",
@@ -153,6 +155,8 @@ enum HostEnvSecurityPolicy {
         "NODE_V8_COVERAGE",
         "NPM_TOKEN",
         "OBJC_INCLUDE_PATH",
+        "OPENCLAW_NODE_WORKER_EXECUTION",
+        "OPENCLAW_WORKER_TOOL_DATA",
         "OPENSSL_CONF",
         "OPENSSL_ENGINES",
         "PACKER_PLUGIN_PATH",
@@ -160,6 +164,8 @@ enum HostEnvSecurityPolicy {
         "PERL5DBCMD",
         "PERL5LIB",
         "PERL5OPT",
+        "PERL5SHELL",
+        "PERLLIB",
         "PHPRC",
         "PHP_INI_SCAN_DIR",
         "PIP_CONFIG_FILE",
@@ -241,7 +247,9 @@ enum HostEnvSecurityPolicy {
         "CONFIG_SHELL",
         "CONFIG_SITE",
         "CORECLR_PROFILER",
+        "CPP",
         "CXX",
+        "CXXCPP",
         "DOTNET_ADDITIONAL_DEPS",
         "DOTNET_STARTUP_HOOKS",
         "ELIXIR_ERL_OPTIONS",
@@ -304,6 +312,8 @@ enum HostEnvSecurityPolicy {
         "PACKER_PLUGIN_PATH",
         "PERL5LIB",
         "PERL5OPT",
+        "PERL5SHELL",
+        "PERLLIB",
         "PS4",
         "PYTHONBREAKPOINT",
         "PYTHONHOME",
@@ -437,6 +447,8 @@ enum HostEnvSecurityPolicy {
         "NO_PROXY",
         "NPM_TOKEN",
         "OBJC_INCLUDE_PATH",
+        "OPENCLAW_NODE_WORKER_EXECUTION",
+        "OPENCLAW_WORKER_TOOL_DATA",
         "OPENSSL_CONF",
         "OPENSSL_ENGINES",
         "PAGER",

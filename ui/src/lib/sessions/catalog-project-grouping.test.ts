@@ -1,81 +1,87 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import type { SessionCatalogSession } from "../../../../packages/gateway-protocol/src/index.ts";
+import { normalizeCatalogProjectGrouping } from "./catalog-project-grouping.ts";
 import {
+  groupCatalogSessionsByPerson,
   groupCatalogSessionsByProject,
-  normalizeCatalogProjectGrouping,
-} from "./catalog-project-grouping.ts";
+} from "./catalog-session-groups.ts";
 
-describe("normalizeCatalogProjectGrouping", () => {
-  it.each([
-    ["project", "project"],
-    ["none", "none"],
-    [undefined, "project"],
-    [null, "project"],
-    ["garbage", "project"],
-  ] as const)("normalizes %s to %s", (raw, expected) => {
-    expect(normalizeCatalogProjectGrouping(raw)).toBe(expected);
-  });
-});
+type Actor = NonNullable<SessionCatalogSession["createdActor"]>;
+function attributed(
+  threadId: string,
+  id: string,
+  identity: Actor["identity"],
+  label: string,
+  type: Actor["type"] = "human",
+) {
+  return { ...session(threadId), createdActor: { type, id, identity, label } };
+}
 
-describe("groupCatalogSessionsByProject", () => {
-  it("groups distinct cwd values and preserves first-occurrence and session order", () => {
+it.each([
+  ["/work/openclaw", "/work/openclaw/.claude/worktrees/fix-1"],
+  ["C:\\Users\\dev\\openclaw", "C:\\Users\\dev\\openclaw\\.claude\\worktrees\\fix-1"],
+])(
+  "groups %s checkouts behind custom groups and leaves missing paths ungrouped",
+  (cwd, worktree) => {
+    expect(normalizeCatalogProjectGrouping(undefined)).toBe("project");
     const result = groupCatalogSessionsByProject([
-      session("b-1", "/work/bravo"),
-      session("a-1", "/work/alpha"),
-      session("b-2", "/work/bravo"),
-    ]);
-
-    expect(result.groups.map((group) => group.key)).toEqual(["/work/bravo", "/work/alpha"]);
-    expect(result.groups.map((group) => group.label)).toEqual(["bravo", "alpha"]);
-    expect(result.groups[0]?.sessions.map((item) => item.threadId)).toEqual(["b-1", "b-2"]);
-  });
-
-  it.each([
-    ["/Users/dev/openclaw/.claude/worktrees/fix-1", "/Users/dev/openclaw"],
-    ["/Users/dev/openclaw/.claude/worktrees/fix-1/ui/src", "/Users/dev/openclaw"],
-    ["C:\\Users\\dev\\openclaw\\.claude\\worktrees\\fix-1", "C:\\Users\\dev\\openclaw"],
-  ])("folds worktree cwd %s into %s", (worktreeCwd, expectedProject) => {
-    const result = groupCatalogSessionsByProject([
-      session("direct", expectedProject),
-      session("worktree", worktreeCwd),
-    ]);
-
-    expect(result.groups).toHaveLength(1);
-    expect(result.groups[0]?.key).toBe(expectedProject);
-    expect(result.groups[0]?.sessions.map((item) => item.threadId)).toEqual(["direct", "worktree"]);
-  });
-
-  it("leaves missing and blank cwd values ungrouped", () => {
-    const result = groupCatalogSessionsByProject([
+      session("project", cwd),
+      session("worktree", worktree),
+      { ...session("grouped", cwd), customGroup: "Release" },
       session("missing"),
       session("blank", "  "),
-      session("grouped", "/work/project"),
     ]);
 
+    expect(
+      result.groups.map(({ key, legacySectionKey, label, sessions }) => [
+        key,
+        legacySectionKey,
+        label,
+        sessions.map((item) => item.threadId),
+      ]),
+    ).toEqual([
+      ["custom:Release", "custom:Release", "Release", ["grouped"]],
+      [`project:${cwd}`, cwd, "openclaw", ["project", "worktree"]],
+    ]);
     expect(result.ungrouped.map((item) => item.threadId)).toEqual(["missing", "blank"]);
-  });
+  },
+);
 
-  it.each([
-    [" /Users/dev/openclaw/// ", "/Users/dev/openclaw", "openclaw"],
-    ["C:\\Users\\dev\\openclaw\\", "C:\\Users\\dev\\openclaw", "openclaw"],
-  ])("normalizes %s to key %s with label %s", (cwd, expectedKey, expectedLabel) => {
-    const result = groupCatalogSessionsByProject([session("one", cwd)]);
+it("keeps creator namespaces separate, combines profile aliases, and leaves native rows ungrouped", () => {
+  expect(normalizeCatalogProjectGrouping("person")).toBe("person");
+  const result = groupCatalogSessionsByPerson([
+    session("native"),
+    attributed(
+      "channel",
+      "current",
+      { type: "legacy", actorType: "human", source: null, id: "current" },
+      "Channel",
+    ),
+    attributed("agent", "current", { type: "agent", id: "current" }, "Agent", "agent"),
+    attributed("old-profile", "former", { type: "profile", id: "current" }, "Person"),
+    attributed("profile", "current", { type: "profile", id: "current" }, "Person"),
+  ]);
+  expect(result.groups.map((group) => group.sessions.map((item) => item.threadId))).toEqual([
+    ["agent"],
+    ["channel"],
+    ["old-profile", "profile"],
+  ]);
+  expect(result.ungrouped.map((item) => item.threadId)).toEqual(["native"]);
+});
 
-    expect(result.groups[0]).toMatchObject({
-      key: expectedKey,
-      label: expectedLabel,
-      title: expectedKey,
-    });
+it.each([
+  ["profile", "gateway-owner", "Shared owner"],
+  ["agent", "gateway-owner", "gateway-owner"],
+] as const)("labels a blank %s actor %s", (type, id, expected) => {
+  const result = groupCatalogSessionsByPerson([attributed("one", id, { type, id }, "  ")]);
+
+  expect(result.groups[0]).toMatchObject({
+    key: `person:${type}:${id}`,
+    legacySectionKey: `person:${id}`,
+    label: expected,
   });
 });
 
 function session(threadId: string, cwd?: string): SessionCatalogSession {
-  return {
-    threadId,
-    cwd,
-    status: "idle",
-    archived: false,
-    canContinue: true,
-    canArchive: true,
-  };
+  return { threadId, cwd, status: "idle", archived: false, canContinue: true, canArchive: true };
 }

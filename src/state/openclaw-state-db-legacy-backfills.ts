@@ -1,41 +1,48 @@
 import type { DatabaseSync } from "node:sqlite";
+import { safeParseJsonRecord } from "@openclaw/normalization-core";
+import { asFiniteNumber, asSafeIntegerInRange } from "@openclaw/normalization-core/number-coercion";
+import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
+import { estimateAcpEventRowBytes, estimateAcpSessionRowBytes } from "../acp/event-ledger-bytes.js";
 import { buildApprovalResolutionRef } from "../infra/approval-resolution-ref.js";
+import {
+  executeSqliteQuerySync,
+  executeSqliteQueryTakeFirstSync,
+  getNodeSqliteKysely,
+  iterateSqliteQuerySync,
+} from "../infra/kysely-sync.js";
+import { coerceRequiredSqliteNumber as sqliteNumber } from "../infra/sqlite-number.js";
+import { createSqliteTableContractReader } from "../infra/sqlite-schema-contract.js";
 import { runSqliteImmediateTransactionSync } from "../infra/sqlite-transaction.js";
+import {
+  compactLegacyDeliveryQueueFailures,
+  hasLegacyDeliveryQueueFailureCompactionWork,
+} from "./openclaw-state-db-delivery-queue-backfill.js";
 import * as operatorApprovalMigration from "./openclaw-state-db-operator-approval-migration.js";
 import { ensureColumn, tableExists, tableHasColumn } from "./openclaw-state-db-schema-helpers.js";
+import type { DB as OpenClawStateKyselyDatabase } from "./openclaw-state-db.generated.js";
 
-export function ensureOperatorApprovalResolutionRefs(db: DatabaseSync): void {
-  if (!tableExists(db, "operator_approvals")) {
-    return;
-  }
-  runSqliteImmediateTransactionSync(db, () => {
-    ensureColumn(db, "operator_approvals", "resolution_ref TEXT");
-    const rows = db
-      .prepare("SELECT approval_id, kind, resolution_ref FROM operator_approvals")
-      .all() as Array<{
-      approval_id?: unknown;
-      kind?: unknown;
-      resolution_ref?: unknown;
-    }>;
-    const update = db.prepare(
-      "UPDATE operator_approvals SET resolution_ref = ? WHERE approval_id = ?",
-    );
-    for (const row of rows) {
-      if (
-        typeof row.approval_id !== "string" ||
-        !operatorApprovalMigration.isCanonicalOperatorApprovalKind(row.kind)
-      ) {
-        throw new Error("operator approval row cannot be assigned a transport reference");
-      }
-      const resolutionRef = buildApprovalResolutionRef({
-        approvalId: row.approval_id,
-        approvalKind: row.kind,
-      });
-      if (row.resolution_ref !== resolutionRef) {
-        update.run(resolutionRef, row.approval_id);
-      }
+const OPERATOR_APPROVAL_RESOLUTION_REF_INDEX = "idx_operator_approvals_resolution_ref";
+
+function* operatorApprovalResolutionRefs(db: DatabaseSync) {
+  const rows = db.prepare("SELECT approval_id, kind, resolution_ref FROM operator_approvals").all();
+  for (const row of rows) {
+    if (
+      typeof row.approval_id !== "string" ||
+      !operatorApprovalMigration.isCanonicalOperatorApprovalKind(row.kind)
+    ) {
+      throw new Error("operator approval row cannot be assigned a transport reference");
     }
-    const namespaceConflict = db
+    const resolutionRef = buildApprovalResolutionRef({
+      approvalId: row.approval_id,
+      approvalKind: row.kind,
+    });
+    yield { approvalId: row.approval_id, resolutionRef, current: row.resolution_ref };
+  }
+}
+
+function hasOperatorApprovalResolutionRefConflict(db: DatabaseSync): boolean {
+  return (
+    db
       .prepare(
         `SELECT canonical.approval_id
          FROM operator_approvals AS canonical
@@ -44,109 +51,319 @@ export function ensureOperatorApprovalResolutionRefs(db: DatabaseSync): void {
          WHERE canonical.approval_id <> referenced.approval_id
          LIMIT 1`,
       )
-      .get();
-    if (namespaceConflict) {
+      .get() !== undefined
+  );
+}
+
+export function ensureOperatorApprovalResolutionRefs(db: DatabaseSync): void {
+  if (!tableExists(db, "operator_approvals")) {
+    return;
+  }
+  runSqliteImmediateTransactionSync(db, () => {
+    ensureColumn(db, "operator_approvals", "resolution_ref TEXT");
+    const update = db.prepare(
+      "UPDATE operator_approvals SET resolution_ref = ? WHERE approval_id = ?",
+    );
+    for (const row of operatorApprovalResolutionRefs(db)) {
+      if (row.current !== row.resolutionRef) {
+        update.run(row.resolutionRef, row.approvalId);
+      }
+    }
+    if (hasOperatorApprovalResolutionRefConflict(db)) {
       throw new Error("operator approval ids conflict with durable transport references");
     }
     db.exec(`
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_operator_approvals_resolution_ref
+      CREATE UNIQUE INDEX IF NOT EXISTS ${OPERATOR_APPROVAL_RESOLUTION_REF_INDEX}
         ON operator_approvals(resolution_ref);
     `);
   });
 }
 
-export function repairLegacyTaskAgentAttribution(db: DatabaseSync): void {
-  if (!tableExists(db, "task_runs") || !tableHasColumn(db, "task_runs", "requester_agent_id")) {
-    return;
+export function hasOperatorApprovalResolutionRefWork(db: DatabaseSync): boolean {
+  if (!tableExists(db, "operator_approvals")) {
+    return false;
   }
-  // Before requester_agent_id existed, scoped subagent/ACP rows stored the
-  // requester in agent_id. Repair only rows with recoverable requester
-  // provenance; global legacy rows must keep the existing fallback behavior.
-  db.exec(`
-    UPDATE task_runs
-    SET
-      requester_agent_id = CASE
-        WHEN owner_key GLOB 'agent:*:*' THEN substr(
-          owner_key,
-          7,
-          instr(substr(owner_key, 7), ':') - 1
-        )
-        WHEN requester_session_key GLOB 'agent:*:*' THEN substr(
-          requester_session_key,
-          7,
-          instr(substr(requester_session_key, 7), ':') - 1
-        )
-        WHEN agent_id <> substr(
-          child_session_key,
-          7,
-          instr(substr(child_session_key, 7), ':') - 1
-        ) THEN agent_id
-        ELSE NULL
-      END,
-      agent_id = substr(
-        child_session_key,
-        7,
-        instr(substr(child_session_key, 7), ':') - 1
-      )
-    WHERE requester_agent_id IS NULL
-      AND runtime IN ('subagent', 'acp')
-      AND child_session_key GLOB 'agent:*:*'
-      AND instr(substr(child_session_key, 7), ':') > 1
-      AND (
-        owner_key GLOB 'agent:*:*'
-        OR requester_session_key GLOB 'agent:*:*'
-        OR (
-          agent_id IS NOT NULL
-          AND agent_id <> substr(
-            child_session_key,
-            7,
-            instr(substr(child_session_key, 7), ':') - 1
-          )
-        )
+  if (!tableHasColumn(db, "operator_approvals", "resolution_ref")) {
+    return true;
+  }
+  try {
+    for (const row of operatorApprovalResolutionRefs(db)) {
+      if (row.current !== row.resolutionRef) {
+        return true;
+      }
+    }
+  } catch {
+    return true;
+  }
+  return (
+    hasOperatorApprovalResolutionRefConflict(db) ||
+    !createSqliteTableContractReader(db)("operator_approvals")?.indexes.some(
+      (index) => index.name === OPERATOR_APPROVAL_RESOLUTION_REF_INDEX,
+    )
+  );
+}
+
+type LegacyRetainedResultRow = {
+  run_id: string;
+  payload_json: string;
+  pending_final_delivery_payload_json?: string | null;
+};
+
+function nullableTextValue(record: Record<string, unknown> | null, key: string) {
+  if (!record || !Object.hasOwn(record, key)) {
+    return undefined;
+  }
+  const value = record[key];
+  return typeof value === "string" || value === null ? value : undefined;
+}
+
+function* legacySubagentRetainedResultRewrites(db: DatabaseSync) {
+  const hasLegacyPendingPayload = tableHasColumn(
+    db,
+    "subagent_runs",
+    "pending_final_delivery_payload_json",
+  );
+  const columns = hasLegacyPendingPayload
+    ? "run_id, payload_json, pending_final_delivery_payload_json"
+    : "run_id, payload_json";
+  const first = db.prepare(`SELECT ${columns} FROM subagent_runs ORDER BY run_id LIMIT 1`);
+  const after = db.prepare(
+    `SELECT ${columns} FROM subagent_runs WHERE run_id > ? ORDER BY run_id LIMIT 1`,
+  );
+  // SAFETY: The selected columns match the retained-result row, with the pending column optional.
+  let row = first.get() as LegacyRetainedResultRow | undefined;
+  while (row) {
+    const runId = row.run_id;
+    const stored = safeParseJsonRecord(row.payload_json) ?? null;
+    const parent = stored ? asNullableRecord(stored.parentCompletion) : null;
+    const payload = parent?.completionTarget === "parent" ? parent : stored;
+    const completion = payload ? asNullableRecord(payload.completion) : null;
+    if (payload && completion) {
+      const delivery = asNullableRecord(payload.delivery);
+      const deliveryPayload = delivery ? asNullableRecord(delivery.payload) : null;
+      const pendingPayload = row.pending_final_delivery_payload_json
+        ? (safeParseJsonRecord(row.pending_final_delivery_payload_json) ?? null)
+        : null;
+      const hasLegacyResult = Boolean(
+        (deliveryPayload &&
+          (Object.hasOwn(deliveryPayload, "frozenResultText") ||
+            Object.hasOwn(deliveryPayload, "fallbackFrozenResultText"))) ||
+        (pendingPayload &&
+          (Object.hasOwn(pendingPayload, "frozenResultText") ||
+            Object.hasOwn(pendingPayload, "fallbackFrozenResultText"))),
       );
-  `);
+      if (hasLegacyResult) {
+        const legacyPrimary =
+          nullableTextValue(deliveryPayload, "frozenResultText") ??
+          nullableTextValue(pendingPayload, "frozenResultText");
+        const legacyFallback =
+          nullableTextValue(deliveryPayload, "fallbackFrozenResultText") ??
+          nullableTextValue(pendingPayload, "fallbackFrozenResultText");
+        if (nullableTextValue(completion, "resultText") == null && legacyPrimary !== undefined) {
+          completion.resultText = legacyPrimary;
+        }
+        if (
+          nullableTextValue(completion, "fallbackResultText") == null &&
+          legacyFallback !== undefined
+        ) {
+          completion.fallbackResultText = legacyFallback;
+        }
+        delete deliveryPayload?.frozenResultText;
+        delete deliveryPayload?.fallbackFrozenResultText;
+        yield { runId, payloadJson: JSON.stringify(stored), current: row.payload_json };
+      }
+    }
+    // SAFETY: The keyset query uses the same projection as the first-row query.
+    row = after.get(runId) as LegacyRetainedResultRow | undefined;
+  }
 }
 
-export function repairLegacyTaskDeliveryStatuses(db: DatabaseSync): void {
-  if (!tableExists(db, "task_runs") || !tableHasColumn(db, "task_runs", "delivery_status")) {
+export function hasLegacySubagentRetainedResultWork(db: DatabaseSync): boolean {
+  if (!tableExists(db, "subagent_runs")) {
+    return false;
+  }
+  for (const rewrite of legacySubagentRetainedResultRewrites(db)) {
+    if (rewrite.payloadJson !== rewrite.current) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function repairLegacySubagentRetainedResults(db: DatabaseSync): void {
+  if (!tableExists(db, "subagent_runs")) {
     return;
   }
-  // Successful sidecar imports archive their source, so database open must
-  // also canonicalize rows already copied by released migrations.
+  const repair = () => {
+    const updateRun = db.prepare(
+      `UPDATE subagent_runs
+          SET payload_json = ?
+        WHERE run_id = ?`,
+    );
+    for (const rewrite of legacySubagentRetainedResultRewrites(db)) {
+      updateRun.run(rewrite.payloadJson, rewrite.runId);
+    }
+  };
+  if (db.isTransaction) {
+    repair();
+    return;
+  }
+  runSqliteImmediateTransactionSync(db, repair);
+}
+
+const LEGACY_SUBAGENT_EXECUTION_PAYLOAD_WHERE = `
+    WHERE json_valid(payload_json)
+      AND (json_type(payload_json, '$.startedAt') IS NOT NULL
+        OR json_type(payload_json, '$.endedAt') IS NOT NULL
+        OR json_type(payload_json, '$.outcome') IS NOT NULL)`;
+
+export function hasLegacySubagentExecutionPayloadWork(db: DatabaseSync): boolean {
+  return (
+    tableExists(db, "subagent_runs") &&
+    db
+      .prepare(`SELECT 1 FROM subagent_runs ${LEGACY_SUBAGENT_EXECUTION_PAYLOAD_WHERE} LIMIT 1`)
+      .get() !== undefined
+  );
+}
+
+export function repairLegacySubagentExecutionPayloads(db: DatabaseSync): void {
+  if (!tableExists(db, "subagent_runs")) {
+    return;
+  }
   db.exec(`
-    UPDATE task_runs
-    SET delivery_status = 'not_applicable'
-    WHERE delivery_status = 'not-requested';
+    UPDATE subagent_runs
+    SET payload_json = json_remove(
+      CASE
+        WHEN json_extract(payload_json, '$.pauseReason') = 'sessions_yield'
+          AND json_extract(payload_json, '$.execution.status') <> 'terminal'
+          AND json_type(payload_json, '$.endedAt') IN ('integer', 'real')
+        THEN json_remove(json_set(
+          payload_json,
+          '$.execution.status', 'terminal',
+          '$.execution.endedAt', json_extract(payload_json, '$.endedAt')
+        ), '$.execution.outcome')
+        WHEN (json_type(payload_json, '$.killReconciliation') = 'object'
+          OR json_extract(payload_json, '$.endedReason') = 'subagent-killed')
+          AND json_extract(payload_json, '$.execution.status') <> 'terminal'
+          AND json_type(payload_json, '$.endedAt') IN ('integer', 'real')
+          AND json_type(payload_json, '$.outcome') = 'object'
+        THEN json_set(
+          payload_json,
+          '$.execution.status', 'terminal',
+          '$.execution.endedAt', json_extract(payload_json, '$.endedAt'),
+          '$.execution.outcome', json_extract(payload_json, '$.outcome')
+        )
+        ELSE payload_json
+      END,
+      '$.startedAt', '$.endedAt', '$.outcome'
+    )
+    ${LEGACY_SUBAGENT_EXECUTION_PAYLOAD_WHERE};
   `);
 }
 
-export function backfillAcpReplayEstimatedBytes(db: DatabaseSync): void {
+const ACP_REPLAY_ACCOUNTING_COMPLETION_KEY = "state.repair.acpReplayUtf8Accounting";
+
+export function hasAcpReplayEstimatedBytesWork(db: DatabaseSync): boolean {
+  if (
+    !tableExists(db, "acp_replay_events") ||
+    !tableHasColumn(db, "acp_replay_events", "estimated_bytes")
+  ) {
+    return false;
+  }
+  return (
+    !tableExists(db, "config_machine_state") ||
+    db
+      .prepare("SELECT 1 FROM config_machine_state WHERE state_key = ?")
+      .get(ACP_REPLAY_ACCOUNTING_COMPLETION_KEY) === undefined
+  );
+}
+
+export function backfillAcpReplayEstimatedBytes(db: DatabaseSync, columnsAdded = false): void {
   if (
     !tableExists(db, "acp_replay_events") ||
     !tableHasColumn(db, "acp_replay_events", "estimated_bytes")
   ) {
     return;
   }
-  const pendingEvent = db
-    .prepare("SELECT 1 FROM acp_replay_events WHERE estimated_bytes = 0 LIMIT 1")
-    .get();
-  const pendingSession = db
-    .prepare("SELECT 1 FROM acp_replay_sessions WHERE estimated_bytes = 0 LIMIT 1")
-    .get();
-  if (!pendingEvent && !pendingSession) {
+  const completionKey = ACP_REPLAY_ACCOUNTING_COMPLETION_KEY;
+  const completionDb = tableExists(db, "config_machine_state")
+    ? getNodeSqliteKysely<Pick<OpenClawStateKyselyDatabase, "config_machine_state">>(db)
+    : undefined;
+  if (
+    !columnsAdded &&
+    completionDb &&
+    executeSqliteQueryTakeFirstSync(
+      db,
+      completionDb
+        .selectFrom("config_machine_state")
+        .select("state_key")
+        .where("state_key", "=", completionKey),
+    )
+  ) {
     return;
   }
-  db.exec(`
-    UPDATE acp_replay_events
-       SET estimated_bytes = length(session_id) + length(session_key) + length(update_json)
-             + COALESCE(length(run_id), 0) + 32
-     WHERE estimated_bytes = 0;
-    UPDATE acp_replay_sessions
-       SET estimated_bytes = length(session_id) + length(session_key) + length(cwd) + 32
-             + COALESCE((SELECT SUM(e.estimated_bytes) FROM acp_replay_events e
-                          WHERE e.session_id = acp_replay_sessions.session_id), 0)
-     WHERE estimated_bytes = 0;
-  `);
+  const replayDb =
+    getNodeSqliteKysely<
+      Pick<OpenClawStateKyselyDatabase, "acp_replay_events" | "acp_replay_sessions">
+    >(db);
+  const updateEvent = db.prepare(
+    "UPDATE acp_replay_events SET estimated_bytes = ? WHERE session_id = ? AND seq = ?",
+  );
+  for (const row of iterateSqliteQuerySync(
+    db,
+    replayDb
+      .selectFrom("acp_replay_events")
+      .select(["session_id", "seq", "session_key", "run_id", "update_json", "estimated_bytes"]),
+  )) {
+    const expected = estimateAcpEventRowBytes({
+      sessionId: row.session_id,
+      sessionKey: row.session_key,
+      runId: row.run_id,
+      updateJson: row.update_json,
+    });
+    if (sqliteNumber(row.estimated_bytes) !== expected) {
+      updateEvent.run(expected, row.session_id, row.seq);
+    }
+  }
+  const updateSession = db.prepare(
+    "UPDATE acp_replay_sessions SET estimated_bytes = ? WHERE session_id = ?",
+  );
+  for (const row of iterateSqliteQuerySync(
+    db,
+    replayDb
+      .selectFrom("acp_replay_sessions as s")
+      .select(["s.session_id", "s.session_key", "s.cwd", "s.estimated_bytes"])
+      .select((eb) =>
+        eb.fn
+          .coalesce(
+            eb
+              .selectFrom("acp_replay_events as e")
+              .select((events) => events.fn.sum<number>("e.estimated_bytes").as("total"))
+              .whereRef("e.session_id", "=", "s.session_id"),
+            eb.val(0),
+          )
+          .as("event_bytes"),
+      ),
+  )) {
+    const expected =
+      estimateAcpSessionRowBytes({
+        sessionId: row.session_id,
+        sessionKey: row.session_key,
+        cwd: row.cwd,
+      }) + sqliteNumber(row.event_bytes);
+    if (sqliteNumber(row.estimated_bytes) !== expected) {
+      updateSession.run(expected, row.session_id);
+    }
+  }
+  if (completionDb) {
+    executeSqliteQuerySync(
+      db,
+      completionDb
+        .insertInto("config_machine_state")
+        .values({ state_key: completionKey, value_json: "true", updated_at_ms: Date.now() })
+        .onConflict((conflict) => conflict.column("state_key").doNothing()),
+    );
+  }
 }
 
 export function backfillCronRunLogEntryJson(db: DatabaseSync): void {
@@ -175,7 +392,7 @@ export function backfillCronRunLogEntryJson(db: DatabaseSync): void {
   );
   for (const row of rows) {
     update.run(
-      JSON.stringify({ ts: Number(row.ts), jobId: row.job_id, action: "finished" }),
+      JSON.stringify({ ts: sqliteNumber(row.ts), jobId: row.job_id, action: "finished" }),
       row.store_key,
       row.job_id,
       row.seq,
@@ -183,127 +400,26 @@ export function backfillCronRunLogEntryJson(db: DatabaseSync): void {
   }
 }
 
-function parseJsonRecord(value: string): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function textField(record: Record<string, unknown>, key: string): string | null {
-  const value = record[key];
+function textField(record: Record<string, unknown> | null, key: string): string | null {
+  const value = record?.[key];
   return typeof value === "string" && value.trim() ? value : null;
 }
 
-function numberField(record: Record<string, unknown>, key: string): number | null {
-  const value = record[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
+type CronJobProjection = {
+  name: string;
+  enabled: 0 | 1;
+  agentId: string | null;
+  payloadKind: string;
+  runtimeUpdatedAtMs: number;
+};
 
-function recordField(record: Record<string, unknown>, key: string): Record<string, unknown> | null {
-  const value = record[key];
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function jsonField(value: unknown): string | null {
-  return value === undefined ? null : JSON.stringify(value);
-}
-
-function cronSessionTargetField(record: Record<string, unknown>): string | null {
-  const value = textField(record, "sessionTarget");
-  if (!value) {
-    return null;
-  }
-  return value === "main" ||
-    value === "isolated" ||
-    value === "current" ||
-    value.startsWith("session:")
-    ? value
-    : null;
-}
-
-function cronWakeModeField(record: Record<string, unknown>): string | null {
-  const value = textField(record, "wakeMode");
-  return value === "now" || value === "next-heartbeat" ? value : null;
-}
-
-function booleanField(record: Record<string, unknown>, key: string): number | null {
-  const value = record[key];
-  return typeof value === "boolean" ? (value ? 1 : 0) : null;
-}
-
-function failureDestinationField(
-  record: Record<string, unknown> | null,
-  key: "accountId" | "channel" | "mode" | "to",
-): string | null {
-  if (!record || !Object.hasOwn(record, key)) {
-    return null;
-  }
-  const value = record[key];
-  return typeof value === "string" && value.trim() ? value : "";
-}
-
-export function migrateLegacyCronDeliveryThreadIds(db: DatabaseSync): void {
+function* cronJobProjectionRewrites(db: DatabaseSync) {
   const rows = db
     .prepare(
-      `SELECT store_key, job_id, job_json, delivery_thread_id
+      `SELECT store_key, job_id, job_json, updated_at, name, enabled, agent_id, payload_kind,
+              runtime_updated_at_ms
          FROM cron_jobs
-        WHERE delivery_thread_id_type IS NULL`,
-    )
-    .all() as Array<{
-    store_key: string;
-    job_id: string;
-    job_json: string;
-    delivery_thread_id: string | null;
-  }>;
-  const update = db.prepare(
-    `UPDATE cron_jobs
-        SET delivery_thread_id = ?, delivery_thread_id_type = ?
-      WHERE store_key = ? AND job_id = ? AND delivery_thread_id_type IS NULL`,
-  );
-  for (const row of rows) {
-    const job = parseJsonRecord(row.job_json);
-    const delivery = job ? recordField(job, "delivery") : null;
-    const typed = delivery?.threadId;
-    if (row.delivery_thread_id === null) {
-      // The first normalized cron migration could not project numeric thread IDs.
-      // Recover only that known lost shape while this type column is first added.
-      if (typeof typed === "number" && Number.isFinite(typed)) {
-        update.run(String(typed), "number", row.store_key, row.job_id);
-      }
-      continue;
-    }
-    const type =
-      typeof typed === "number" &&
-      Number.isFinite(typed) &&
-      String(typed) === row.delivery_thread_id
-        ? "number"
-        : "string";
-    update.run(row.delivery_thread_id, type, row.store_key, row.job_id);
-  }
-}
-
-export function backfillCronJobsFromJobJson(db: DatabaseSync): void {
-  if (
-    !tableExists(db, "cron_jobs") ||
-    !tableHasColumn(db, "cron_jobs", "job_json") ||
-    !tableHasColumn(db, "cron_jobs", "schedule_kind") ||
-    !tableHasColumn(db, "cron_jobs", "payload_kind")
-  ) {
-    return;
-  }
-  const rows = db
-    .prepare(
-      `SELECT store_key, job_id, job_json, updated_at
-         FROM cron_jobs
-        WHERE schedule_kind = 'manual'
-           OR payload_kind = 'message'
+        WHERE payload_kind = 'message'
            OR name = ''`,
     )
     .all() as Array<{
@@ -311,177 +427,118 @@ export function backfillCronJobsFromJobJson(db: DatabaseSync): void {
     job_id: string;
     job_json: string;
     updated_at: number | bigint;
+    name: unknown;
+    enabled: unknown;
+    agent_id: unknown;
+    payload_kind: unknown;
+    runtime_updated_at_ms: unknown;
   }>;
-  if (rows.length === 0) {
+  for (const row of rows) {
+    const job = safeParseJsonRecord(row.job_json) ?? null;
+    if (!job) {
+      continue;
+    }
+    const schedule = asNullableRecord(job.schedule);
+    const payload = asNullableRecord(job.payload);
+    const scheduleKind = textField(schedule, "kind");
+    const payloadKind = textField(payload, "kind");
+    const isAt = scheduleKind === "at" && textField(schedule, "at");
+    const isEvery = scheduleKind === "every" && asFiniteNumber(schedule?.everyMs) != null;
+    const isCron = scheduleKind === "cron" && textField(schedule, "expr");
+    const isSystemEvent = payloadKind === "systemEvent" && textField(payload, "text");
+    const isAgentTurn = payloadKind === "agentTurn" && textField(payload, "message");
+    if (
+      !schedule ||
+      !payload ||
+      !payloadKind ||
+      (!isAt && !isEvery && !isCron) ||
+      (!isSystemEvent && !isAgentTurn)
+    ) {
+      continue;
+    }
+    const projection: CronJobProjection = {
+      name: textField(job, "name") ?? row.job_id,
+      enabled: job.enabled === false ? 0 : 1,
+      agentId: textField(job, "agentId"),
+      payloadKind,
+      runtimeUpdatedAtMs: asFiniteNumber(job.updatedAtMs) ?? (sqliteNumber(row.updated_at) || 0),
+    };
+    const unchanged =
+      row.name === projection.name &&
+      Number(row.enabled) === projection.enabled &&
+      row.agent_id === projection.agentId &&
+      row.payload_kind === projection.payloadKind &&
+      Number(row.runtime_updated_at_ms) === projection.runtimeUpdatedAtMs;
+    yield { storeKey: row.store_key, jobId: row.job_id, projection, unchanged };
+  }
+}
+
+function canBackfillCronJobs(db: DatabaseSync): boolean {
+  return (
+    tableExists(db, "cron_jobs") &&
+    tableHasColumn(db, "cron_jobs", "job_json") &&
+    tableHasColumn(db, "cron_jobs", "payload_kind")
+  );
+}
+
+export function hasCronJobProjectionWork(db: DatabaseSync): boolean {
+  if (!canBackfillCronJobs(db)) {
+    return false;
+  }
+  for (const rewrite of cronJobProjectionRewrites(db)) {
+    if (!rewrite.unchanged) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function backfillCronJobsFromJobJson(db: DatabaseSync): void {
+  if (!canBackfillCronJobs(db)) {
     return;
   }
   const update = db.prepare(
     `UPDATE cron_jobs
         SET name = ?,
             enabled = ?,
-            delete_after_run = ?,
-            created_at_ms = ?,
             agent_id = ?,
-            session_key = ?,
-            schedule_kind = ?,
-            schedule_expr = ?,
-            schedule_tz = ?,
-            every_ms = ?,
-            anchor_ms = ?,
-            at = ?,
-            stagger_ms = ?,
-            session_target = ?,
-            wake_mode = ?,
             payload_kind = ?,
-            payload_message = ?,
-            payload_model = ?,
-            payload_fallbacks_json = ?,
-            payload_thinking = ?,
-            payload_timeout_seconds = ?,
-            payload_allow_unsafe_external_content = ?,
-            payload_external_content_source_json = ?,
-            payload_light_context = ?,
-            payload_tools_allow_json = ?,
-            delivery_mode = ?,
-            delivery_channel = ?,
-            delivery_to = ?,
-            delivery_thread_id = ?,
-            delivery_account_id = ?,
-            delivery_best_effort = ?,
-            delivery_completion_mode = ?,
-            delivery_completion_to = ?,
-            failure_delivery_mode = ?,
-            failure_delivery_channel = ?,
-            failure_delivery_to = ?,
-            failure_delivery_account_id = ?,
-            failure_alert_disabled = ?,
-            failure_alert_after = ?,
-            failure_alert_channel = ?,
-            failure_alert_to = ?,
-            failure_alert_cooldown_ms = ?,
-            failure_alert_include_skipped = ?,
-            failure_alert_mode = ?,
-            failure_alert_account_id = ?,
             runtime_updated_at_ms = ?
       WHERE store_key = ?
         AND job_id = ?`,
   );
-  for (const row of rows) {
-    const job = parseJsonRecord(row.job_json);
-    if (!job) {
-      continue;
-    }
-    // Legacy cron rows kept the contract in job_json; columns are a queryable projection of it.
-    const schedule = recordField(job, "schedule");
-    const payload = recordField(job, "payload");
-    const scheduleKind = textField(schedule ?? {}, "kind");
-    const payloadKind = textField(payload ?? {}, "kind");
-    const isAt = scheduleKind === "at" && textField(schedule ?? {}, "at");
-    const isEvery = scheduleKind === "every" && numberField(schedule ?? {}, "everyMs") != null;
-    const isCron = scheduleKind === "cron" && textField(schedule ?? {}, "expr");
-    const isSystemEvent = payloadKind === "systemEvent" && textField(payload ?? {}, "text");
-    const isAgentTurn = payloadKind === "agentTurn" && textField(payload ?? {}, "message");
-    if (
-      !schedule ||
-      !payload ||
-      (!isAt && !isEvery && !isCron) ||
-      (!isSystemEvent && !isAgentTurn)
-    ) {
-      continue;
-    }
-    const fallbackTime = Number(row.updated_at) || 0;
-    const delivery = recordField(job, "delivery");
-    const completionDestination = delivery ? recordField(delivery, "completionDestination") : null;
-    const failureDestination = delivery ? recordField(delivery, "failureDestination") : null;
-    const failureAlertValue = job.failureAlert;
-    const failureAlert =
-      failureAlertValue &&
-      typeof failureAlertValue === "object" &&
-      !Array.isArray(failureAlertValue)
-        ? (failureAlertValue as Record<string, unknown>)
-        : null;
+  for (const { storeKey, jobId, projection } of cronJobProjectionRewrites(db)) {
     update.run(
-      textField(job, "name") ?? row.job_id,
-      job.enabled === false ? 0 : 1,
-      booleanField(job, "deleteAfterRun"),
-      numberField(job, "createdAtMs") ?? fallbackTime,
-      textField(job, "agentId"),
-      textField(job, "sessionKey"),
-      scheduleKind,
-      isCron ? textField(schedule, "expr") : null,
-      isCron ? textField(schedule, "tz") : null,
-      isEvery ? numberField(schedule, "everyMs") : null,
-      isEvery ? numberField(schedule, "anchorMs") : null,
-      isAt ? textField(schedule, "at") : null,
-      isCron ? numberField(schedule, "staggerMs") : null,
-      cronSessionTargetField(job) ?? (payloadKind === "agentTurn" ? "isolated" : "main"),
-      cronWakeModeField(job) ?? "now",
-      payloadKind,
-      isSystemEvent ? textField(payload, "text") : textField(payload, "message"),
-      isAgentTurn ? textField(payload, "model") : null,
-      isAgentTurn ? jsonField(payload.fallbacks) : null,
-      isAgentTurn ? textField(payload, "thinking") : null,
-      isAgentTurn ? numberField(payload, "timeoutSeconds") : null,
-      isAgentTurn && typeof payload.allowUnsafeExternalContent === "boolean"
-        ? payload.allowUnsafeExternalContent
-          ? 1
-          : 0
-        : null,
-      isAgentTurn ? jsonField(payload.externalContentSource) : null,
-      isAgentTurn && typeof payload.lightContext === "boolean"
-        ? payload.lightContext
-          ? 1
-          : 0
-        : null,
-      isAgentTurn ? jsonField(payload.toolsAllow) : null,
-      delivery ? textField(delivery, "mode") : null,
-      delivery ? textField(delivery, "channel") : null,
-      delivery ? textField(delivery, "to") : null,
-      delivery ? textField(delivery, "threadId") : null,
-      delivery ? textField(delivery, "accountId") : null,
-      delivery && typeof delivery.bestEffort === "boolean" ? (delivery.bestEffort ? 1 : 0) : null,
-      completionDestination ? textField(completionDestination, "mode") : null,
-      completionDestination ? textField(completionDestination, "to") : null,
-      failureDestinationField(failureDestination, "mode"),
-      failureDestinationField(failureDestination, "channel"),
-      failureDestinationField(failureDestination, "to"),
-      failureDestinationField(failureDestination, "accountId"),
-      failureAlertValue === false ? 1 : failureAlert ? 0 : null,
-      failureAlert ? numberField(failureAlert, "after") : null,
-      failureAlert ? textField(failureAlert, "channel") : null,
-      failureAlert ? textField(failureAlert, "to") : null,
-      failureAlert ? numberField(failureAlert, "cooldownMs") : null,
-      failureAlert && typeof failureAlert.includeSkipped === "boolean"
-        ? failureAlert.includeSkipped
-          ? 1
-          : 0
-        : null,
-      failureAlert ? textField(failureAlert, "mode") : null,
-      failureAlert ? textField(failureAlert, "accountId") : null,
-      numberField(job, "updatedAtMs") ?? fallbackTime,
-      row.store_key,
-      row.job_id,
+      projection.name,
+      projection.enabled,
+      projection.agentId,
+      projection.payloadKind,
+      projection.runtimeUpdatedAtMs,
+      storeKey,
+      jobId,
     );
   }
 }
 
-function metadataStringField(record: Record<string, unknown>, key: string): string | null {
-  return textField(record, key);
-}
+const DELIVERY_PROJECTION_COLUMNS = [
+  ["entry_kind", "entryKind"],
+  ["session_key", "sessionKey"],
+  ["channel", "channel"],
+  ["target", "target"],
+  ["account_id", "accountId"],
+  ["last_attempt_at", "lastAttemptAt"],
+  ["last_error", "lastError"],
+  ["recovery_state", "recoveryState"],
+  ["platform_send_started_at", "platformSendStartedAt"],
+] as const;
 
-export function backfillDeliveryQueueEntriesFromEntryJson(db: DatabaseSync): void {
-  if (
-    !tableExists(db, "delivery_queue_entries") ||
-    !tableHasColumn(db, "delivery_queue_entries", "entry_json") ||
-    !tableHasColumn(db, "delivery_queue_entries", "retry_count")
-  ) {
-    return;
-  }
+function* deliveryQueueProjectionRewrites(db: DatabaseSync) {
   const rows = db
     .prepare(
-      `SELECT queue_name, id, entry_json
+      `SELECT queue_name, id, entry_json, retry_count,
+              ${DELIVERY_PROJECTION_COLUMNS.map(([column]) => column).join(", ")}
          FROM delivery_queue_entries
-        WHERE status <> 'completed'
+        WHERE status = 'pending'
           AND (retry_count = 0
             OR last_attempt_at IS NULL
             OR last_error IS NULL
@@ -493,10 +550,76 @@ export function backfillDeliveryQueueEntriesFromEntryJson(db: DatabaseSync): voi
             OR target IS NULL
             OR account_id IS NULL)`,
     )
-    .all() as Array<{ queue_name: string; id: string; entry_json: string }>;
-  if (rows.length === 0) {
+    .all() as Array<
+    Record<string, unknown> & { queue_name: string; id: string; entry_json: string }
+  >;
+  for (const row of rows) {
+    const entry = safeParseJsonRecord(row.entry_json) ?? null;
+    if (!entry) {
+      continue;
+    }
+    const session = asNullableRecord(entry.session);
+    const route = asNullableRecord(entry.route);
+    const deliveryContext = asNullableRecord(entry.deliveryContext);
+    const projection = {
+      entryKind: textField(entry, "kind"),
+      sessionKey: textField(entry, "sessionKey") ?? textField(session, "key"),
+      channel:
+        textField(entry, "channel") ??
+        textField(route, "channel") ??
+        textField(deliveryContext, "channel"),
+      target: textField(entry, "to") ?? textField(route, "to") ?? textField(deliveryContext, "to"),
+      accountId:
+        textField(entry, "accountId") ??
+        textField(route, "accountId") ??
+        textField(deliveryContext, "accountId"),
+      retryCount: asSafeIntegerInRange(entry.retryCount, { min: 0 }) ?? 0,
+      lastAttemptAt: asSafeIntegerInRange(entry.lastAttemptAt, { min: 0 }) ?? null,
+      lastError: textField(entry, "lastError"),
+      recoveryState: textField(entry, "recoveryState"),
+      platformSendStartedAt: asSafeIntegerInRange(entry.platformSendStartedAt, { min: 0 }) ?? null,
+    };
+    const unchanged =
+      Number(row.retry_count) === projection.retryCount &&
+      DELIVERY_PROJECTION_COLUMNS.every(([column, key]) => {
+        const value = projection[key];
+        return (
+          value === null ||
+          (typeof row[column] === "bigint" ? Number(row[column]) : row[column]) === value
+        );
+      });
+    yield { queueName: row.queue_name, id: row.id, projection, unchanged };
+  }
+}
+
+function canBackfillDeliveryQueue(db: DatabaseSync): boolean {
+  return (
+    tableExists(db, "delivery_queue_entries") &&
+    tableHasColumn(db, "delivery_queue_entries", "entry_json") &&
+    tableHasColumn(db, "delivery_queue_entries", "retry_count")
+  );
+}
+
+export function hasDeliveryQueueBackfillWork(db: DatabaseSync, now = Date.now()): boolean {
+  if (!canBackfillDeliveryQueue(db)) {
+    return false;
+  }
+  if (hasLegacyDeliveryQueueFailureCompactionWork(db, now)) {
+    return true;
+  }
+  for (const rewrite of deliveryQueueProjectionRewrites(db)) {
+    if (!rewrite.unchanged) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function backfillDeliveryQueueEntriesFromEntryJson(db: DatabaseSync): void {
+  if (!canBackfillDeliveryQueue(db)) {
     return;
   }
+  compactLegacyDeliveryQueueFailures(db);
   const update = db.prepare(
     `UPDATE delivery_queue_entries
         SET entry_kind = COALESCE(?, entry_kind),
@@ -512,38 +635,20 @@ export function backfillDeliveryQueueEntriesFromEntryJson(db: DatabaseSync): voi
       WHERE queue_name = ?
         AND id = ?`,
   );
-  for (const row of rows) {
-    const entry = parseJsonRecord(row.entry_json);
-    if (!entry) {
-      continue;
-    }
-    // Queue metadata is denormalized for recovery queries but entry_json remains source of truth.
-    const session = recordField(entry, "session");
-    const route = recordField(entry, "route");
-    const deliveryContext = recordField(entry, "deliveryContext");
+  for (const { queueName, id, projection } of deliveryQueueProjectionRewrites(db)) {
     update.run(
-      metadataStringField(entry, "kind"),
-      metadataStringField(entry, "sessionKey") ??
-        (session ? metadataStringField(session, "key") : null),
-      metadataStringField(entry, "channel") ??
-        (route ? metadataStringField(route, "channel") : null) ??
-        (deliveryContext ? metadataStringField(deliveryContext, "channel") : null),
-      metadataStringField(entry, "to") ??
-        (route ? metadataStringField(route, "to") : null) ??
-        (deliveryContext ? metadataStringField(deliveryContext, "to") : null),
-      metadataStringField(entry, "accountId") ??
-        (route ? metadataStringField(route, "accountId") : null) ??
-        (deliveryContext ? metadataStringField(deliveryContext, "accountId") : null),
-      numberField(entry, "retryCount") ?? 0,
-      numberField(entry, "lastAttemptAt"),
-      metadataStringField(entry, "lastError"),
-      metadataStringField(entry, "recoveryState"),
-      numberField(entry, "platformSendStartedAt"),
-      row.queue_name,
-      row.id,
+      projection.entryKind,
+      projection.sessionKey,
+      projection.channel,
+      projection.target,
+      projection.accountId,
+      projection.retryCount,
+      projection.lastAttemptAt,
+      projection.lastError,
+      projection.recoveryState,
+      projection.platformSendStartedAt,
+      queueName,
+      id,
     );
   }
 }
-
-// The caller owns the state.schema.ensure transaction so every probe, DDL
-// change, and backfill observes one authoritative schema across processes.

@@ -1,71 +1,83 @@
-import { t } from "../../i18n/index.ts";
+import { t } from "../../lib/reactive/i18n.ts";
+import {
+  BOOLEAN_GATE,
+  labFeatureOverridePath,
+  type LabFeature,
+  type LabFeatureDefinition,
+} from "./labs-feature-state.ts";
 
-export type LabFeature = {
-  id: string;
-  title: () => string;
-  description: () => string;
-  docsUrl: string;
-  configPath: readonly [string, ...string[]];
-  restartHint: (() => string) | null;
-};
-
-export const LAB_FEATURES = [
-  {
-    id: "codeMode",
-    title: () => t("labsPage.codeMode.title"),
-    description: () => t("labsPage.codeMode.description"),
-    docsUrl: "https://docs.openclaw.ai/tools/code-mode",
-    configPath: ["tools", "codeMode", "enabled"],
-    restartHint: null,
-  },
-  {
-    id: "swarm",
-    title: () => t("labsPage.swarm.title"),
-    description: () => t("labsPage.swarm.description"),
-    docsUrl: "https://docs.openclaw.ai/tools/swarm",
-    configPath: ["tools", "swarm", "enabled"],
-    restartHint: null,
-  },
-] as const satisfies readonly LabFeature[];
-
-function recordAtPath(config: Record<string, unknown>, path: readonly string[]): unknown {
-  let current: unknown = config;
-  for (const segment of path) {
-    if (!current || typeof current !== "object" || Array.isArray(current)) {
-      return undefined;
-    }
-    current = (current as Record<string, unknown>)[segment];
-  }
-  return current;
-}
-
-export function isLabFeatureEnabled(
-  config: Record<string, unknown> | null,
-  feature: LabFeature,
-): boolean {
-  if (!config) {
-    return false;
-  }
-  const parentPath = feature.configPath.slice(0, -1);
-  const key = feature.configPath.at(-1);
-  const parent = recordAtPath(config, parentPath);
-  // Feature gates accept the shipped boolean shorthand as well as the object
-  // form. A registry path ending in `enabled` must reflect either shape.
-  if (key === "enabled" && typeof parent === "boolean") {
-    return parent;
-  }
-  if (!parent || typeof parent !== "object" || Array.isArray(parent) || !key) {
-    return false;
-  }
-  return (parent as Record<string, unknown>)[key] === true;
-}
+export const LAB_FEATURES = (
+  [
+    {
+      ...BOOLEAN_GATE,
+      id: "decisionAssistance",
+      configPath: ["agents", "defaults", "experimental", "decisionAssistance"],
+    },
+    {
+      ...BOOLEAN_GATE,
+      id: "usageRankedToolIndex",
+      configPath: ["agents", "defaults", "experimental", "usageRankedToolIndex"],
+    },
+    {
+      ...BOOLEAN_GATE,
+      id: "composerPredictions",
+      configPath: ["gateway", "controlUi", "experimental", "composerPredictions", "enabled"],
+    },
+    {
+      ...BOOLEAN_GATE,
+      id: "chatBubbles",
+      configPath: ["gateway", "controlUi", "experimental", "chatBubbles"],
+    },
+    {
+      ...BOOLEAN_GATE,
+      id: "hostDesktop",
+      configPath: ["desktop", "host", "enabled"],
+      resetScope: null,
+    },
+    {
+      ...BOOLEAN_GATE,
+      id: "openclawId",
+      configPath: ["gateway", "openclawId", "enabled"],
+      resetScope: null,
+    },
+    {
+      ...BOOLEAN_GATE,
+      id: "workerDesktop",
+      configPath: ["cloudWorkers", "desktop"],
+    },
+  ] as const satisfies readonly LabFeatureDefinition[]
+).map((feature) =>
+  Object.assign({}, feature, {
+    title: () => t(`labsPage.${feature.id}.title`),
+    description: () => t(`labsPage.${feature.id}.description`),
+  }),
+);
 
 export function labFeatureMergePatch(
   feature: LabFeature,
   enabled: boolean,
 ): Record<string, unknown> {
-  let patch: unknown = enabled;
-  for (const segment of feature.configPath.toReversed()) {
+  const key = feature.configPath.at(-1) as string;
+  let patch: unknown = { [key]: enabled };
+  for (const segment of feature.configPath.slice(0, -1).toReversed()) {
+    patch = { [segment]: patch };
+  }
+  return patch as Record<string, unknown>;
+}
+
+export function labFeatureResetPatch(
+  config: Record<string, unknown> | null,
+  feature: LabFeature,
+): Record<string, unknown> | null {
+  if (feature.resetScope === null) {
+    return null;
+  }
+  const path = labFeatureOverridePath(config ?? {}, feature);
+  if (!path?.length) {
+    return null;
+  }
+  let patch: unknown = null;
+  for (const segment of path.toReversed()) {
     patch = { [segment]: patch };
   }
   return patch as Record<string, unknown>;

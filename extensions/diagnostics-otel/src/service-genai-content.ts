@@ -1,40 +1,31 @@
 import {
   ATTR_GEN_AI_INPUT_MESSAGES,
   ATTR_GEN_AI_OUTPUT_MESSAGES,
-  ATTR_GEN_AI_SYSTEM_INSTRUCTIONS,
   ATTR_GEN_AI_TOOL_CALL_ARGUMENTS,
   ATTR_GEN_AI_TOOL_CALL_ID,
   ATTR_GEN_AI_TOOL_CALL_RESULT,
   ATTR_GEN_AI_TOOL_DEFINITIONS,
   GEN_AI_OPERATION_NAME_VALUE_EXECUTE_TOOL,
 } from "@opentelemetry/semantic-conventions/incubating";
+import type {
+  DiagnosticEventPrivateData,
+  DiagnosticModelCallContent,
+} from "openclaw/plugin-sdk/diagnostic-runtime";
 import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
+  assignOtelContentAttr,
+  createOtelContentRedactor,
   MAX_OTEL_CONTENT_ARRAY_ITEMS,
   MAX_OTEL_CONTENT_ATTRIBUTE_CHARS,
   normalizeOtelContentValue,
   safeJsonString,
-  type OtelContentCapturePolicy,
+  type OtelContentRedactor,
 } from "./service-content-normalization.js";
-
-export type OtelModelCallContent = {
-  inputMessages?: unknown;
-  outputMessages?: unknown;
-  systemPrompt?: string;
-  toolDefinitions?: unknown;
-};
-
-export type OtelToolCallContent = {
-  toolInput?: unknown;
-  toolOutput?: unknown;
-};
 
 function textPart(content: string): Record<string, unknown> {
   return { type: "text", content };
 }
 
-// Shared text-part reading for gen_ai message normalization: OpenClaw emits
-// {type:"text", text}; some harness shapes carry {type:"text", content}.
 function textPartContent(part: Record<string, unknown>): string | undefined {
   if (part.type !== "text") {
     return undefined;
@@ -45,9 +36,6 @@ function textPartContent(part: Record<string, unknown>): string | undefined {
   return typeof part.content === "string" ? part.content : undefined;
 }
 
-// Tool results usually arrive as arrays of text parts. Flatten pure-text arrays
-// into one plain string so the part's `response` renders as readable text in
-// trace viewers; mixed/structured results keep their raw (bounded, redacted) shape.
 function toolCallResponseValue(value: unknown): unknown {
   if (!Array.isArray(value)) {
     return value;
@@ -74,9 +62,6 @@ function toolCallResponsePart(part: Record<string, unknown>): Record<string, unk
   return {
     type: "tool_call_response",
     ...(typeof part.id === "string" ? { id: part.id } : {}),
-    // Semconv gen_ai.*.messages requires the `response` key on tool_call_response
-    // parts (gen-ai-input-messages.json, since v1.37). Schema-validating viewers
-    // (e.g. Phoenix) silently drop parts keyed `result`, hiding tool output.
     response: toolCallResponseValue(
       part.response ?? part.result ?? part.content ?? part.details ?? "",
     ),
@@ -94,7 +79,7 @@ function contentParts(value: unknown): Record<string, unknown>[] {
     if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
       return [textPart(String(value))];
     }
-    const json = safeJsonString(value, MAX_OTEL_CONTENT_ATTRIBUTE_CHARS);
+    const json = safeJsonString(value);
     return json ? [textPart(json)] : [];
   }
   const parts: Record<string, unknown>[] = [];
@@ -111,16 +96,10 @@ function contentParts(value: unknown): Record<string, unknown>[] {
     const text = textPartContent(part);
     if (text !== undefined) {
       parts.push(textPart(text));
-    } else if (part.type === "thinking" && typeof part.thinking === "string") {
-      parts.push({ type: "reasoning", content: part.thinking });
-    } else if (part.type === "toolCall" && typeof part.name === "string") {
-      parts.push({
-        type: "tool_call",
-        name: part.name,
-        ...(typeof part.id === "string" ? { id: part.id } : {}),
-        ...(part.arguments !== undefined ? { arguments: part.arguments } : {}),
-      });
-    } else if (part.type === "tool_call" && typeof part.name === "string") {
+    } else if (
+      (part.type === "toolCall" || part.type === "tool_call") &&
+      typeof part.name === "string"
+    ) {
       parts.push({
         type: "tool_call",
         name: part.name,
@@ -143,9 +122,76 @@ function contentParts(value: unknown): Record<string, unknown>[] {
   return parts;
 }
 
+const INTERNAL_REASONING_MESSAGE_FIELDS = [
+  "reasoning",
+  "reasoning_content",
+  "reasoning_details",
+  "reasoning_text",
+] as const;
+
+const INTERNAL_REASONING_PART_FIELDS = [
+  "textSignature",
+  "thinkingSignature",
+  "thoughtSignature",
+] as const;
+
+function redactInternalReasoningParts(value: unknown): unknown {
+  if (!Array.isArray(value)) {
+    return value;
+  }
+  return value.map((part) => {
+    if (
+      isRecord(part) &&
+      (part.type === "thinking" || part.type === "redacted_thinking" || part.type === "reasoning")
+    ) {
+      return { type: "reasoning", redacted: true };
+    }
+    if (!isRecord(part)) {
+      return part;
+    }
+    const redacted = { ...part };
+    for (const field of INTERNAL_REASONING_PART_FIELDS) {
+      delete redacted[field];
+    }
+    if (
+      part.type === "image" &&
+      typeof part.data === "string" &&
+      part.data.length > MAX_OTEL_CONTENT_ATTRIBUTE_CHARS
+    ) {
+      delete redacted.data;
+    }
+    return redacted;
+  });
+}
+
+function redactInternalReasoningFromMessage(value: unknown): unknown {
+  if (!isRecord(value)) {
+    return value;
+  }
+  const redacted = { ...value };
+  for (const field of INTERNAL_REASONING_MESSAGE_FIELDS) {
+    delete redacted[field];
+  }
+  const hasContentParts = Array.isArray(value.content);
+  const hasExplicitParts = Array.isArray(value.parts);
+  if (hasContentParts) {
+    redacted.content = redactInternalReasoningParts(value.content);
+  }
+  if (hasExplicitParts) {
+    redacted.parts = redactInternalReasoningParts(value.parts);
+  }
+  return redacted;
+}
+
+function redactInternalReasoningFromMessages(value: unknown): unknown {
+  return Array.isArray(value)
+    ? value.map((message) => redactInternalReasoningFromMessage(message))
+    : redactInternalReasoningFromMessage(value);
+}
+
 function normalizeGenAiMessage(
   value: unknown,
-  fallbackRole = "user",
+  fallbackRole: "user" | "assistant",
 ): Record<string, unknown> | undefined {
   if (typeof value === "string") {
     return { role: fallbackRole, parts: [textPart(value)] };
@@ -220,68 +266,26 @@ function normalizeGenAiToolDefinitions(value: unknown) {
   return definitions;
 }
 
-function assignJsonAttribute(
+function assignJsonAttributes(
   attributes: Record<string, string | number | boolean>,
-  key: string,
+  keys: readonly string[],
   value: unknown,
-): void {
-  const json = safeJsonString(value, MAX_OTEL_CONTENT_ATTRIBUTE_CHARS);
-  if (json) {
+  redact: OtelContentRedactor,
+): boolean {
+  const json = safeJsonString(value, redact);
+  if (!json) {
+    return false;
+  }
+  for (const key of keys) {
     attributes[key] = json;
   }
-}
-
-function assignGenAiModelContentAttributes(
-  attributes: Record<string, string | number | boolean>,
-  content: OtelModelCallContent | undefined,
-  policy: OtelContentCapturePolicy,
-): void {
-  if (policy.systemPrompt && typeof content?.systemPrompt === "string") {
-    const systemInstructions = [textPart(content.systemPrompt)];
-    assignJsonAttribute(attributes, ATTR_GEN_AI_SYSTEM_INSTRUCTIONS, systemInstructions);
-  }
-  if (policy.inputMessages) {
-    const inputMessages = normalizeGenAiMessages(content?.inputMessages, "user");
-    if (inputMessages.length > 0) {
-      assignJsonAttribute(attributes, ATTR_GEN_AI_INPUT_MESSAGES, inputMessages);
-      assignJsonAttribute(attributes, "input.value", inputMessages);
-      attributes["input.mime_type"] = "application/json";
-    }
-  }
-  if (policy.toolDefinitions) {
-    const toolDefinitions = normalizeGenAiToolDefinitions(content?.toolDefinitions);
-    if (toolDefinitions.length > 0) {
-      assignJsonAttribute(attributes, ATTR_GEN_AI_TOOL_DEFINITIONS, toolDefinitions);
-    }
-  }
-  if (policy.outputMessages) {
-    const outputMessages = normalizeGenAiMessages(content?.outputMessages, "assistant");
-    if (outputMessages.length > 0) {
-      assignJsonAttribute(attributes, ATTR_GEN_AI_OUTPUT_MESSAGES, outputMessages);
-      assignJsonAttribute(attributes, "output.value", outputMessages);
-      attributes["output.mime_type"] = "application/json";
-    }
-  }
-}
-
-function assignOtelContentAttribute(
-  attributes: Record<string, string | number | boolean>,
-  key: string,
-  value: unknown,
-): void {
-  const normalized = normalizeOtelContentValue(value);
-  if (normalized) {
-    attributes[key] = normalized;
-  }
+  return true;
 }
 
 export function assignOtelToolIdentityAttributes(
   attributes: Record<string, string | number | boolean>,
   evt: { toolCallId?: string },
 ): void {
-  // Semconv execute_tool identity, span-only by design: metric attrs must stay
-  // low-cardinality, and unlike the dropped openclaw.toolCallId passthrough keys
-  // (DROPPED_OTEL_ATTRIBUTE_KEYS) the semconv id is a deliberate per-span export.
   attributes["gen_ai.operation.name"] = GEN_AI_OPERATION_NAME_VALUE_EXECUTE_TOOL;
   const toolCallId = evt.toolCallId?.trim();
   if (toolCallId) {
@@ -291,55 +295,69 @@ export function assignOtelToolIdentityAttributes(
 
 export function assignOtelModelContentAttributes(
   attributes: Record<string, string | number | boolean>,
-  content: OtelModelCallContent | undefined,
-  policy: OtelContentCapturePolicy,
+  content: DiagnosticModelCallContent | undefined,
+  captureContent: boolean,
 ): void {
-  assignGenAiModelContentAttributes(attributes, content, policy);
-  if (policy.inputMessages) {
-    assignOtelContentAttribute(
+  if (!captureContent) {
+    return;
+  }
+  const redactedInput = redactInternalReasoningFromMessages(content?.inputMessages);
+  const redactedOutput = redactInternalReasoningFromMessages(content?.outputMessages);
+  const redact = createOtelContentRedactor();
+  const inputMessages = normalizeGenAiMessages(redactedInput, "user");
+  if (
+    inputMessages.length > 0 &&
+    assignJsonAttributes(
       attributes,
-      "openclaw.content.input_messages",
-      content?.inputMessages,
-    );
+      [ATTR_GEN_AI_INPUT_MESSAGES, "input.value"],
+      inputMessages,
+      redact,
+    )
+  ) {
+    attributes["input.mime_type"] = "application/json";
   }
-  if (policy.toolDefinitions) {
-    assignOtelContentAttribute(
+  const toolDefinitions = normalizeGenAiToolDefinitions(content?.toolDefinitions);
+  if (toolDefinitions.length > 0) {
+    assignJsonAttributes(attributes, [ATTR_GEN_AI_TOOL_DEFINITIONS], toolDefinitions, redact);
+  }
+  const outputMessages = normalizeGenAiMessages(redactedOutput, "assistant");
+  if (
+    outputMessages.length > 0 &&
+    assignJsonAttributes(
       attributes,
-      "openclaw.content.tool_definitions",
-      content?.toolDefinitions,
-    );
+      [ATTR_GEN_AI_OUTPUT_MESSAGES, "output.value"],
+      outputMessages,
+      redact,
+    )
+  ) {
+    attributes["output.mime_type"] = "application/json";
   }
-  if (policy.outputMessages) {
-    assignOtelContentAttribute(
-      attributes,
-      "openclaw.content.output_messages",
-      content?.outputMessages,
-    );
-  }
-  if (policy.systemPrompt) {
-    assignOtelContentAttribute(attributes, "openclaw.content.system_prompt", content?.systemPrompt);
-  }
+  assignOtelContentAttr(attributes, "openclaw.content.input_messages", redactedInput, redact);
+  assignOtelContentAttr(
+    attributes,
+    "openclaw.content.tool_definitions",
+    content?.toolDefinitions,
+    redact,
+  );
+  assignOtelContentAttr(attributes, "openclaw.content.output_messages", redactedOutput, redact);
 }
 
 export function assignOtelToolContentAttributes(
   attributes: Record<string, string | number | boolean>,
-  content: OtelToolCallContent | undefined,
-  policy: OtelContentCapturePolicy,
+  content: DiagnosticEventPrivateData["toolContent"],
+  captureContent: boolean,
 ): void {
-  // Mirror captured content onto the semconv keys next to the shipped
-  // openclaw.content.* names; normalize once so both copies stay byte-identical.
-  if (policy.toolInputs) {
-    const toolInput = normalizeOtelContentValue(content?.toolInput);
-    if (toolInput) {
-      attributes[ATTR_GEN_AI_TOOL_CALL_ARGUMENTS] = toolInput;
-      attributes["openclaw.content.tool_input"] = toolInput;
-    }
+  if (!captureContent) {
+    return;
   }
-  if (policy.toolOutputs) {
-    const toolOutput = normalizeOtelContentValue(content?.toolOutput);
-    if (toolOutput) {
-      attributes[ATTR_GEN_AI_TOOL_CALL_RESULT] = toolOutput;
-      attributes["openclaw.content.tool_output"] = toolOutput;
-    }
+  const toolInput = normalizeOtelContentValue(content?.toolInput);
+  if (toolInput) {
+    attributes[ATTR_GEN_AI_TOOL_CALL_ARGUMENTS] = toolInput;
+    attributes["openclaw.content.tool_input"] = toolInput;
+  }
+  const toolOutput = normalizeOtelContentValue(content?.toolOutput);
+  if (toolOutput) {
+    attributes[ATTR_GEN_AI_TOOL_CALL_RESULT] = toolOutput;
+    attributes["openclaw.content.tool_output"] = toolOutput;
   }
 }

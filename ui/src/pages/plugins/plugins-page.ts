@@ -1,1016 +1,777 @@
-import { consume } from "@lit/context";
-import { html, type PropertyValues } from "lit";
-import { property, state } from "lit/decorators.js";
-import type { GatewayBrowserClient } from "../../api/gateway.ts";
-import { titleForRoute } from "../../app-navigation.ts";
-import { pathForRoute } from "../../app-route-paths.ts";
+import { createEffect, createSignal, onSettled } from "solid-js";
 import {
-  applicationContext,
-  type ApplicationContext,
-  type ApplicationGatewaySnapshot,
-} from "../../app/context.ts";
-import { resolveControlUiAuthCandidates } from "../../app/control-ui-auth.ts";
-import { hasOperatorAdminAccess } from "../../app/operator-access.ts";
-import type { McpServerForm } from "../../components/mcp-server-form.ts";
-import { renderPluginsHubTabs, type PluginsHubTab } from "../../components/plugins-hub-tabs.ts";
-import { renderSettingsWorkspace } from "../../components/settings-workspace.ts";
-import { t } from "../../i18n/index.ts";
-import { resolveEditableSnapshotConfig } from "../../lib/config/index.ts";
+  pathForRoute,
+  pluginCatalogIdFromPath,
+  pluginSettingsIdFromPath,
+} from "../../app-route-paths.ts";
+import type { ApplicationContext } from "../../app/context.ts";
+import { hasOperatorAdminAccess, hasOperatorReadAccess } from "../../app/operator-access.ts";
+import { hasModalSurface, registryFor } from "../../components/overlay-registry.ts";
+import { formatUiError } from "../../lib/format-error.ts";
+import { GatewayPageBinding, type GatewayPageChange } from "../../lib/gateway-page-binding.ts";
+import { isComposingKeyboardEvent } from "../../lib/ime.ts";
+import type { PluginListResult, PluginMutationResult } from "../../lib/plugins/index.ts";
+import { listen } from "../../lib/reactive/listener.ts";
+import { projectOwner } from "../../lib/reactive/projection.ts";
+import { createCredentialPresentation } from "./credential-presentation.ts";
+import { installedPluginDetailTabFromHash } from "./detail-tabs.ts";
 import {
-  buildAddMcpServerPatch,
-  buildRemoveMcpServerPatch,
-  buildToggleMcpServerPatch,
-  MCP_SERVER_NAME_PATTERN,
-  parseMcpTarget,
-  patchMcpServers,
-  summarizeMcpServers,
-  type McpServerSummary,
-  type McpServersPatchBuildResult,
-} from "../../lib/config/mcp-servers.ts";
+  pluginDiscoverySearch,
+  pluginDiscoverySelectionFromSearch,
+  type PluginDiscoverySelection,
+} from "./discovery-selection.ts";
+import { createPluginDiscovery } from "./plugin-discovery.ts";
+import { createPluginHelp } from "./plugin-help.ts";
+import { createPluginMcpLogin } from "./plugin-mcp-login.ts";
+import { createPluginPromptLaunch } from "./plugin-prompt-launch.ts";
+import { createPluginPageTargets, takeRemovalFeedback } from "./plugin-removal-focus.ts";
+import { createPluginRemoval } from "./plugin-removal.ts";
+import { pluginRowKey, type PluginRowMessage } from "./plugin-row-message.tsx";
+import { createPluginsConsent } from "./plugins-consent.ts";
+import { createPluginDetailReads } from "./plugins-detail-reads.ts";
 import {
-  installPlugin,
-  loadPluginCatalog,
-  pluginInstallNeedsRiskAcknowledgement,
-  readPluginInstallTrustError,
-  searchPluginCatalog,
-  setPluginEnabled,
-  uninstallPlugin,
-  type PluginCatalogItem,
-  type PluginInstallRequest,
-  type PluginListResult,
-  type PluginMutationResult,
-  type PluginSearchResult,
-} from "../../lib/plugins/index.ts";
-import { OpenClawLightDomElement } from "../../lit/openclaw-element.ts";
-import { SubscriptionsController } from "../../lit/subscriptions-controller.ts";
-import { fetchPluginIconBlobUrl } from "./icon-loader.ts";
-import type { ConnectorSuggestion } from "./presentation.ts";
-import { pluginArtPath } from "./presentation.ts";
+  createPluginsInventoryRequest,
+  takePluginsInventoryRead,
+} from "./plugins-inventory-read.ts";
+import { createPluginsMutationPresentation } from "./plugins-mutation-presentation.ts";
+import { createPluginsPageIcons } from "./plugins-page-icons.ts";
 import {
-  connectorRowKey,
-  pluginRowKey,
-  renderPlugins,
-  type InstalledFilter,
-  type PluginRowMessage,
-  type PluginsTab,
-} from "./view.ts";
+  createPluginsPageState,
+  mergePluginCatalogItem,
+  pluginMutationBlockedReason,
+  type PluginMutationAction,
+} from "./plugins-page-model.ts";
+import type { PluginsInventoryRead, PluginsRouteData } from "./route-data.ts";
+import type { PluginSettingsEditorProps } from "./settings-editor.tsx";
+import type { PluginSettingsTab } from "./settings-view.tsx";
+import { createPluginPreview } from "./skill-preview.tsx";
 
-export type PluginsRouteData = {
-  gateway: ApplicationContext["gateway"];
-  gatewaySnapshot: ApplicationGatewaySnapshot;
-  result: PluginListResult | null;
-  error: string | null;
-  /** Tab requested via ?tab=; lets other hub pages deep-link Discover. */
-  initialTab: PluginsTab | null;
-};
+export function createPluginsPage(options: {
+  context: ApplicationContext;
+  element: () => HTMLElement;
+  routeData: () => PluginsRouteData | undefined;
+  surface: () => "discovery" | "settings";
+}) {
+  const context = options.context;
+  const runtime = context.runtimeConfig;
+  let active = true;
+  const targets = createPluginPageTargets();
+  let routeData: PluginsRouteData | undefined;
+  let surface: "discovery" | "settings" = "settings";
+  const [revision, setRevision] = createSignal(0, { ownedWrite: true });
+  const [renderedIconRevision, setRenderedIconRevision] = createSignal(0);
+  const [settingsTab, setSettingsTab] = createSignal<PluginSettingsTab>("installed");
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+  const state = createPluginsPageState();
+  const credentialPresentation = createCredentialPresentation(context.router);
+  const details = createPluginDetailReads({
+    state,
+    setState,
+    context,
+    gateway: () => gateway,
+    surface: () => surface,
+    routeData: () => routeData,
+    uninstalling: uninstallingSelection,
+    selectInstalled: (pluginId) => mcpLogin.select(pluginId),
+    findCatalogEntry: (id) => discovery.findEntry(id),
+  });
+  const { showDetails, showCatalogDetail } = details;
 
-function withPlugin(
-  current: PluginListResult | null,
-  plugin: PluginCatalogItem,
-): PluginListResult | null {
-  if (!current) {
-    return current;
+  function read() {
+    revision();
+    return state;
   }
-  const existingIndex = current.plugins.findIndex((entry) => entry.id === plugin.id);
-  const plugins = [...current.plugins];
-  if (existingIndex >= 0) {
-    plugins[existingIndex] = plugin;
-  } else {
-    plugins.push(plugin);
-  }
-  return { ...current, plugins };
-}
 
-function mutationSuccessMessage(
-  action: "installed" | "enabled" | "disabled",
-  result: PluginMutationResult,
-): string {
-  const key = result.restartRequired
-    ? `pluginsPage.${action}Restart`
-    : `pluginsPage.${action}Success`;
-  const warnings = "warnings" in result ? (result.warnings ?? []) : [];
-  const lines = [t(key, { name: result.plugin.name }), ...warnings];
-  return lines.filter(Boolean).join("\n");
-}
-
-class PluginsPage extends OpenClawLightDomElement {
-  @consume({ context: applicationContext, subscribe: true })
-  private context!: ApplicationContext;
-
-  @property({ attribute: false }) routeData?: PluginsRouteData;
-
-  @state() private client: GatewayBrowserClient | null = null;
-  @state() private connected = false;
-  @state() private loading = false;
-  @state() private result: PluginListResult | null = null;
-  @state() private error: string | null = null;
-  @state() private configRefreshError: string | null = null;
-  @state() private activeTab: PluginsTab = "installed";
-  @state() private query = "";
-  @state() private installedFilter: InstalledFilter = "all";
-  @state() private searchResults: PluginSearchResult[] | null = null;
-  @state() private searchLoading = false;
-  @state() private searchError: string | null = null;
-  @state() private busy: Record<string, boolean> = {};
-  @state() private messages: Record<string, PluginRowMessage> = {};
-  @state() private pendingRemoval: Record<string, boolean> = {};
-  @state() private detailPluginId: string | null = null;
-  @state() private iconUrls: Record<string, string> = {};
-  @state() private pageNotice: PluginRowMessage | null = null;
-  @state() private mcpServers: McpServerSummary[] | null = null;
-  @state() private mcpMessage: PluginRowMessage | null = null;
-  @state() private mcpBusy = false;
-  @state() private mcpFormOpen = false;
-
-  private gatewaySource?: ApplicationContext["gateway"];
-  private sourceGeneration = 0;
-  private catalogRequestGeneration = 0;
-  private configRequestGeneration = 0;
-  private searchRequestGeneration = 0;
-  private routeDataConsumed = false;
-  private searchTimer: ReturnType<typeof setTimeout> | null = null;
-  private mutationToken = 0;
-  private readonly mutationTokens = new Map<string, number>();
-  private readonly iconMisses = new Set<string>();
-  private readonly iconRequests = new Map<
-    string,
-    { controller: AbortController; timeout: ReturnType<typeof setTimeout> }
-  >();
-  private iconAuthCandidates: string[] = [];
-
-  private readonly subscriptions = new SubscriptionsController(this)
-    .effect(
-      () => this.context?.gateway,
-      (gateway) => {
-        const sourceChanged = this.gatewaySource !== undefined && this.gatewaySource !== gateway;
-        this.gatewaySource = gateway;
-        this.applyGatewaySnapshot(gateway.snapshot, sourceChanged);
-        return gateway.subscribe((snapshot) => {
-          if (this.gatewaySource === gateway) {
-            this.applyGatewaySnapshot(snapshot, false);
-          }
-        });
-      },
-    )
-    .effect(
-      () => this.context?.runtimeConfig,
-      (runtimeConfig) => {
-        this.syncMcpServers();
-        return runtimeConfig.subscribe(() => this.syncMcpServers());
-      },
-    );
-
-  override willUpdate(changed: PropertyValues<this>) {
-    if (changed.has("routeData")) {
-      this.applyRouteData();
+  function publish() {
+    if (active) {
+      setRevision((previous) => previous + 1);
     }
   }
 
-  override connectedCallback() {
-    super.connectedCallback();
-    document.addEventListener("keydown", this.handleDocumentKeydown, true);
-  }
-
-  override disconnectedCallback() {
-    document.removeEventListener("keydown", this.handleDocumentKeydown, true);
-    this.subscriptions.clear();
-    this.clearSearchTimer();
-    this.invalidateRequests();
-    this.resetPluginIcons();
-    super.disconnectedCallback();
-  }
-
-  private readonly handleDocumentKeydown = (event: KeyboardEvent) => {
-    if (event.key !== "Escape") {
+  function setState(patch: Partial<typeof state>) {
+    if (!active) {
       return;
     }
-    if (this.detailPluginId) {
-      this.detailPluginId = null;
+    if (patch.detail === null) {
+      details.inspection.reset();
+    }
+    if (patch.catalogDetail === null) {
+      details.catalog.reset();
+    }
+    Object.assign(state, patch);
+    publish();
+  }
+
+  const promptLaunch = createPluginPromptLaunch({
+    context,
+    state,
+    gateway: () => gateway,
+    consent: () => consent,
+    isActive: () => active,
+    pathname: () => routeData?.location.pathname,
+    accessBlockedReason,
+    setMessage,
+    setPageNotice: (pageNotice) => setState({ pageNotice }),
+    publish,
+  });
+  const help = createPluginHelp(context);
+  let pluginConfigEditPending = false;
+  let routeDataConsumed = false;
+  const [catalog, setCatalog] = createSignal<Promise<void> | null>(null, { ownedWrite: true });
+  let pluginGeneration: number | undefined;
+  let adminAccess: boolean | undefined;
+  let readAccess: boolean | undefined;
+  const icons = createPluginsPageIcons({
+    getContext: () => context,
+    isConnected: () => active,
+    onInstalledUrlsChange: (urls) => setState({ iconUrls: urls }),
+    onCatalogUrlsChange: (urls) => setState({ catalogIconUrls: urls }),
+    onChange: publish,
+    onRenderedChange: () => setRenderedIconRevision((current) => current + 1),
+  });
+  const gateway = new GatewayPageBinding(publish, {
+    getGateway: () => context.gateway,
+    onIdentityChange: () => {
+      adminAccess = undefined;
+      readAccess = undefined;
+      setState({ result: null, error: null, messages: {}, pageNotice: null });
+    },
+    invalidateRequests: (change) =>
+      active &&
+      invalidateRequests(
+        change.identityChanged || change.snapshot.phase !== "connected" || !change.snapshot.client,
+        change.identityChanged,
+      ),
+    onSnapshot: handleGatewaySnapshot,
+  });
+  const skillPreview = createPluginPreview(gateway);
+  const mcpLogin = createPluginMcpLogin(gateway, {
+    getDetail: () => state.detail,
+    list: {
+      accounts: (pluginId) =>
+        state.result?.plugins.find((plugin) => plugin.id === pluginId)?.mcpAuth,
+      refresh: () => refreshCatalog(),
+    },
+    getName: (pluginId) => state.result?.plugins.find((plugin) => plugin.id === pluginId)?.name,
+    refresh: showDetails,
+    setMessage,
+  });
+  const discovery = createPluginDiscovery(
+    {
+      getClient: () => gateway.client,
+      isConnected: () => gateway.connected,
+      inventory: () => state.result?.plugins,
+    },
+    publish,
+  );
+  let write: Promise<boolean> | undefined;
+  let credentialFeedback: Parameters<typeof runtime.flushFormChanges>[0];
+  const patch = (path: Array<string | number>, value: unknown): boolean => {
+    if (!canEditConfig()) {
+      return false;
+    }
+    pluginConfigEditPending = true;
+    if (value === undefined) {
+      runtime.removeFormValue(path);
+    } else {
+      runtime.patchForm(path, value);
+    }
+    if (state.detail && state.installedDetailTab === "configuration") {
+      write = runtime.flushFormChanges(credentialFeedback);
+    }
+    return true;
+  };
+
+  const resolveCredential: PluginSettingsEditorProps["resolveCredential"] = (field) => {
+    const detail = state.detail;
+    const descriptor = detail?.inspection?.credentials?.find(
+      (entry) =>
+        entry.path.length === field.path.length &&
+        entry.path.every((segment, index) => segment === field.path[index]),
+    );
+    if (!detail || !descriptor) {
+      return undefined;
+    }
+    return {
+      field,
+      descriptor,
+      context: {
+        pluginId: detail.pluginId,
+        baseHash: runtime.state.configSnapshot?.hash ?? null,
+        configState: runtime.state,
+        gateway,
+        canInspect: hasOperatorAdminAccess(context.gateway.snapshot.hello?.auth ?? null),
+        getPresentationLifetime: () => credentialPresentation.lifetime,
+        onDiscard: (reportFailure) => runtime.discardFormValue(field.path, reportFailure),
+        onCommit: async (path, value, reportFailure) => {
+          const previous = write;
+          credentialFeedback = reportFailure;
+          let accepted: ReturnType<typeof field.onPatch>;
+          try {
+            accepted = field.onPatch(path, value);
+          } finally {
+            credentialFeedback = undefined;
+          }
+          return accepted !== false && write && write !== previous ? write : false;
+        },
+      },
+    };
+  };
+
+  onSettled(() => context.overlays.subscribe(publish));
+
+  const canMutate = () => state.result?.mutationAllowed === true && accessBlockedReason() === null;
+
+  const mutationPresentation = createPluginsMutationPresentation({
+    gateway,
+    read,
+    isActive: () => active,
+    lifetime: () => credentialPresentation.lifetime,
+    catalog,
+    setMessage,
+  });
+
+  const consent = createPluginsConsent({
+    gateway,
+    getContext: () => context,
+    getResult: () => state.result,
+    getCatalogDetail: () => state.catalogDetail?.result ?? null,
+    canMutate,
+    isBusy: (rowKey) => Boolean(state.busy[rowKey]),
+    setBusy,
+    setMessage,
+    getMessages: () => state.messages,
+    clearPageNotice: () => setState({ pageNotice: null }),
+    closeDetails: skillPreview.close,
+    applyMutationResult,
+    refreshCatalogAfterMutation: refreshCatalog,
+    presentMutation: mutationPresentation.present,
+    onChange: publish,
+    onMutationSuccess: promptLaunch.complete,
+    onConsentDismiss: promptLaunch.reset,
+  });
+  const catalogTask = createPluginsInventoryRequest(gateway, publish, {
+    onComplete: (result, refreshInspection) => {
+      replaceResult(result);
+      if (surface === "settings" && (refreshInspection || !details.inspection.receipt())) {
+        void showDetails(activeRoutePluginId());
+      }
+    },
+    onError: (error) => {
+      setState({ error: formatUiError(error) });
+      consumePromptLink();
+      if (surface === "settings" && !details.inspection.receipt()) {
+        void showDetails(activeRoutePluginId());
+      }
+    },
+  });
+  onSettled(() => {
+    let configAutoSaveStatus = runtime.state.configAutoSaveStatus;
+    return runtime.subscribe(() => {
+      const nextStatus = runtime.state.configAutoSaveStatus;
+      const completedSave = configAutoSaveStatus === "saving" && nextStatus === "saved";
+      configAutoSaveStatus = nextStatus;
+      publish();
+      if (completedSave && pluginConfigEditPending) {
+        pluginConfigEditPending = false;
+        void refreshCatalog();
+      }
+    });
+  });
+
+  const routedDiscoverySelection = projectOwner(
+    context.router,
+    (router) => {
+      const location = router.getState().location;
+      return location.pathname === pathForRoute("plugins", context.basePath)
+        ? pluginDiscoverySearch("", pluginDiscoverySelectionFromSearch(location.search))
+        : null;
+    },
+    Object.is,
+  ).read;
+
+  createEffect(
+    () => [options.routeData(), options.surface(), routedDiscoverySelection()] as const,
+    ([nextRouteData, nextSurface, discoverySearch]) => {
+      const previous = routeData;
+      routeData = nextRouteData ?? routeData;
+      surface = nextRouteData ? nextSurface : surface;
+      gateway.refresh();
+      if (routeData && previous !== routeData) {
+        credentialPresentation.retire();
+        skillPreview.close();
+        if (previous?.location.pathname !== routeData?.location.pathname) {
+          consent.invalidateCatalogInstall();
+          promptLaunch.reset();
+          mcpLogin.reset();
+        }
+        applyRouteData(routeData, previous?.location.pathname !== routeData.location.pathname);
+      } else if (discoverySearch !== null && surface === "discovery" && routeDataConsumed) {
+        void discovery.select(pluginDiscoverySelectionFromSearch(discoverySearch));
+      }
+      publish();
+    },
+  );
+
+  createEffect(
+    () => {
+      revision();
+      renderedIconRevision();
+      return icons.rendered();
+    },
+    (rendered) =>
+      icons.sync(
+        state.result,
+        discovery.read(),
+        rendered,
+        state.detail?.catalog ?? state.catalogDetail?.result,
+        state.catalogDetail?.preview?.catalog.imageUrl,
+      ),
+  );
+  onSettled(() => {
+    const stopKeydown = listen(document, "keydown", handleDocumentKeydown, true);
+    return () => {
+      stopKeydown();
+      active = false;
+      promptLaunch.reset();
+      catalogTask.cancel();
+      details.inspection.release();
+      details.catalog.release();
+      icons.reset();
+      gateway.dispose();
+    };
+  });
+
+  const handleDocumentKeydown = (event: Event) => {
+    if (
+      !(event instanceof KeyboardEvent) ||
+      event.key !== "Escape" ||
+      isComposingKeyboardEvent(event) ||
+      hasModalSurface(document) ||
+      registryFor(document).stack.at(-1)?.open
+    ) {
+      return;
+    }
+    if (
+      event.target instanceof Node &&
+      event.target !== document &&
+      event.target !== document.body &&
+      !options.element().contains(event.target)
+    ) {
+      return;
+    }
+    const progress = targets.openInstallAction();
+    if (progress) {
+      progress.dismiss();
+      event.stopPropagation();
+      return;
+    }
+    if (consent.read().consent) {
+      consent.close();
+      event.stopPropagation();
+      return;
+    }
+    if (skillPreview.state) {
+      return;
+    }
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && options.element().contains(focused)) {
+      focused.blur();
+    }
+    if (state.catalogDetail) {
+      closeCatalogDetail();
+      event.stopPropagation();
+      return;
+    }
+    if (state.detail && surface === "discovery") {
+      setState({ detail: null });
       event.stopPropagation();
     }
   };
 
-  private applyGatewaySnapshot(snapshot: ApplicationGatewaySnapshot, sourceChanged: boolean) {
-    const connectionChanged = snapshot.connected !== this.connected;
-    const clientChanged = snapshot.client !== this.client;
-    const nextIconAuthCandidates = resolveControlUiAuthCandidates({
-      hello: snapshot.hello,
-      settings: { token: this.context.gateway.connection.token },
-      password: this.context.gateway.connection.password,
-    });
-    const iconAuthChanged =
-      nextIconAuthCandidates.length !== this.iconAuthCandidates.length ||
-      nextIconAuthCandidates.some(
-        (candidate, index) => candidate !== this.iconAuthCandidates[index],
-      );
-    this.iconAuthCandidates = nextIconAuthCandidates;
-    const shouldRefreshAfterChange =
-      (sourceChanged || connectionChanged || clientChanged || iconAuthChanged) &&
-      snapshot.connected &&
-      this.routeDataConsumed;
-    if (sourceChanged || connectionChanged || clientChanged || iconAuthChanged) {
-      this.invalidateRequests();
-      this.resetPluginIcons();
-      this.client = snapshot.client;
-      this.connected = snapshot.connected;
-      this.loading = false;
-      this.searchLoading = false;
-      this.busy = {};
-      this.mcpBusy = false;
-      this.configRefreshError = null;
-      this.searchResults = null;
-      this.searchError = null;
-      if (sourceChanged || clientChanged) {
-        this.result = null;
-        this.error = null;
-        this.messages = {};
-        this.pendingRemoval = {};
-        this.detailPluginId = null;
-        this.pageNotice = null;
-        this.mcpMessage = null;
+  function handleGatewaySnapshot(change: GatewayPageChange) {
+    const snapshot = change.snapshot;
+    if (snapshot.phase === "connected") {
+      const allowed = hasOperatorAdminAccess(snapshot.hello?.auth ?? null);
+      const canRead = hasOperatorReadAccess(snapshot.hello?.auth ?? null);
+      if ((adminAccess && !allowed) || (readAccess && !canRead)) {
+        gateway.invalidate();
+        invalidateRequests(true);
+        if (!canRead) {
+          setState({ result: null, error: null, messages: {}, pageNotice: null });
+        }
       }
+      adminAccess = allowed;
+      readAccess = canRead;
     }
-    if (shouldRefreshAfterChange) {
-      void this.refreshPage();
-    } else {
-      this.ensureInitialData();
+    const generation = snapshot.pluginCapabilities?.generation;
+    const pluginsChanged = generation !== undefined && generation !== pluginGeneration;
+    pluginGeneration = generation;
+    if (!change.initial && pluginsChanged) {
+      skillPreview.close();
     }
-    if (snapshot.connected) {
-      void this.context?.runtimeConfig.ensureLoaded().then(() => this.syncMcpServers());
+    const iconAuthChanged = icons.updateAuth({
+      hello: snapshot.hello,
+      settings: { token: context.gateway.connection.token },
+      password: context.gateway.connection.password,
+    });
+    const shouldRefreshAfterChange =
+      !change.initial &&
+      (change.identityChanged || change.connectionChanged || iconAuthChanged || pluginsChanged) &&
+      snapshot.phase === "connected" &&
+      routeDataConsumed;
+    if (
+      !change.initial &&
+      iconAuthChanged &&
+      !change.identityChanged &&
+      !change.connectionChanged
+    ) {
+      gateway.invalidate();
+      invalidateRequests(snapshot.phase !== "connected" || !snapshot.client);
     }
     if (
-      (sourceChanged || connectionChanged || clientChanged || iconAuthChanged) &&
-      snapshot.connected &&
-      this.activeTab === "discover"
+      !change.initial &&
+      (change.identityChanged || change.connectionChanged || iconAuthChanged)
     ) {
-      this.scheduleSearch();
+      icons.reset();
+      setState({ busy: {} });
     }
-  }
-
-  private applyRouteData() {
-    const data = this.routeData;
-    this.routeDataConsumed = true;
-    if (!data) {
-      this.ensureInitialData();
-      return;
-    }
-    // Honor ?tab= even when the loader snapshot is stale; the tab choice is
-    // navigation intent, not catalog data. A bare URL means Installed so
-    // history back/forward always restores the tab the URL describes.
-    const urlTab = data.initialTab ?? "installed";
-    if (urlTab !== this.activeTab) {
-      this.changeTab(urlTab);
-    }
-    const snapshot = this.context.gateway.snapshot;
-    if (data.gateway !== this.context.gateway || data.gatewaySnapshot !== snapshot) {
-      this.ensureInitialData();
-      return;
-    }
-    this.client = snapshot.client;
-    this.connected = snapshot.connected;
-    this.loading = false;
-    this.replaceResult(data.result);
-    this.error = data.error;
-    this.ensureInitialData();
-  }
-
-  private invalidateRequests() {
-    this.sourceGeneration += 1;
-    this.catalogRequestGeneration += 1;
-    this.configRequestGeneration += 1;
-    this.searchRequestGeneration += 1;
-    this.clearSearchTimer();
-    this.mutationTokens.clear();
-  }
-
-  private replaceResult(result: PluginListResult | null, preserveIcons = false) {
-    if (preserveIcons) {
-      this.reconcilePluginIcons(result);
-    } else {
-      this.resetPluginIcons();
-    }
-    this.result = result;
-    this.syncPluginIcons();
-  }
-
-  private reconcilePluginIcons(result: PluginListResult | null) {
-    const eligiblePluginIds = new Set(
-      (result?.plugins ?? [])
-        .filter((plugin) => plugin.hasIcon && !pluginArtPath(plugin.id))
-        .map((plugin) => plugin.id),
-    );
-    const nextUrls = { ...this.iconUrls };
-    let urlsChanged = false;
-    for (const [pluginId, url] of Object.entries(nextUrls)) {
-      if (!eligiblePluginIds.has(pluginId)) {
-        URL.revokeObjectURL(url);
-        delete nextUrls[pluginId];
-        urlsChanged = true;
+    if (shouldRefreshAfterChange) {
+      const catalogId = surface === "discovery" ? activeRoutePluginId() : null;
+      if (catalogId && !state.detail && !details.catalog.receipt()) {
+        void showCatalogDetail(catalogId);
       }
+      void refreshCatalog();
     }
-    if (urlsChanged) {
-      this.iconUrls = nextUrls;
-    }
-    for (const [pluginId, request] of this.iconRequests) {
-      if (!eligiblePluginIds.has(pluginId)) {
-        clearTimeout(request.timeout);
-        request.controller.abort();
-        this.iconRequests.delete(pluginId);
-      }
-    }
-    for (const pluginId of this.iconMisses) {
-      if (!eligiblePluginIds.has(pluginId)) {
-        this.iconMisses.delete(pluginId);
-      }
-    }
+    ensureInitialData();
+    consumePromptLink();
   }
 
-  private resetPluginIcons() {
-    for (const request of this.iconRequests.values()) {
-      clearTimeout(request.timeout);
-      request.controller.abort();
+  function applyRouteData(data: PluginsRouteData, refreshInventory: boolean) {
+    const feedback = takeRemovalFeedback(context, data.location.pathname);
+    targets.focusNextRemovalHeading(feedback?.trigger ?? null);
+    if (feedback) {
+      setState({ pageNotice: feedback.notice });
     }
-    for (const url of Object.values(this.iconUrls)) {
-      URL.revokeObjectURL(url);
-    }
-    this.iconRequests.clear();
-    this.iconMisses.clear();
-    this.iconUrls = {};
-  }
-
-  private syncPluginIcons() {
-    for (const plugin of this.result?.plugins ?? []) {
-      if (
-        !plugin.hasIcon ||
-        pluginArtPath(plugin.id) ||
-        this.iconUrls[plugin.id] ||
-        this.iconMisses.has(plugin.id) ||
-        this.iconRequests.has(plugin.id)
-      ) {
-        continue;
-      }
-      this.fetchPluginIcon(plugin.id);
-    }
-  }
-
-  private fetchPluginIcon(pluginId: string) {
-    const controller = new AbortController();
-    const timeout = setTimeout(
-      () => controller.abort(new DOMException("plugin icon fetch timed out", "TimeoutError")),
-      10_000,
-    );
-    const request = { controller, timeout };
-    this.iconRequests.set(pluginId, request);
-    void fetchPluginIconBlobUrl({
-      pluginId,
-      basePath: this.context.basePath,
-      gatewayUrl: this.context.gateway.connection.gatewayUrl,
-      auth: {
-        hello: this.context.gateway.snapshot.hello,
-        settings: { token: this.context.gateway.connection.token },
-        password: this.context.gateway.connection.password,
-      },
-      signal: controller.signal,
-    })
-      .then((url) => {
-        if (this.iconRequests.get(pluginId) !== request || !this.isConnected) {
-          if (url) {
-            URL.revokeObjectURL(url);
-          }
-          return;
-        }
-        if (url) {
-          this.iconUrls = { ...this.iconUrls, [pluginId]: url };
-        } else {
-          this.iconMisses.add(pluginId);
-        }
-      })
-      .catch(() => {
-        if (this.iconRequests.get(pluginId) === request) {
-          this.iconMisses.add(pluginId);
-        }
-      })
-      .finally(() => {
-        clearTimeout(timeout);
-        if (this.iconRequests.get(pluginId) === request) {
-          this.iconRequests.delete(pluginId);
-        }
-      });
-  }
-
-  private handlePluginIconError(pluginId: string) {
-    this.invalidatePluginIcon(pluginId);
-    this.iconMisses.add(pluginId);
-  }
-
-  private invalidatePluginIcon(pluginId: string) {
-    const request = this.iconRequests.get(pluginId);
-    if (request) {
-      clearTimeout(request.timeout);
-      request.controller.abort();
-      this.iconRequests.delete(pluginId);
-    }
-    const url = this.iconUrls[pluginId];
-    if (url) {
-      URL.revokeObjectURL(url);
-    }
-    const next = { ...this.iconUrls };
-    delete next[pluginId];
-    this.iconUrls = next;
-    this.iconMisses.delete(pluginId);
-  }
-
-  private clearSearchTimer() {
-    if (this.searchTimer) {
-      clearTimeout(this.searchTimer);
-      this.searchTimer = null;
-    }
-  }
-
-  private isCurrentSource(client: GatewayBrowserClient, sourceGeneration: number): boolean {
-    return (
-      this.isConnected &&
-      this.connected &&
-      this.client === client &&
-      this.sourceGeneration === sourceGeneration
-    );
-  }
-
-  private ensureInitialData() {
-    if (!this.connected || !this.client || this.loading || this.result || this.error) {
-      return;
-    }
-    if (this.routeData && !this.routeDataConsumed) {
-      return;
-    }
-    void this.refreshCatalog();
-  }
-
-  private async refreshCatalog(): Promise<void> {
-    const client = this.client;
-    if (!client || !this.connected) {
-      return;
-    }
-    const sourceGeneration = this.sourceGeneration;
-    const requestGeneration = ++this.catalogRequestGeneration;
-    const isCurrent = () =>
-      this.isCurrentSource(client, sourceGeneration) &&
-      requestGeneration === this.catalogRequestGeneration;
-    this.loading = true;
-    this.error = null;
-    try {
-      const result = await loadPluginCatalog(client);
-      if (isCurrent()) {
-        this.replaceResult(result);
-      }
-    } catch (error) {
-      if (isCurrent()) {
-        this.error = errorMessage(error);
-      }
-    } finally {
-      if (isCurrent()) {
-        this.loading = false;
-      }
-    }
-  }
-
-  private async refreshRuntimeConfig(): Promise<void> {
-    const client = this.client;
-    if (!client || !this.connected) {
-      return;
-    }
-    const runtimeConfig = this.context.runtimeConfig;
-    const sourceGeneration = this.sourceGeneration;
-    const requestGeneration = ++this.configRequestGeneration;
-    const isCurrent = () =>
-      this.isCurrentSource(client, sourceGeneration) &&
-      requestGeneration === this.configRequestGeneration;
-    this.configRefreshError = null;
-    let refreshError: string | null = null;
-    try {
-      // Keep app-global pending config edits; the new snapshot/base hash still refreshes.
-      await runtimeConfig.refresh();
-    } catch (error) {
-      refreshError = errorMessage(error);
-    }
-    if (!isCurrent()) {
-      return;
-    }
-    this.syncMcpServers();
-    const failure = refreshError ?? runtimeConfig.state.lastError;
-    this.configRefreshError = failure
-      ? t("pluginsPage.configRefreshFailed", { error: failure })
-      : null;
-  }
-
-  private async refreshPage(): Promise<void> {
-    await Promise.all([this.refreshCatalog(), this.refreshRuntimeConfig()]);
-  }
-
-  private syncMcpServers() {
-    const snapshot = this.context?.runtimeConfig.state.configSnapshot;
-    this.mcpServers = summarizeMcpServers(resolveEditableSnapshotConfig(snapshot));
-  }
-
-  private selectHubTab(tab: PluginsHubTab) {
-    if (tab === "installed" || tab === "discover") {
-      // Switch locally for instant feedback, then navigate so the URL and
-      // history match the documented ?tab=discover deep link.
-      this.changeTab(tab);
-      this.context.navigate(
-        "plugins",
-        tab === "discover" ? { search: "?tab=discover" } : undefined,
+    const inventory = takePluginsInventoryRead(data, gateway);
+    routeDataConsumed = true;
+    const detailPluginId = surface === "settings" ? activeRoutePluginId() : null;
+    const catalogId = surface === "discovery" ? activeRoutePluginId() : null;
+    if (surface === "discovery" && !catalogId) {
+      const current = context.router.getState().location;
+      discovery.setSelection(
+        pluginDiscoverySelectionFromSearch(
+          current.pathname === data.location.pathname ? current.search : data.location.search,
+        ),
       );
+    }
+    if (surface === "settings" && !detailPluginId) {
+      setSettingsTab(
+        new URLSearchParams(data.location.search).get("tab") === "advanced"
+          ? "advanced"
+          : "installed",
+      );
+    }
+    if (detailPluginId || catalogId) {
+      setState({
+        installedDetailTab:
+          new URLSearchParams(data.location.search).get("view") === "settings"
+            ? "configuration"
+            : installedPluginDetailTabFromHash(data.location.hash),
+      });
+    }
+    consumePromptLink();
+    if (readAccess === false) {
       return;
     }
-    this.context.navigate(tab === "skills" ? "skills" : "skill-workshop");
+    if (surface === "settings" && detailPluginId !== state.detail?.pluginId) {
+      void showDetails(detailPluginId, !refreshInventory);
+    }
+    if (catalogId !== state.catalogDetail?.id) {
+      void showCatalogDetail(catalogId);
+    }
+    if (inventory) {
+      void refreshCatalog(gateway.client, inventory);
+    }
+    ensureInitialData(refreshInventory && !inventory);
   }
 
-  private changeTab(tab: PluginsTab) {
-    this.activeTab = tab;
-    this.clearSearchTimer();
-    this.searchRequestGeneration += 1;
-    this.searchLoading = false;
-    this.searchResults = null;
-    this.searchError = null;
-    if (tab === "discover") {
-      this.scheduleSearch();
+  function consumePromptLink() {
+    if (surface === "discovery" && (state.result || state.error || readAccess === false)) {
+      void promptLaunch.consumePublishedLink(routeData?.location, activeRoutePluginId());
     }
   }
 
-  private changeQuery(query: string) {
-    this.query = query;
-    this.clearSearchTimer();
-    this.searchRequestGeneration += 1;
-    this.searchLoading = false;
-    this.searchResults = null;
-    this.searchError = null;
-    if (this.activeTab === "discover") {
-      this.scheduleSearch();
+  function invalidateRequests(invalidateCatalog: boolean, retirePresentation = true) {
+    promptLaunch.reset();
+    credentialPresentation.retire();
+    details.inspection.reset();
+    details.catalog.reset();
+    mcpLogin.reset();
+    if (invalidateCatalog) {
+      void setCatalog(null);
+      catalogTask.reset();
+      discovery.invalidate();
     }
+    skillPreview.close();
+    if (retirePresentation) {
+      setState({ detail: null, catalogDetail: null });
+    }
+    consent.reset();
   }
 
-  private openClawHubSearch(query: string) {
-    this.query = query;
-    this.changeTab("discover");
-  }
-
-  private scheduleSearch() {
-    const query = this.query.trim();
-    if (query.length < 2 || !this.connected || !this.client) {
+  function replaceResult(result: PluginListResult | null) {
+    if (uninstallingSelection()) {
       return;
     }
-    this.searchTimer = setTimeout(() => {
-      this.searchTimer = null;
-      void this.searchClawHub(query);
-    }, 300);
+    if (
+      state.detail &&
+      result &&
+      !result.plugins.some((plugin) => plugin.id === state.detail?.pluginId && plugin.installed)
+    ) {
+      setState({
+        pageNotice: state.messages[pluginRowKey(state.detail.pluginId)] ?? state.pageNotice,
+      });
+    }
+    if (state.result?.generation === result?.generation) {
+      icons.installed.reconcile(result);
+    } else {
+      icons.installed.reset();
+    }
+    setState({ result, messages: consent.reconcileInstallMessages(result) });
+    consumePromptLink();
+    discovery.inventoryChanged();
+    const catalogId = surface === "discovery" ? activeRoutePluginId() : null;
+    if (
+      result &&
+      catalogId &&
+      (state.detail ||
+        state.catalogDetail?.result?.plugin.local.installed ||
+        (!state.catalogDetail?.result && !details.catalog.receipt()) ||
+        result.plugins.some((plugin) => plugin.installed && plugin.catalogId === catalogId))
+    ) {
+      void refreshDiscovery();
+    }
   }
 
-  private async searchClawHub(query: string) {
-    const client = this.client;
-    if (!client || !this.connected || query.length < 2) {
+  const loading = () => gateway.connected && (!routeDataConsumed || catalogTask.pending);
+
+  const activeRoutePluginId = () => {
+    const pathname = routeData?.location.pathname ?? "";
+    return surface === "settings"
+      ? pluginSettingsIdFromPath(pathname, context.basePath)
+      : pluginCatalogIdFromPath(pathname, context.basePath);
+  };
+
+  function uninstallingSelection(): boolean {
+    return Boolean(
+      state.detail &&
+      state.busy[pluginRowKey(state.detail.pluginId)] === "uninstall" &&
+      activeRoutePluginId() ===
+        (surface === "settings" ? state.detail.pluginId : state.catalogDetail?.id),
+    );
+  }
+
+  function ensureInitialData(refresh = false) {
+    if (readAccess === false) {
       return;
     }
-    const sourceGeneration = this.sourceGeneration;
-    const requestGeneration = ++this.searchRequestGeneration;
-    const isCurrent = () =>
-      this.isCurrentSource(client, sourceGeneration) &&
-      requestGeneration === this.searchRequestGeneration &&
-      this.activeTab === "discover" &&
-      this.query.trim() === query;
-    this.searchLoading = true;
-    this.searchError = null;
-    this.searchResults = null;
-    try {
-      const response = await searchPluginCatalog(client, query);
-      if (isCurrent()) {
-        this.searchResults = response.results;
+    if (surface === "discovery" && !activeRoutePluginId()) {
+      void discovery.ensureCategories();
+    }
+    if (!routeDataConsumed || !gateway.connected || !gateway.client) {
+      return;
+    }
+    if (routeData) {
+      const { search, hash } = routeData.location;
+      const params = new URLSearchParams(search);
+      const needsSchema = activeRoutePluginId()
+        ? params.get("view") === "settings" || hash === "#configuration"
+        : surface === "settings" && params.get("tab") === "advanced";
+      if (needsSchema) {
+        void context.runtimeConfig.ensureLoaded();
+        void context.runtimeConfig.ensureSchemaLoaded();
       }
-    } catch (error) {
-      if (isCurrent()) {
-        this.searchError = errorMessage(error);
-      }
-    } finally {
-      if (isCurrent()) {
-        this.searchLoading = false;
-      }
+    }
+    if (refresh || (!loading() && !state.result && !state.error)) {
+      void refreshCatalog();
     }
   }
 
-  private mutationBlockedReason(): string | null {
-    if (!this.connected) {
-      return t("pluginsPage.connectToChange");
+  async function refreshCatalog(
+    client = gateway.connected ? gateway.client : null,
+    inventory?: PluginsInventoryRead,
+  ) {
+    if (!client || readAccess === false) {
+      return;
     }
-    const auth = this.context.gateway.snapshot.hello?.auth ?? null;
-    if (!hasOperatorAdminAccess(auth)) {
-      return t("pluginsPage.adminRequired");
+    setState({ error: null });
+    if (surface === "discovery" && !activeRoutePluginId()) {
+      void discovery.refresh();
     }
-    if (this.result && !this.result.mutationAllowed) {
-      return t("pluginsPage.changesDisabled");
-    }
-    return null;
+    const promise = catalogTask.run([client, inventory]);
+    void setCatalog(promise);
+    await promise;
   }
 
-  private canMutate(): boolean {
-    return Boolean(this.result?.mutationAllowed) && this.mutationBlockedReason() === null;
+  async function refreshDiscovery(): Promise<void> {
+    if (surface === "discovery") {
+      const catalogId = activeRoutePluginId();
+      return catalogId ? showCatalogDetail(catalogId) : discovery.refresh();
+    }
   }
 
-  private setBusy(key: string, value: boolean) {
-    const next = { ...this.busy };
+  function accessBlockedReason(
+    mutationAllowed?: boolean,
+    connected = gateway.connected,
+  ): string | null {
+    return pluginMutationBlockedReason({
+      connected,
+      hasAdminAccess: hasOperatorAdminAccess(context.gateway.snapshot.hello?.auth ?? null),
+      actorKind:
+        context.gateway.snapshot.hello?.auth.roleAllowsAdmin === false ? "member" : "browser",
+      mutationAllowed,
+    });
+  }
+
+  function canEditConfig(): boolean {
+    return accessBlockedReason(runtime.canSet, runtime.state.connected) === null;
+  }
+
+  function setBusy(key: string, value: PluginMutationAction | null) {
+    const uninstallChanged = value === "uninstall" || state.busy[key] === "uninstall";
+    const next = { ...state.busy };
     if (value) {
-      next[key] = true;
+      next[key] = value;
     } else {
       delete next[key];
     }
-    this.busy = next;
+    setState({ busy: next });
+    if (uninstallChanged && state.detail && key === pluginRowKey(state.detail.pluginId)) {
+      if (value === "uninstall") {
+        setState({
+          catalogDetail: state.catalogDetail ? { ...state.catalogDetail } : null,
+        });
+        void showDetails(state.detail.pluginId);
+      } else {
+        void refreshCatalog();
+      }
+    }
   }
 
-  private setMessage(key: string, message: PluginRowMessage | null) {
-    const next = { ...this.messages };
+  function setMessage(key: string, message: PluginRowMessage | null) {
+    promptLaunch.onMessage(key, message);
+    const next = { ...state.messages };
     if (message) {
       next[key] = message;
     } else {
       delete next[key];
     }
-    this.messages = next;
+    setState({ messages: next });
   }
 
-  private setPendingRemoval(key: string, value: boolean) {
-    const next = { ...this.pendingRemoval };
-    if (value) {
-      next[key] = true;
-    } else {
-      delete next[key];
-    }
-    this.pendingRemoval = next;
-  }
-
-  private applyMutationResult(result: PluginMutationResult) {
-    this.invalidatePluginIcon(result.plugin.id);
-    this.replaceResult(withPlugin(this.result, result.plugin), true);
-  }
-
-  /** Plugin changes can affect both catalog state and route visibility (for example Workboard). */
-  private async refreshAfterMutation(
-    client: GatewayBrowserClient,
-    sourceGeneration: number,
-  ): Promise<void> {
-    const requestGeneration = ++this.catalogRequestGeneration;
-    // This authoritative refresh supersedes a visible catalog refresh and owns its cleanup.
-    this.loading = false;
-    this.error = null;
-    const [catalogResult] = await Promise.allSettled([
-      loadPluginCatalog(client),
-      this.refreshRuntimeConfig(),
-    ]);
-    if (
-      !this.isCurrentSource(client, sourceGeneration) ||
-      requestGeneration !== this.catalogRequestGeneration
-    ) {
-      return;
-    }
-    if (catalogResult.status === "fulfilled") {
-      this.replaceResult(catalogResult.value);
-    } else {
-      this.error = errorMessage(catalogResult.reason);
+  function applyMutationResult(result: PluginMutationResult) {
+    icons.installed.invalidate(result.plugin.id);
+    replaceResult(mergePluginCatalogItem(state.result, result.plugin));
+    if (surface === "discovery" && !activeRoutePluginId()) {
+      void discovery.refresh();
     }
   }
 
-  private pageError(): string | null {
-    const errors = [this.error, this.configRefreshError].filter((message): message is string =>
-      Boolean(message),
-    );
-    return errors.length > 0 ? errors.join(" ") : null;
-  }
-
-  private async install(rowKey: string, request: PluginInstallRequest) {
-    const client = this.client;
-    if (!client || !this.canMutate() || this.busy[rowKey]) {
-      return;
-    }
-    const sourceGeneration = this.sourceGeneration;
-    const mutationToken = ++this.mutationToken;
-    this.mutationTokens.set(rowKey, mutationToken);
-    const isCurrent = () =>
-      this.isCurrentSource(client, sourceGeneration) &&
-      this.mutationTokens.get(rowKey) === mutationToken;
-    this.setBusy(rowKey, true);
-    this.setMessage(rowKey, null);
-    try {
-      const result = await installPlugin(client, request);
-      if (!isCurrent()) {
-        return;
-      }
-      this.applyMutationResult(result);
-      this.setMessage(rowKey, {
-        kind: "success",
-        text: mutationSuccessMessage("installed", result),
-      });
-      await this.refreshAfterMutation(client, sourceGeneration);
-    } catch (error) {
-      if (!isCurrent()) {
-        return;
-      }
-      const trust = readPluginInstallTrustError(error);
-      const packageName = request.source === "clawhub" ? request.packageName : null;
-      if (packageName && pluginInstallNeedsRiskAcknowledgement(error)) {
-        this.setMessage(rowKey, {
-          kind: "error",
-          text: trust?.warning ?? t("pluginsPage.defaultRiskWarning"),
-          acknowledge: {
-            packageName,
-            ...(trust?.version ? { version: trust.version } : {}),
-          },
-        });
-      } else {
-        this.setMessage(rowKey, { kind: "error", text: errorMessage(error) });
-      }
-    } finally {
-      if (this.mutationTokens.get(rowKey) === mutationToken) {
-        this.mutationTokens.delete(rowKey);
-        this.setBusy(rowKey, false);
-      }
-    }
-  }
-
-  private async updateEnabled(pluginId: string, enabled: boolean, key = pluginRowKey(pluginId)) {
-    const client = this.client;
-    if (!client || !this.canMutate() || this.busy[key]) {
-      return;
-    }
-    const sourceGeneration = this.sourceGeneration;
-    const mutationToken = ++this.mutationToken;
-    this.mutationTokens.set(key, mutationToken);
-    const isCurrent = () =>
-      this.isCurrentSource(client, sourceGeneration) &&
-      this.mutationTokens.get(key) === mutationToken;
-    this.setBusy(key, true);
-    this.setMessage(key, null);
-    try {
-      const result = await setPluginEnabled(client, pluginId, enabled);
-      if (!isCurrent()) {
-        return;
-      }
-      this.applyMutationResult(result);
-      this.setMessage(key, {
-        kind: "success",
-        text: mutationSuccessMessage(enabled ? "enabled" : "disabled", result),
-      });
-      await this.refreshAfterMutation(client, sourceGeneration);
-    } catch (error) {
-      if (isCurrent()) {
-        this.setMessage(key, { kind: "error", text: errorMessage(error) });
-      }
-    } finally {
-      if (this.mutationTokens.get(key) === mutationToken) {
-        this.mutationTokens.delete(key);
-        this.setBusy(key, false);
-      }
-    }
-  }
-
-  private async uninstall(pluginId: string, rowKey: string) {
-    const client = this.client;
-    if (!client || !this.canMutate() || this.busy[rowKey]) {
-      return;
-    }
-    const sourceGeneration = this.sourceGeneration;
-    const mutationToken = ++this.mutationToken;
-    this.mutationTokens.set(rowKey, mutationToken);
-    const isCurrent = () =>
-      this.isCurrentSource(client, sourceGeneration) &&
-      this.mutationTokens.get(rowKey) === mutationToken;
-    this.setBusy(rowKey, true);
-    this.setMessage(rowKey, null);
-    try {
-      const result = await uninstallPlugin(client, pluginId);
-      if (!isCurrent()) {
-        return;
-      }
-      this.setPendingRemoval(rowKey, false);
-      // The uninstalled row disappears after refresh, so the restart reminder
-      // lives in the page-level notice instead of the vanishing row.
-      this.pageNotice = {
-        kind: "success",
-        text: [
-          t("pluginsPage.removedRestart", { name: result.pluginId }),
-          ...(result.warnings ?? []),
-        ]
-          .filter(Boolean)
-          .join("\n"),
-      };
-      await this.refreshAfterMutation(client, sourceGeneration);
-    } catch (error) {
-      if (isCurrent()) {
-        this.setMessage(rowKey, { kind: "error", text: errorMessage(error) });
-      }
-    } finally {
-      if (this.mutationTokens.get(rowKey) === mutationToken) {
-        this.mutationTokens.delete(rowKey);
-        this.setBusy(rowKey, false);
-      }
-    }
-  }
-
-  private async mutateMcpServers(params: {
-    buildPatch: (servers: Readonly<Record<string, unknown>>) => McpServersPatchBuildResult;
-    note: string;
-    successText: string;
-    busyKey?: string;
-  }): Promise<boolean> {
-    if (!this.canMutate() || this.mcpBusy) {
-      return false;
-    }
-    const runtimeConfig = this.context.runtimeConfig;
-    this.mcpBusy = true;
-    if (params.busyKey) {
-      this.setBusy(params.busyKey, true);
-      this.setMessage(params.busyKey, null);
-    }
-    this.mcpMessage = null;
-    // Failures surface where the action started: on the triggering card when
-    // one exists (Discover connectors), otherwise in the MCP section.
-    const fail = (text: string) => {
-      if (params.busyKey) {
-        this.setMessage(params.busyKey, { kind: "error", text });
-      } else {
-        this.mcpMessage = { kind: "error", text };
-      }
-      return false;
+  function discoveryListLocation(selection: PluginDiscoverySelection = discovery.read()) {
+    const current = context.router.getState().location;
+    const pathname = pathForRoute("plugins", context.basePath);
+    return {
+      pathname,
+      search: pluginDiscoverySearch(current.pathname === pathname ? current.search : "", selection),
     };
-    try {
-      const result = await patchMcpServers(runtimeConfig, {
-        buildPatch: params.buildPatch,
-        note: params.note,
-      });
-      if (!result.ok) {
-        return fail(result.error);
-      }
-      this.syncMcpServers();
-      this.mcpMessage = { kind: "success", text: params.successText };
-      return true;
-    } catch (error) {
-      return fail(errorMessage(error));
-    } finally {
-      this.mcpBusy = false;
-      if (params.busyKey) {
-        this.setBusy(params.busyKey, false);
-      }
+  }
+
+  function selectDiscovery(selection: PluginDiscoverySelection) {
+    context.navigate("plugins", discoveryListLocation(selection));
+  }
+
+  function updateDiscoveryQuery(query: string) {
+    discovery.updateQuery(query);
+    const location = discoveryListLocation();
+    if (location.search !== context.router.getState().location.search) {
+      context.replace("plugins", location);
     }
   }
 
-  private async addMcpServer(form: McpServerForm) {
-    const name = form.name.trim();
-    if (!MCP_SERVER_NAME_PATTERN.test(name)) {
-      this.mcpMessage = { kind: "error", text: t("mcpServers.nameInvalid") };
-      return;
-    }
-    const config = parseMcpTarget(form.target);
-    if (!config) {
-      this.mcpMessage = { kind: "error", text: t("mcpServers.targetInvalid") };
-      return;
-    }
-    const added = await this.mutateMcpServers({
-      buildPatch: (servers) => buildAddMcpServerPatch(servers, name, config),
-      note: `plugins: add MCP server ${name}`,
-      successText: t("mcpServers.addedSuccess", { name }),
-    });
-    if (added) {
-      this.mcpFormOpen = false;
-    }
+  function closeCatalogDetail() {
+    setState({ catalogDetail: null, detail: null });
+    context.navigate("plugins", discoveryListLocation());
   }
 
-  private async toggleMcpServer(name: string, enabled: boolean) {
-    await this.mutateMcpServers({
-      buildPatch: (servers) => buildToggleMcpServerPatch(servers, name, enabled),
-      note: `plugins: ${enabled ? "enable" : "disable"} MCP server ${name}`,
-      successText: t(enabled ? "mcpServers.enabledSuccess" : "mcpServers.disabledSuccess", {
-        name,
-      }),
-    });
-  }
-
-  private async removeMcpServer(name: string) {
-    await this.mutateMcpServers({
-      buildPatch: (servers) => buildRemoveMcpServerPatch(servers, name),
-      note: `plugins: remove MCP server ${name}`,
-      successText: t("mcpServers.removedSuccess", { name }),
-    });
-  }
-
-  private async addConnector(connector: ConnectorSuggestion) {
-    if (connector.action.kind !== "mcp") {
-      return;
-    }
-    const mcp = connector.action.mcp;
-    const rowKey = connectorRowKey(connector.id);
-    const successText =
-      mcp.followUp === "oauth"
-        ? t("pluginsPage.connectorAddedOauth", {
-            name: connector.name,
-            command: `openclaw mcp login ${mcp.serverName}`,
-          })
-        : mcp.followUp === "endpoint"
-          ? t("pluginsPage.connectorAddedEndpoint", { name: connector.name })
-          : t("pluginsPage.connectorAddedReady", { name: connector.name });
-    const added = await this.mutateMcpServers({
-      buildPatch: (servers) =>
-        buildAddMcpServerPatch(servers, mcp.serverName, structuredClone(mcp.config)),
-      note: `plugins: add MCP connector ${mcp.serverName}`,
-      successText,
-      busyKey: rowKey,
-    });
-    if (added) {
-      this.setMessage(rowKey, { kind: "success", text: successText });
-      this.mcpMessage = null;
-    }
-  }
-
-  override render() {
-    const blockedReason = this.mutationBlockedReason();
-    return html`
-      <section class="content-header content-header--page plugins-content-header">
-        <div>
-          <h1 class="page-title">${titleForRoute("plugins")}</h1>
-        </div>
-      </section>
-      ${renderSettingsWorkspace(html`
-        <div class="plugins-hub-tabs-row">
-          ${renderPluginsHubTabs({
-            active: this.activeTab,
-            installedCount: this.result?.plugins.filter((plugin) => plugin.installed).length ?? 0,
-            onSelect: (tab) => this.selectHubTab(tab),
-          })}
-        </div>
-        ${renderPlugins({
-          connected: this.connected,
-          loading: this.loading,
-          result: this.result,
-          error: this.pageError(),
-          activeTab: this.activeTab,
-          query: this.query,
-          installedFilter: this.installedFilter,
-          searchResults: this.searchResults,
-          searchLoading: this.searchLoading,
-          searchError: this.searchError,
-          busy: this.busy,
-          messages: this.messages,
-          pendingRemoval: this.pendingRemoval,
-          detailPluginId: this.detailPluginId,
-          iconUrls: this.iconUrls,
-          canMutate: this.canMutate(),
-          mutationBlockedReason: blockedReason,
-          pageNotice: this.pageNotice,
-          mcpSettingsHref: pathForRoute("mcp", this.context?.basePath ?? ""),
-          mcpServers: this.mcpServers,
-          mcpMessage: this.mcpMessage,
-          mcpBusy: this.mcpBusy,
-          mcpFormOpen: this.mcpFormOpen,
-          onQueryChange: (query) => this.changeQuery(query),
-          onFilterChange: (filter) => {
-            this.installedFilter = filter;
-          },
-          onRefresh: () => void this.refreshPage(),
-          onIconError: (pluginId) => this.handlePluginIconError(pluginId),
-          onShowDetails: (pluginId) => {
-            this.detailPluginId = pluginId;
-          },
-          onSetEnabled: (pluginId, enabled, rowKey) =>
-            void this.updateEnabled(pluginId, enabled, rowKey),
-          onInstall: (rowKey, request) => void this.install(rowKey, request),
-          onRequestUninstall: (rowKey) => this.setPendingRemoval(rowKey, true),
-          onCancelUninstall: (rowKey) => this.setPendingRemoval(rowKey, false),
-          onUninstall: (pluginId, rowKey) => void this.uninstall(pluginId, rowKey),
-          onAddConnector: (connector) => void this.addConnector(connector),
-          onSearchClawHub: (query) => this.openClawHubSearch(query),
-          onMcpToggle: (name, enabled) => void this.toggleMcpServer(name, enabled),
-          onMcpRemove: (name) => void this.removeMcpServer(name),
-          onMcpFormToggle: (open) => {
-            this.mcpFormOpen = open;
-            if (open) {
-              this.mcpMessage = null;
-            }
-          },
-          onMcpAdd: (form) => void this.addMcpServer(form),
-        })}
-      `)}
-    `;
-  }
+  const uninstall = createPluginRemoval({
+    context,
+    state,
+    setState,
+    gateway,
+    consent,
+    details,
+    targets,
+    refreshCatalog,
+    activeRoutePluginId,
+    surface: () => surface,
+    element: options.element,
+  });
+  return {
+    read,
+    presentedEnabled: mutationPresentation.enabled,
+    mutationSaving: mutationPresentation.saving,
+    get state() {
+      return read();
+    },
+    context,
+    gateway,
+    icons,
+    help,
+    skillPreview,
+    mcpLogin,
+    discovery,
+    settings: { patch, resolveCredential },
+    consent,
+    ...targets,
+    settingsTab,
+    setSettingsTab,
+    get routeData() {
+      revision();
+      return routeData;
+    },
+    get surface() {
+      revision();
+      return surface;
+    },
+    get loading() {
+      revision();
+      return loading();
+    },
+    routeLoading: () => gateway.connected && !routeDataConsumed,
+    catalogRead: catalog,
+    inspectionRead: details.inspection,
+    setState,
+    refreshCatalog,
+    accessBlockedReason,
+    canMutate,
+    canEditConfig,
+    showDetails,
+    showCatalogDetail,
+    installCatalogEntry: consent.installCatalogEntry,
+    recommendedPrompts: promptLaunch,
+    closeCatalogDetail,
+    discoveryListLocation,
+    selectDiscovery,
+    updateDiscoveryQuery,
+    uninstall,
+    reloadConfig(this: void) {
+      pluginConfigEditPending = false;
+      void context.runtimeConfig
+        .discardDraft({ reloadOnly: true })
+        .then(() => context.runtimeConfig.ensureSchemaLoaded());
+    },
+  };
 }
 
-if (!customElements.get("openclaw-plugins-page")) {
-  customElements.define("openclaw-plugins-page", PluginsPage);
-}
-
-declare global {
-  interface HTMLElementTagNameMap {
-    "openclaw-plugins-page": PluginsPage;
-  }
-}
-
-export { PluginsPage };
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */
+export type PluginsPageModel = ReturnType<typeof createPluginsPage>;

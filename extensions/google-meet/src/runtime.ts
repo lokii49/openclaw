@@ -1,75 +1,89 @@
-// Google Meet composes platform strategies with the shared meeting session runtime.
+import { resolveDefaultAgentId } from "openclaw/plugin-sdk/agent-runtime";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import {
+  createMeetingSession,
+  endMeetingVoiceCallGatewayCall,
+  getMeetingVoiceCallGatewayCall,
+  isMeetingVoiceCallMissingError,
+  speakMeetingViaVoiceCallGateway,
+  type MeetingVoiceCallGateway,
+  MeetingPlatformAdapter,
   MeetingSessionRuntime,
-  type MeetingSessionLeaveResult,
+  type MeetingParticipationAttempt,
   type MeetingSessionRuntimeHandles,
   type MeetingSessionRuntimeJoinContext,
 } from "openclaw/plugin-sdk/meeting-runtime";
 import type { PluginRuntime, RuntimeLogger } from "openclaw/plugin-sdk/plugin-runtime";
 import { normalizeAgentId } from "openclaw/plugin-sdk/routing";
-import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  asOptionalRecord,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
 import type {
   GoogleMeetConfig,
   GoogleMeetMode,
   GoogleMeetModeInput,
   GoogleMeetTransport,
 } from "./config.js";
-import {
-  testGoogleMeetListening,
-  testGoogleMeetSpeech,
-  type GoogleMeetRuntimeProbeContext,
-} from "./runtime-probes.js";
-import { createGoogleMeetSession } from "./runtime-session.js";
+import { normalizeMeetUrl } from "./meet-url.js";
 import { getGoogleMeetRuntimeSetupStatus } from "./runtime-setup.js";
 import {
   launchChromeMeet,
   launchChromeMeetOnNode,
   leaveChromeMeet,
-  leaveChromeMeetOnNode,
   readChromeMeetTranscript,
-  readChromeMeetTranscriptOnNode,
   recoverCurrentMeetTab,
-  recoverCurrentMeetTabOnNode,
 } from "./transports/chrome.js";
 import { GOOGLE_MEET_PLATFORM_ADAPTER } from "./transports/google-meet-platform-adapter.js";
 import type {
   GoogleMeetBrowserTab,
   GoogleMeetChromeHealth,
   GoogleMeetJoinRequest,
-  GoogleMeetJoinResult,
   GoogleMeetSession,
 } from "./transports/types.js";
-import {
-  createVoiceCallGateway,
-  endMeetVoiceCallGatewayCall,
-  getMeetVoiceCallGatewayCall,
-  isVoiceCallMissingError,
-  joinMeetViaVoiceCallGateway,
-  speakMeetViaVoiceCallGateway,
-  type VoiceCallGateway,
-} from "./voice-call-gateway.js";
+import { createVoiceCallGateway, joinMeetViaVoiceCallGateway } from "./voice-call-gateway.js";
 
-type ChromeAudioBridgeResult = NonNullable<
-  | Awaited<ReturnType<typeof launchChromeMeet>>["audioBridge"]
-  | Awaited<ReturnType<typeof launchChromeMeetOnNode>>["audioBridge"]
->;
+const probes = MeetingPlatformAdapter.createRuntimeProbes<
+  GoogleMeetConfig,
+  GoogleMeetMode,
+  GoogleMeetTransport,
+  GoogleMeetChromeHealth,
+  GoogleMeetSession,
+  GoogleMeetJoinRequest
+>({
+  defaultSpeechMessage: "Say exactly: Google Meet speech test complete.",
+  invalidRequest: (message) => new Error(message),
+  resolveTimeoutMs: MeetingPlatformAdapter.resolveProbeTimeoutMs,
+  shouldWaitForListening: (session) =>
+    Boolean(
+      (session.transport === "chrome" || session.transport === "chrome-node") &&
+      session.chrome?.launched,
+    ),
+  talkBackMode: MeetingPlatformAdapter.isTalkBackMode,
+  normalizeUrl: normalizeMeetUrl,
+  resolveRequestMode: (mode) => (mode === "realtime" ? "agent" : mode),
+  defaultTransport: (config) => config.defaultTransport,
+  validateListeningTransport: (transport) => {
+    if (transport === "twilio") {
+      throw new Error("test_listen supports chrome or chrome-node transports");
+    }
+  },
+  resolveSpeechTimeoutMs: (_request, config) => Math.min(config.chrome.joinTimeoutMs, 5_000),
+  refreshCaptionHealth: async (context, session) => await context.refreshCaptionHealth(session),
+  speechModeError:
+    "test_speech requires mode: agent or bidi; use join mode: transcribe for observe-only sessions.",
+  listeningModeError:
+    "test_listen requires mode: transcribe; use test_speech for talk-back sessions.",
+});
+
+type GoogleMeetRuntimeProbeContext = Parameters<typeof probes.testListening>[0];
+
 type ChromeLaunchResult =
   | Awaited<ReturnType<typeof launchChromeMeet>>
   | Awaited<ReturnType<typeof launchChromeMeetOnNode>>;
-type GoogleMeetManualActionReason = NonNullable<GoogleMeetChromeHealth["manualActionReason"]>;
+type GoogleMeetManualActionReason = NonNullable<GoogleMeetChromeHealth["manualAction"]>["reason"];
 type GoogleMeetSpeechBlockedReason = NonNullable<GoogleMeetChromeHealth["speechBlockedReason"]>;
-type GoogleMeetSessionRuntime = MeetingSessionRuntime<
-  GoogleMeetSession,
-  GoogleMeetJoinRequest,
-  GoogleMeetTransport,
-  GoogleMeetMode,
-  GoogleMeetChromeHealth,
-  GoogleMeetBrowserTab,
-  GoogleMeetManualActionReason,
-  GoogleMeetSpeechBlockedReason
->;
 type GoogleMeetJoinContext = MeetingSessionRuntimeJoinContext<
   GoogleMeetSession,
   GoogleMeetTransport,
@@ -78,24 +92,10 @@ type GoogleMeetJoinContext = MeetingSessionRuntimeJoinContext<
   GoogleMeetBrowserTab
 >;
 
-function nowIso(): string {
-  return new Date().toISOString();
-}
+const nowIso = () => new Date().toISOString();
 
-function buildTwilioVoiceCallSessionKey(meetingSessionId: string): string {
-  return `voice:google-meet:${meetingSessionId}`;
-}
-
-function resolveTransport(input: GoogleMeetTransport | undefined, config: GoogleMeetConfig) {
-  return input ?? config.defaultTransport;
-}
-
-function resolveMode(input: GoogleMeetModeInput | undefined, config: GoogleMeetConfig) {
-  return input === "realtime" ? "agent" : (input ?? config.defaultMode);
-}
-
-function resolveSessionAgentId(request: GoogleMeetJoinRequest, config: GoogleMeetConfig): string {
-  return normalizeAgentId(request.agentId ?? config.realtime.agentId);
+function isBrowserTransport(transport: GoogleMeetTransport): boolean {
+  return transport === "chrome" || transport === "chrome-node";
 }
 
 function withSessionAgentConfig(config: GoogleMeetConfig, agentId: string): GoogleMeetConfig {
@@ -104,22 +104,18 @@ function withSessionAgentConfig(config: GoogleMeetConfig, agentId: string): Goog
     : { ...config, realtime: { ...config.realtime, agentId } };
 }
 
-function isGoogleMeetTalkBackMode(mode: GoogleMeetMode): boolean {
-  return mode === "agent" || mode === "bidi";
-}
-
-function isBrowserTransport(transport: GoogleMeetTransport): boolean {
-  return transport === "chrome" || transport === "chrome-node";
-}
-
-function noteSession(session: GoogleMeetSession, note: string): void {
-  session.notes = [...session.notes.filter((item) => item !== note), note];
-}
-
-export class GoogleMeetRuntime {
+export class GoogleMeetRuntime extends MeetingSessionRuntime<
+  GoogleMeetSession,
+  GoogleMeetJoinRequest,
+  GoogleMeetTransport,
+  GoogleMeetMode,
+  GoogleMeetChromeHealth,
+  GoogleMeetBrowserTab,
+  GoogleMeetManualActionReason,
+  GoogleMeetSpeechBlockedReason
+> {
   readonly #createdBrowserTabs = new Map<string, string>();
-  readonly #voiceCallGateway: VoiceCallGateway;
-  readonly #sessions: GoogleMeetSessionRuntime;
+  readonly #voiceCallGateway: MeetingVoiceCallGateway;
 
   constructor(
     private readonly params: {
@@ -129,8 +125,34 @@ export class GoogleMeetRuntime {
       logger: RuntimeLogger;
     },
   ) {
-    this.#voiceCallGateway = createVoiceCallGateway(params);
-    this.#sessions = new MeetingSessionRuntime({
+    const adapter = GOOGLE_MEET_PLATFORM_ADAPTER;
+    const voiceCallGateway = createVoiceCallGateway(params);
+    let participationStore:
+      | ReturnType<typeof params.runtime.state.openKeyedStore<MeetingParticipationAttempt>>
+      | undefined;
+    const getParticipationStore = () =>
+      (participationStore ??= params.runtime.state.openKeyedStore<MeetingParticipationAttempt>({
+        namespace: "meeting-participation",
+        maxEntries: 10_000,
+        overflowPolicy: "reject-new",
+      }));
+    super({
+      participation: {
+        store: {
+          entries: async () => await getParticipationStore().entries(),
+          delete: async (key) => await getParticipationStore().delete(key),
+          lookup: async (key) => await getParticipationStore().lookup(key),
+          registerIfAbsent: async (key, attempt) =>
+            await getParticipationStore().registerIfAbsent(key, attempt),
+          register: async (key, attempt) => await getParticipationStore().register(key, attempt),
+        },
+        capabilities: () => [],
+        validateAction: () => undefined,
+        execute: async () => ({
+          status: "unsupported",
+          message: "Participation requires a supported tracked browser meeting.",
+        }),
+      },
       logger: params.logger,
       logScope: "[google-meet]",
       formatError: formatErrorMessage,
@@ -154,8 +176,6 @@ export class GoogleMeetRuntime {
         speech: {
           audioBridgeUnavailable: "Realtime speech requires an active Chrome audio bridge.",
           browserUnverified: "Google Meet browser state has not been verified yet.",
-          manualActionFallback:
-            "Resolve the Google Meet browser prompt before asking OpenClaw to speak.",
           microphoneMuted:
             "Turn on the OpenClaw Google Meet microphone before asking OpenClaw to speak.",
           microphoneMutedReason: "meet-microphone-muted",
@@ -166,21 +186,21 @@ export class GoogleMeetRuntime {
         },
       },
       resolveJoin: (request) => ({
-        url: GOOGLE_MEET_PLATFORM_ADAPTER.urls.validateAndNormalize(request.url),
-        transport: resolveTransport(request.transport, params.config),
-        mode: resolveMode(request.mode, params.config),
-        agentId: resolveSessionAgentId(request, params.config),
+        url: adapter.urls.validateAndNormalize(request.url),
+        transport: request.transport ?? params.config.defaultTransport,
+        mode: request.mode === "realtime" ? "agent" : (request.mode ?? params.config.defaultMode),
+        agentId: this.#resolveAgentId(request.agentId),
       }),
-      createSession: ({ request: _request, resolved, createdAt }) =>
-        createGoogleMeetSession({ config: params.config, resolved, createdAt }),
+      getRequesterSessionKey: (request) => request.requesterSessionKey,
+      createSession: ({ resolved, createdAt }): GoogleMeetSession =>
+        createMeetingSession({ platform: adapter, config: params.config, resolved, createdAt }),
       resolveSpeechInstructions: (request) =>
         request.message ?? params.config.realtime.introMessage,
       isBrowserTransport,
-      isTalkBackMode: isGoogleMeetTalkBackMode,
+      isTalkBackMode: (mode) => MeetingPlatformAdapter.isTalkBackMode(mode),
       isTranscribeMode: (mode) => mode === "transcribe",
-      sameMeetingUrl: (left, right) => GOOGLE_MEET_PLATFORM_ADAPTER.urls.isSameMeeting(left, right),
-      normalizeMeetingUrlForReuse: (url) =>
-        GOOGLE_MEET_PLATFORM_ADAPTER.urls.normalizeForReuse(url),
+      sameMeetingUrl: (left, right) => adapter.urls.isSameMeeting(left, right),
+      normalizeMeetingUrlForReuse: (url) => adapter.urls.normalizeForReuse(url),
       getBrowser: (session) =>
         session.chrome
           ? {
@@ -203,7 +223,26 @@ export class GoogleMeetRuntime {
       },
       joinTransport: async ({ request, session, context }) =>
         await this.#joinTransport(request, session, context),
-      releaseBrowserTab: async (session) => await this.#releaseBrowserTab(session),
+      releaseBrowserTab: (session) =>
+        this.releaseTrackedBrowserTab(session, {
+          messages: {
+            noTrackedTab:
+              "No tracked Meet browser tab for this session; close the Meet tab manually if it is still in the call.",
+            sharedTab: "Kept the shared Meet tab open because another active session uses it.",
+            leaveFailed: (error) => `Browser control could not leave the Meet tab: ${error}`,
+          },
+          leave: (tab) =>
+            leaveChromeMeet({
+              runtime: params.runtime,
+              ...(session.transport === "chrome-node"
+                ? { transport: "chrome-node", nodeId: session.chrome?.nodeId }
+                : {}),
+              config: params.config,
+              meetingSessionId: session.id,
+              meetingUrl: session.url,
+              tab,
+            }),
+        }),
       refreshBrowserHealth: async (session, options) =>
         await this.#refreshBrowserHealth(session, options),
       refreshStatus: async (session) => await this.#refreshStatus(session),
@@ -212,24 +251,20 @@ export class GoogleMeetRuntime {
           await this.#refreshTwilioVoiceCallStatus(session);
         }
       },
-      ensureRealtimeBridge: async (session) => await this.#ensureChromeRealtimeBridge(session),
+      ensureRealtimeBridge: (session, requesterSessionKey) =>
+        this.#ensureChromeRealtimeBridge(session, requesterSessionKey),
       captureTranscript: async (session, options) =>
         await this.#captureTranscript(session, options),
       speakViaTransport: async (session, instructions) =>
         await this.#speakViaTransport(session, instructions),
+      durableTranscripts: {
+        config: params.fullConfig.transcripts,
+        openclawConfig: params.fullConfig,
+        providerId: "google-meet",
+        providerName: "Google Meet",
+      },
     });
-  }
-
-  list(): GoogleMeetSession[] {
-    return this.#sessions.list();
-  }
-
-  async status(sessionId?: string) {
-    return await this.#sessions.status(sessionId);
-  }
-
-  async transcript(sessionId: string, options: { sinceIndex?: number } = {}) {
-    return await this.#sessions.transcript(sessionId, options);
+    this.#voiceCallGateway = voiceCallGateway;
   }
 
   async setupStatus(
@@ -259,60 +294,49 @@ export class GoogleMeetRuntime {
   }
 
   async recoverCurrentTab(request: { url?: string; transport?: GoogleMeetTransport } = {}) {
-    const transport = resolveTransport(request.transport, this.params.config);
+    const transport = request.transport ?? this.params.config.defaultTransport;
     if (transport === "twilio") {
       throw new Error("recover_current_tab only supports chrome or chrome-node transports");
     }
     const url = request.url
       ? GOOGLE_MEET_PLATFORM_ADAPTER.urls.validateAndNormalize(request.url)
       : undefined;
-    return transport === "chrome-node"
-      ? await recoverCurrentMeetTabOnNode({
-          runtime: this.params.runtime,
-          config: this.params.config,
-          url,
-        })
-      : await recoverCurrentMeetTab({
-          runtime: this.params.runtime,
-          config: this.params.config,
-          url,
-        });
-  }
-
-  async join(request: GoogleMeetJoinRequest): Promise<GoogleMeetJoinResult> {
-    return await this.#sessions.join(request);
-  }
-
-  async leave(
-    sessionId: string,
-    options?: { keepBrowserTab?: boolean },
-  ): Promise<MeetingSessionLeaveResult<GoogleMeetSession>> {
-    return await this.#sessions.leave(sessionId, options);
-  }
-
-  async speak(sessionId: string, instructions?: string) {
-    return await this.#sessions.speak(sessionId, instructions);
+    return await recoverCurrentMeetTab({
+      runtime: this.params.runtime,
+      config: this.params.config,
+      fullConfig: this.params.fullConfig,
+      transport,
+      url,
+    });
   }
 
   async testSpeech(request: GoogleMeetJoinRequest) {
-    return await testGoogleMeetSpeech(this.#probeContext(), request);
+    return await probes.testSpeech(this.#probeContext(), request);
   }
 
   async testListen(request: GoogleMeetJoinRequest) {
-    return await testGoogleMeetListening(this.#probeContext(), request);
+    return await probes.testListening(this.#probeContext(), request);
   }
 
   #probeContext(): GoogleMeetRuntimeProbeContext {
     return {
       config: this.params.config,
-      resolveAgentId: (request) => resolveSessionAgentId(request, this.params.config),
+      resolveAgentId: (request) => this.#resolveAgentId(request.agentId),
       list: () => this.list(),
       join: async (request) => await this.join(request),
-      isReusable: (session, resolved) => this.#sessions.isReusableSession(session, resolved),
-      hasHealthHandle: (sessionId) => this.#sessions.hasHealthHandle(sessionId),
-      refreshHealth: (sessionId) => this.#sessions.refreshHealth(sessionId),
-      refreshCaptionHealth: async (session) => await this.#sessions.refreshCaptionHealth(session),
+      isReusable: (session, resolved) => this.isReusableSession(session, resolved),
+      hasHealthHandle: (sessionId) => this.hasHealthHandle(sessionId),
+      refreshHealth: (sessionId) => this.refreshHealth(sessionId),
+      refreshCaptionHealth: async (session) => await this.refreshCaptionHealth(session),
     };
+  }
+
+  #resolveAgentId(requestedAgentId?: string): string {
+    return normalizeAgentId(
+      requestedAgentId ??
+        this.params.config.realtime.agentId ??
+        resolveDefaultAgentId(this.params.fullConfig),
+    );
   }
 
   async #joinTransport(
@@ -322,28 +346,18 @@ export class GoogleMeetRuntime {
   ): Promise<{ delegatedSpoken?: boolean }> {
     if (isBrowserTransport(session.transport)) {
       const chromeConfig = withSessionAgentConfig(this.params.config, session.agentId);
-      const result: ChromeLaunchResult =
-        session.transport === "chrome-node"
-          ? await launchChromeMeetOnNode({
-              runtime: this.params.runtime,
-              config: chromeConfig,
-              fullConfig: this.params.fullConfig,
-              meetingSessionId: session.id,
-              requesterSessionKey: request.requesterSessionKey,
-              mode: session.mode,
-              url: session.url,
-              logger: this.params.logger,
-            })
-          : await launchChromeMeet({
-              runtime: this.params.runtime,
-              config: chromeConfig,
-              fullConfig: this.params.fullConfig,
-              meetingSessionId: session.id,
-              requesterSessionKey: request.requesterSessionKey,
-              mode: session.mode,
-              url: session.url,
-              logger: this.params.logger,
-            });
+      const launch =
+        session.transport === "chrome-node" ? launchChromeMeetOnNode : launchChromeMeet;
+      const result: ChromeLaunchResult = await launch({
+        runtime: this.params.runtime,
+        config: chromeConfig,
+        fullConfig: this.params.fullConfig,
+        meetingSessionId: session.id,
+        requesterSessionKey: request.requesterSessionKey,
+        mode: session.mode,
+        url: session.url,
+        logger: this.params.logger,
+      });
       const nodeId = "nodeId" in result ? result.nodeId : undefined;
       let tab = result.tab;
       const createdKey =
@@ -365,7 +379,7 @@ export class GoogleMeetRuntime {
         tab,
       });
       session.chrome = {
-        audioBackend: this.params.config.chrome.audioBackend,
+        audioBackend: result.audioBackend,
         launched: result.launched,
         nodeId,
         browserProfile: this.params.config.chrome.browserProfile,
@@ -381,11 +395,11 @@ export class GoogleMeetRuntime {
           ? session.transport === "chrome-node"
             ? "Chrome node transport joins as the signed-in Google profile on the selected node and routes realtime audio through the node bridge."
             : "Chrome transport joins as the signed-in Google profile and routes realtime audio through the configured bridge."
-          : isGoogleMeetTalkBackMode(session.mode)
-            ? "Chrome transport joins as the signed-in Google profile and expects BlackHole 2ch audio routing."
+          : MeetingPlatformAdapter.isTalkBackMode(session.mode)
+            ? "Chrome transport is waiting for verified virtual input/output audio routing."
             : "Chrome transport joins as the signed-in Google profile without starting the realtime audio bridge.",
       );
-      this.#sessions.refreshSpeechReadiness(session);
+      this.refreshSpeechReadiness(session);
       return {};
     }
 
@@ -406,8 +420,7 @@ export class GoogleMeetRuntime {
     }
     const dtmfSequence = dialPlan.dtmfSequence;
     const hasExplicitAgent = Boolean(
-      normalizeOptionalString(request.agentId) ||
-      normalizeOptionalString(this.params.config.realtime.agentId),
+      normalizeOptionalString(request.agentId) || this.params.config.realtime.agentId,
     );
     const delegatedAgentId = hasExplicitAgent ? session.agentId : undefined;
     const voiceCallResult = this.params.config.voiceCall.enabled
@@ -423,8 +436,8 @@ export class GoogleMeetRuntime {
           agentId: delegatedAgentId,
           sessionKey: delegatedAgentId
             ? `agent:${delegatedAgentId}:google-meet:${session.id}`
-            : buildTwilioVoiceCallSessionKey(session.id),
-          message: isGoogleMeetTalkBackMode(session.mode)
+            : `voice:google-meet:${session.id}`,
+          message: MeetingPlatformAdapter.isTalkBackMode(session.mode)
             ? (request.message ??
               this.params.config.voiceCall.introMessage ??
               this.params.config.realtime.introMessage)
@@ -442,7 +455,7 @@ export class GoogleMeetRuntime {
     if (voiceCallResult?.callId) {
       context.attachRuntimeHandles(session, {
         stop: async () => {
-          await endMeetVoiceCallGatewayCall({
+          await endMeetingVoiceCallGatewayCall({
             gateway: this.#voiceCallGateway,
             callId: voiceCallResult.callId,
           });
@@ -461,7 +474,7 @@ export class GoogleMeetRuntime {
 
   #attachChromeAudioBridge(
     session: GoogleMeetSession,
-    audioBridge: ChromeAudioBridgeResult | undefined,
+    audioBridge: ChromeLaunchResult["audioBridge"],
   ): MeetingSessionRuntimeHandles<GoogleMeetChromeHealth> | undefined {
     if (!session.chrome || !audioBridge) {
       return undefined;
@@ -480,22 +493,19 @@ export class GoogleMeetRuntime {
 
   async #ensureChromeRealtimeBridge(
     session: GoogleMeetSession,
+    requesterSessionKey?: string,
   ): Promise<MeetingSessionRuntimeHandles<GoogleMeetChromeHealth> | undefined> {
     if (
-      !isGoogleMeetTalkBackMode(session.mode) ||
+      !MeetingPlatformAdapter.isTalkBackMode(session.mode) ||
       !isBrowserTransport(session.transport) ||
       session.state !== "active" ||
       !session.chrome ||
       session.chrome.audioBridge ||
-      session.chrome.health?.inCall !== true ||
-      session.chrome.health.micMuted !== false ||
-      session.chrome.health.manualActionRequired === true
+      !MeetingPlatformAdapter.isRealtimeRouteReady(session.mode, session.chrome.health)
     ) {
       return undefined;
     }
     const config = withSessionAgentConfig(this.params.config, session.agentId);
-    // This session already owns its browser tab. Bridge recovery must not
-    // launch or navigate another tab, even when tab reuse is disabled.
     const recoveryConfig = {
       ...config,
       chrome: { ...config.chrome, launch: false },
@@ -503,26 +513,17 @@ export class GoogleMeetRuntime {
         ? { chromeNode: { ...config.chromeNode, node: session.chrome.nodeId } }
         : {}),
     };
-    const result: ChromeLaunchResult =
-      session.transport === "chrome-node"
-        ? await launchChromeMeetOnNode({
-            runtime: this.params.runtime,
-            config: recoveryConfig,
-            fullConfig: this.params.fullConfig,
-            meetingSessionId: session.id,
-            mode: session.mode,
-            url: session.url,
-            logger: this.params.logger,
-          })
-        : await launchChromeMeet({
-            runtime: this.params.runtime,
-            config: recoveryConfig,
-            fullConfig: this.params.fullConfig,
-            meetingSessionId: session.id,
-            mode: session.mode,
-            url: session.url,
-            logger: this.params.logger,
-          });
+    const launch = session.transport === "chrome-node" ? launchChromeMeetOnNode : launchChromeMeet;
+    const result: ChromeLaunchResult = await launch({
+      runtime: this.params.runtime,
+      config: recoveryConfig,
+      fullConfig: this.params.fullConfig,
+      meetingSessionId: session.id,
+      requesterSessionKey,
+      mode: session.mode,
+      url: session.url,
+      logger: this.params.logger,
+    });
     session.updatedAt = nowIso();
     return this.#attachChromeAudioBridge(session, result.audioBridge);
   }
@@ -532,27 +533,18 @@ export class GoogleMeetRuntime {
     options: { force?: boolean; readOnly?: boolean } = {},
   ): Promise<void> {
     try {
-      const result =
-        session.transport === "chrome-node"
-          ? await recoverCurrentMeetTabOnNode({
-              runtime: this.params.runtime,
-              config: this.params.config,
-              mode: session.mode,
-              readOnly: options.readOnly,
-              trackedMeetingUrl: session.url,
-              trackedTargetId: session.chrome?.browserTab?.targetId,
-              url: session.url,
-            })
-          : await recoverCurrentMeetTab({
-              runtime: this.params.runtime,
-              config: this.params.config,
-              mode: session.mode,
-              readOnly: options.readOnly,
-              trackedMeetingUrl: session.url,
-              trackedTargetId: session.chrome?.browserTab?.targetId,
-              url: session.url,
-            });
-      if (result.found && session.chrome) {
+      const result = await recoverCurrentMeetTab({
+        runtime: this.params.runtime,
+        config: this.params.config,
+        fullConfig: this.params.fullConfig,
+        transport: session.transport === "chrome-node" ? "chrome-node" : "chrome",
+        mode: session.mode,
+        readOnly: options.readOnly,
+        trackedMeetingUrl: session.url,
+        trackedTargetId: session.chrome?.browserTab?.targetId,
+        url: session.url,
+      });
+      if (result.found && session.chrome && this.canObserveBrowser(session)) {
         if (result.targetId) {
           const currentTab = session.chrome.browserTab;
           session.chrome.browserTab = {
@@ -575,34 +567,33 @@ export class GoogleMeetRuntime {
 
   async #refreshStatus(session: GoogleMeetSession): Promise<void> {
     if (isBrowserTransport(session.transport)) {
-      await this.#sessions.refreshBrowserHealth(session, { force: true, readOnly: true });
-    } else if (session.transport === "twilio") {
-      await this.#refreshTwilioVoiceCallStatus(session);
+      await this.refreshBrowserHealth(session, { force: true, readOnly: true });
     } else {
-      this.#sessions.refreshSpeechReadiness(session);
+      await this.#refreshTwilioVoiceCallStatus(session);
     }
   }
 
   async #refreshTwilioVoiceCallStatus(session: GoogleMeetSession): Promise<void> {
     const callId = session.twilio?.voiceCallId;
     if (!callId || session.state !== "active") {
-      this.#sessions.refreshSpeechReadiness(session);
+      this.refreshSpeechReadiness(session);
       return;
     }
     try {
-      const status = await getMeetVoiceCallGatewayCall({
+      const status = await getMeetingVoiceCallGatewayCall({
         gateway: this.#voiceCallGateway,
         callId,
       });
-      if (status.found === false) {
-        this.#sessions.markSessionEnded(session, "Voice Call is no longer active.");
+      const call = asOptionalRecord(status.call);
+      if (status.found === false || call?.endedAt !== undefined || call?.endReason !== undefined) {
+        this.markSessionEnded(session, "Voice Call is no longer active.");
       }
     } catch (error) {
       this.params.logger.debug?.(
         `[google-meet] voice-call status refresh ignored: ${formatErrorMessage(error)}`,
       );
     }
-    this.#sessions.refreshSpeechReadiness(session);
+    this.refreshSpeechReadiness(session);
   }
 
   async #speakViaTransport(
@@ -613,7 +604,7 @@ export class GoogleMeetRuntime {
       return undefined;
     }
     try {
-      await speakMeetViaVoiceCallGateway({
+      await speakMeetingViaVoiceCallGateway({
         gateway: this.#voiceCallGateway,
         callId: session.twilio.voiceCallId,
         message:
@@ -623,10 +614,10 @@ export class GoogleMeetRuntime {
           "",
       });
     } catch (error) {
-      if (!isVoiceCallMissingError(error)) {
+      if (!isMeetingVoiceCallMissingError(error)) {
         throw error;
       }
-      this.#sessions.markSessionEnded(session, "Voice Call is no longer active.");
+      this.markSessionEnded(session, "Voice Call is no longer active.");
       return { handled: true, spoken: false };
     }
     session.twilio.introSent = true;
@@ -639,95 +630,16 @@ export class GoogleMeetRuntime {
     if (!tab) {
       return undefined;
     }
-    return session.transport === "chrome-node"
-      ? await readChromeMeetTranscriptOnNode({
-          runtime: this.params.runtime,
-          nodeId: session.chrome?.nodeId,
-          config: this.params.config,
-          ...(options.finalize === undefined ? {} : { finalize: options.finalize }),
-          meetingUrl: session.url,
-          meetingSessionId: session.id,
-          tab,
-        })
-      : await readChromeMeetTranscript({
-          runtime: this.params.runtime,
-          config: this.params.config,
-          ...(options.finalize === undefined ? {} : { finalize: options.finalize }),
-          meetingUrl: session.url,
-          meetingSessionId: session.id,
-          tab,
-        });
-  }
-
-  async #releaseBrowserTab(session: GoogleMeetSession): Promise<boolean | undefined> {
-    if (!isBrowserTransport(session.transport)) {
-      return undefined;
-    }
-    const tab = session.chrome?.browserTab;
-    if (!tab) {
-      noteSession(
-        session,
-        "No tracked Meet browser tab for this session; close the Meet tab manually if it is still in the call.",
-      );
-      session.browserLeft = false;
-      return false;
-    }
-    const shared = this.list().some(
-      (other) =>
-        other.id !== session.id &&
-        other.state === "active" &&
-        isBrowserTransport(other.transport) &&
-        other.chrome?.browserTab?.targetId === tab.targetId &&
-        other.chrome?.nodeId === session.chrome?.nodeId,
-    );
-    if (shared) {
-      noteSession(session, "Kept the shared Meet tab open because another active session uses it.");
-      session.browserLeft = undefined;
-      return undefined;
-    }
-    let left: boolean;
-    try {
-      const result =
-        session.transport === "chrome-node"
-          ? await leaveChromeMeetOnNode({
-              runtime: this.params.runtime,
-              nodeId: session.chrome?.nodeId,
-              config: this.params.config,
-              meetingSessionId: session.id,
-              meetingUrl: session.url,
-              tab,
-            })
-          : await leaveChromeMeet({
-              runtime: this.params.runtime,
-              config: this.params.config,
-              meetingSessionId: session.id,
-              meetingUrl: session.url,
-              tab,
-            });
-      noteSession(session, result.note);
-      left = result.left;
-    } catch (error) {
-      noteSession(
-        session,
-        `Browser control could not leave the Meet tab: ${formatErrorMessage(error)}`,
-      );
-      left = false;
-    }
-    if (session.chrome && left) {
-      session.chrome.browserTab = undefined;
-      if (session.chrome.health) {
-        session.chrome.health = {
-          ...session.chrome.health,
-          captioning: false,
-          audioOutputRouted: false,
-          providerConnected: false,
-          realtimeReady: false,
-          audioInputActive: false,
-          audioOutputActive: false,
-        };
-      }
-    }
-    session.browserLeft = left;
-    return left;
+    return await readChromeMeetTranscript({
+      runtime: this.params.runtime,
+      ...(session.transport === "chrome-node"
+        ? { transport: "chrome-node", nodeId: session.chrome?.nodeId }
+        : {}),
+      config: this.params.config,
+      ...(options.finalize === undefined ? {} : { finalize: options.finalize }),
+      meetingUrl: session.url,
+      meetingSessionId: session.id,
+      tab,
+    });
   }
 }

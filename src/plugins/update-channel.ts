@@ -1,40 +1,59 @@
+import { PLUGIN_CAPABILITY_CONSENT_REQUIRED } from "../../packages/gateway-protocol/src/capability-consent-error-details.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { PluginInstallRecord } from "../config/types.plugins.js";
+import { parseClawHubPluginSpec } from "../infra/clawhub-spec.js";
 import { readInstalledPackageVersion } from "../infra/package-update-utils.js";
 import type { UpdateChannel } from "../infra/update-channels.js";
+import { buildBundledPluginLoadPathAliases } from "./bundled-load-path-aliases.js";
 import { resolveBundledPluginSources } from "./bundled-sources.js";
+import {
+  capturePluginCapabilityConsentHandlerErrors,
+  prepareManagedPluginArtifactConsentHandler,
+  type PluginCapabilityConsentHandler,
+} from "./capability-consent.js";
+import { isUnavailableClawHubTarget } from "./clawhub-error-codes.js";
 import { buildClawHubPluginInstallRecordFields } from "./clawhub-install-records.js";
-import { installPluginFromClawHub, type ClawHubRiskAcknowledgementRequest } from "./clawhub.js";
+import type { installPluginFromClawHub } from "./clawhub.js";
 import {
   getExternalizedBundledPluginClawHubSpec,
   getExternalizedBundledPluginNpmSpec,
-  getExternalizedBundledPluginPreferredSource,
   getExternalizedBundledPluginTargetId,
   type ExternalizedBundledPluginBridge,
 } from "./externalized-bundled-plugins.js";
-import { resolveNpmInstallSpecsForUpdateChannel } from "./install-channel-specs.js";
-import { installPluginFromNpmSpec } from "./install.js";
 import {
-  buildNpmResolutionInstallFields,
-  recordPluginInstall,
-  resolveNpmInstallRecordSpec,
-} from "./installs.js";
+  installWithChannelFallback,
+  installWithSourceFallback,
+  NpmChannelResolutionError,
+  resolvePluginInstallSources,
+  resolveClawHubInstallSpecsForUpdateChannel,
+  resolveNpmInstallSpecsForUpdateChannel,
+} from "./install-channel-specs.js";
+import {
+  copyPluginInstallTransactionRequest,
+  retainPluginInstallTransaction,
+  withPluginInstallTransactions,
+} from "./install-transaction.js";
+import type { installPluginFromNpmSpec } from "./install.js";
+import { buildNpmResolutionInstallFields, recordPluginInstall } from "./installs.js";
+import { ManagedPluginLifecycleError } from "./management-lifecycle-error.js";
+import { withPluginLifecycleLease } from "./plugin-lifecycle-lease.js";
+import { listStaleLocalBundledPluginInstallRecords } from "./stale-local-bundled-plugin-install-records.js";
 import { formatClawHubInstallFailure, formatNpmInstallFailure } from "./update-attempt.js";
 import {
   buildLoadPathHelpers,
   isBridgeBundledPathRecord,
   isExternalizedBundledPluginEnabled,
   migratePluginConfigId,
-  pathsEqual,
+  userPathsEqual,
   removeBridgeBundledLoadPaths,
   resolveBridgeInstallRecord,
-  shouldFallbackClawHubBridgeToNpm,
 } from "./update-config.js";
 import {
-  isBridgeAlreadyInstalledFromPreferredSource,
-  isBridgeInstalledFromFallbackSource,
+  isBridgeRegistryInstall,
   isTrustedSourceLinkedOfficialBridgeNpmInstall,
   resolveNpmSpecPackageName,
   type PluginUpdateLogger,
+  type PluginUpdateOutcome,
 } from "./update-source.js";
 
 type PluginChannelSyncSummary = {
@@ -42,10 +61,10 @@ type PluginChannelSyncSummary = {
   switchedToClawHub: string[];
   switchedToNpm: string[];
   warnings: string[];
-  errors: string[];
+  errors: Pick<PluginUpdateOutcome, "pluginId" | "message" | "code">[];
 };
 
-type PluginChannelSyncResult = {
+export type PluginChannelSyncResult = {
   config: OpenClawConfig;
   changed: boolean;
   summary: PluginChannelSyncSummary;
@@ -55,15 +74,28 @@ export async function syncPluginsForUpdateChannel(params: {
   config: OpenClawConfig;
   channel: UpdateChannel;
   coreVersion?: string;
+  timeoutMs?: number;
+  workTimeoutMs?: number | null;
+  skipIds?: ReadonlySet<string>;
   workspaceDir?: string;
   env?: NodeJS.ProcessEnv;
   logger?: PluginUpdateLogger;
   externalizedBundledPluginBridges?: readonly ExternalizedBundledPluginBridge[];
-  acknowledgeClawHubRisk?: boolean;
-  onClawHubRisk?: (request: ClawHubRiskAcknowledgementRequest) => boolean | Promise<boolean>;
+  onCapabilityConsent?: PluginCapabilityConsentHandler;
+  beforePersistentEffect?: () => void;
 }): Promise<PluginChannelSyncResult> {
+  return await withPluginLifecycleLease(
+    { env: params.env, assertCurrent: params.beforePersistentEffect },
+    (lease) => withPluginInstallTransactions(params, lease, syncPluginsForUpdateChannelWithLease),
+  );
+}
+
+async function syncPluginsForUpdateChannelWithLease(
+  params: Parameters<typeof syncPluginsForUpdateChannel>[0],
+): Promise<PluginChannelSyncResult> {
   const env = params.env ?? process.env;
   const logger = params.logger ?? {};
+  const consent = capturePluginCapabilityConsentHandlerErrors(params.onCapabilityConsent);
   const summary: PluginChannelSyncSummary = {
     switchedToBundled: [],
     switchedToClawHub: [],
@@ -78,40 +110,85 @@ export async function syncPluginsForUpdateChannel(params: {
 
   let next = params.config;
   const loadHelpers = buildLoadPathHelpers(next.plugins?.load?.paths ?? [], env);
+  const addBundledLoadPath = (localPath: string) => {
+    if (buildBundledPluginLoadPathAliases(localPath).length === 0) {
+      loadHelpers.addPath(localPath);
+    }
+  };
   let installs = next.plugins?.installs ?? {};
   let changed = false;
-  const clawHubRiskAcknowledgementOptions = {
-    ...(params.acknowledgeClawHubRisk ? { acknowledgeClawHubRisk: true } : {}),
-    ...(params.onClawHubRisk ? { onClawHubRisk: params.onClawHubRisk } : {}),
-  };
-
-  if (params.channel === "dev") {
-    for (const [pluginId, record] of Object.entries(installs)) {
-      const bundledInfo = bundled.get(pluginId);
-      if (!bundledInfo) {
-        continue;
-      }
-
-      loadHelpers.addPath(bundledInfo.localPath);
-
-      const alreadyBundled =
-        record.source === "path" && pathsEqual(record.sourcePath, bundledInfo.localPath, env);
-      if (alreadyBundled) {
-        continue;
-      }
-
-      next = recordPluginInstall(next, {
-        pluginId,
-        source: "path",
-        sourcePath: bundledInfo.localPath,
-        installPath: bundledInfo.localPath,
-        spec: record.spec ?? bundledInfo.npmSpec,
-        version: record.version,
-      });
-      summary.switchedToBundled.push(pluginId);
-      changed = true;
+  const retainedLinks = new Set<string>();
+  for (const [pluginId, record] of Object.entries(installs)) {
+    const bundledInfo = bundled.get(pluginId);
+    if (params.skipIds?.has(pluginId) || record.source !== "path" || !bundledInfo) {
+      continue;
     }
-  } else {
+    const linkedPath = loadHelpers.paths.find(
+      (loadPath) =>
+        !userPathsEqual(loadPath, bundledInfo.localPath, env) &&
+        (userPathsEqual(loadPath, record.sourcePath, env) ||
+          userPathsEqual(loadPath, record.installPath, env)),
+    );
+    if (!linkedPath) {
+      continue;
+    }
+    retainedLinks.add(pluginId);
+    const warning = `Retained linked plugin "${pluginId}" at ${linkedPath}; update this plugin at its source.`;
+    summary.warnings.push(warning);
+    logger.warn?.(warning);
+  }
+
+  const retired = new Set(
+    listStaleLocalBundledPluginInstallRecords({ installRecords: installs, bundled, env }).map(
+      ({ pluginId }) => pluginId,
+    ),
+  );
+  for (const [pluginId, record] of Object.entries(installs)) {
+    if (retainedLinks.has(pluginId) || params.skipIds?.has(pluginId)) {
+      retired.delete(pluginId);
+      continue;
+    }
+    const bundledInfo = bundled.get(pluginId);
+    if (params.channel !== "dev" || !bundledInfo) {
+      continue;
+    }
+    if (buildBundledPluginLoadPathAliases(bundledInfo.localPath).length > 0) {
+      retired.add(pluginId);
+      summary.switchedToBundled.push(pluginId);
+      continue;
+    }
+    if (retired.has(pluginId)) {
+      continue;
+    }
+    addBundledLoadPath(bundledInfo.localPath);
+    const alreadyBundled =
+      record.source === "path" && userPathsEqual(record.sourcePath, bundledInfo.localPath, env);
+    if (alreadyBundled) {
+      continue;
+    }
+    next = recordPluginInstall(next, {
+      pluginId,
+      source: "path",
+      sourcePath: bundledInfo.localPath,
+      installPath: bundledInfo.localPath,
+      ...(bundledInfo.contextEngineIds
+        ? { contextEngineIdsByPlugin: { [pluginId]: [...bundledInfo.contextEngineIds] } }
+        : {}),
+      spec: record.spec ?? bundledInfo.npmSpec,
+      version: record.version,
+    });
+    summary.switchedToBundled.push(pluginId);
+    changed = true;
+  }
+  installs = next.plugins?.installs ?? installs;
+  if (retired.size > 0) {
+    installs = Object.fromEntries(
+      Object.entries(installs).filter(([pluginId]) => !retired.has(pluginId)),
+    );
+    next = { ...next, plugins: { ...next.plugins, installs } };
+    changed = true;
+  }
+  if (params.channel !== "dev") {
     const bridges = params.externalizedBundledPluginBridges ?? [];
     for (const bridge of bridges) {
       const targetPluginId = getExternalizedBundledPluginTargetId(bridge);
@@ -121,16 +198,13 @@ export async function syncPluginsForUpdateChannel(params: {
       }
       const existing = resolveBridgeInstallRecord({ installs, bridge });
       if (
-        !existing &&
-        !isExternalizedBundledPluginEnabled({
-          config: next,
-          bridge,
-        })
+        params.skipIds?.has(bridge.bundledPluginId) ||
+        params.skipIds?.has(targetPluginId) ||
+        (existing && params.skipIds?.has(existing.pluginId))
       ) {
         continue;
       }
       if (
-        existing &&
         !isExternalizedBundledPluginEnabled({
           config: next,
           bridge,
@@ -139,13 +213,7 @@ export async function syncPluginsForUpdateChannel(params: {
         continue;
       }
 
-      if (
-        existing &&
-        isBridgeAlreadyInstalledFromPreferredSource({
-          bridge,
-          record: existing.record,
-        })
-      ) {
+      if (existing && isBridgeRegistryInstall(bridge, existing.record)) {
         if (existing.pluginId !== targetPluginId) {
           next = migratePluginConfigId(next, existing.pluginId, targetPluginId);
           installs = next.plugins?.installs ?? {};
@@ -154,87 +222,154 @@ export async function syncPluginsForUpdateChannel(params: {
         removeBridgeBundledLoadPaths({ bridge, loadPaths: loadHelpers, env });
         continue;
       }
-
-      if (
-        existing &&
-        !isBridgeBundledPathRecord({
-          bridge,
-          record: existing.record,
-          env,
-        }) &&
-        !isBridgeInstalledFromFallbackSource({
-          bridge,
-          record: existing.record,
-        })
-      ) {
+      if (existing && !isBridgeBundledPathRecord({ bridge, record: existing.record, env })) {
         continue;
       }
 
-      const preferredSource = getExternalizedBundledPluginPreferredSource(bridge);
       const npmSpec = getExternalizedBundledPluginNpmSpec(bridge);
       const clawhubSpec = getExternalizedBundledPluginClawHubSpec(bridge);
       const trustedSourceLinkedOfficialInstall = isTrustedSourceLinkedOfficialBridgeNpmInstall({
         targetPluginId,
         npmSpec,
       });
-      const channelNpmSpecs =
-        npmSpec && trustedSourceLinkedOfficialInstall
-          ? resolveNpmInstallSpecsForUpdateChannel({
-              spec: npmSpec,
-              updateChannel: params.channel,
-              officialPackageName: resolveNpmSpecPackageName(npmSpec),
-              coreVersion: params.coreVersion,
-            })
-          : null;
+      let channelNpmSpecs: Awaited<
+        ReturnType<typeof resolveNpmInstallSpecsForUpdateChannel>
+      > | null;
+      try {
+        channelNpmSpecs =
+          npmSpec && trustedSourceLinkedOfficialInstall
+            ? await resolveNpmInstallSpecsForUpdateChannel({
+                spec: npmSpec,
+                timeoutMs: params.timeoutMs,
+                updateChannel: params.channel,
+                officialPackageName: resolveNpmSpecPackageName(npmSpec),
+                coreVersion: params.coreVersion,
+              })
+            : null;
+      } catch (error) {
+        if (!(error instanceof NpmChannelResolutionError)) {
+          throw error;
+        }
+        summary.errors.push({ pluginId: targetPluginId, message: error.message, code: error.code });
+        logger.warn?.(error.message);
+        continue;
+      }
       const effectiveNpmSpec = channelNpmSpecs?.installSpec ?? npmSpec;
-      let installSource = preferredSource;
-      let installSpec = preferredSource === "clawhub" ? clawhubSpec : effectiveNpmSpec;
-      let result:
-        | Awaited<ReturnType<typeof installPluginFromNpmSpec>>
-        | Awaited<ReturnType<typeof installPluginFromClawHub>>;
-
-      if (!installSpec) {
-        const message = `Failed to update ${targetPluginId}: missing ${preferredSource} install spec for externalized bundled plugin.`;
-        summary.errors.push(message);
+      const sources = resolvePluginInstallSources({
+        npmSpec: effectiveNpmSpec,
+        clawhubSpec,
+      });
+      if (sources.length === 0) {
+        const message = `Failed to update ${targetPluginId}: no declared remote source.`;
+        summary.errors.push({ pluginId: targetPluginId, message });
         logger.error?.(message);
         continue;
       }
 
-      if (preferredSource === "clawhub") {
-        result = await installPluginFromClawHub({
-          spec: clawhubSpec,
-          config: params.config,
-          ...(bridge.clawhubUrl ? { baseUrl: bridge.clawhubUrl } : {}),
-          mode: "update",
-          expectedPluginId: targetPluginId,
-          ...clawHubRiskAcknowledgementOptions,
-          logger,
+      const install = async (source: "npm" | "clawhub", spec: string) => {
+        const expectedIntegrity =
+          source === "npm" && spec === npmSpec ? bridge.expectedIntegrity?.trim() : undefined;
+        const capabilityConsent = await prepareManagedPluginArtifactConsentHandler({
+          config: next,
+          env,
+          source,
+          spec,
+          previousRecords: installs,
+          expectedIntegrity,
+          onCapabilityConsent: consent.onCapabilityConsent,
+          beforePersistentEffect: params.beforePersistentEffect,
         });
-        if (!result.ok && npmSpec && shouldFallbackClawHubBridgeToNpm({ result, npmSpec })) {
-          const warning = `ClawHub ${clawhubSpec} unavailable for ${targetPluginId}; falling back to npm ${effectiveNpmSpec}.`;
+        const options = copyPluginInstallTransactionRequest(params, {
+          spec,
+          config: next,
+          mode: "update" as const,
+          timeoutMs: params.timeoutMs,
+          workTimeoutMs: params.workTimeoutMs,
+          expectedPluginId: targetPluginId,
+          logger,
+          onPluginArtifactAccept: capabilityConsent.onPluginArtifactAccept,
+          onBeforePluginArtifactCommit: capabilityConsent.onBeforePluginArtifactCommit,
+        });
+        let result:
+          | Awaited<ReturnType<typeof installPluginFromNpmSpec>>
+          | Awaited<ReturnType<typeof installPluginFromClawHub>>;
+        try {
+          if (source === "clawhub") {
+            const { installPluginFromClawHub } = await import("./clawhub.js");
+            result = await installPluginFromClawHub({
+              ...options,
+              baseUrl: bridge.clawhubUrl,
+              env,
+            });
+          } else {
+            const { installPluginFromNpmSpec } = await import("./install.js");
+            result = await installPluginFromNpmSpec({
+              ...options,
+              expectedIntegrity,
+              trustedSourceLinkedOfficialInstall,
+              npmMetadata: channelNpmSpecs?.npmResolution
+                ? { spec: channelNpmSpecs.installSpec, metadata: channelNpmSpecs.npmResolution }
+                : undefined,
+            });
+          }
+          retainPluginInstallTransaction(params, result);
+        } catch (error) {
+          params.beforePersistentEffect?.();
+          consent.rethrowCallbackError();
+          if (!(error instanceof ManagedPluginLifecycleError)) {
+            throw error;
+          }
+          return {
+            result: {
+              ok: false as const,
+              error: error.message,
+              code: error.capabilityConsent ? PLUGIN_CAPABILITY_CONSENT_REQUIRED : undefined,
+            },
+            capabilityConsent,
+            installSpec: spec,
+          };
+        }
+        consent.rethrowCallbackError();
+        params.beforePersistentEffect?.();
+        return { result, capabilityConsent, installSpec: spec };
+      };
+      let channelClawHubSpecs:
+        | Awaited<ReturnType<typeof resolveClawHubInstallSpecsForUpdateChannel>>
+        | undefined;
+      const {
+        attempt: { result, capabilityConsent, installSpec },
+        source: installedSource,
+      } = await installWithSourceFallback({
+        sources,
+        install: async (source) => {
+          if (source.source === "npm") {
+            return await install("npm", source.spec);
+          }
+          channelClawHubSpecs = await resolveClawHubInstallSpecsForUpdateChannel({
+            spec: source.spec,
+            updateChannel: params.channel,
+            baseUrl: bridge.clawhubUrl,
+            timeoutMs: params.timeoutMs,
+            officialPackageName: trustedSourceLinkedOfficialInstall
+              ? parseClawHubPluginSpec(source.spec)?.name
+              : undefined,
+            coreVersion: params.coreVersion,
+          });
+          return await installWithChannelFallback({
+            installSpec: channelClawHubSpecs.installSpec,
+            fallbackSpec: channelClawHubSpecs.fallbackSpec,
+            install: (spec) => install("clawhub", spec),
+            isRetryable: (attempt) =>
+              !attempt.result.ok && isUnavailableClawHubTarget(attempt.result),
+          });
+        },
+        result: (attempt) => attempt.result,
+        onFallback: (warning) => {
           summary.warnings.push(warning);
           logger.warn?.(warning);
-          installSource = "npm";
-          installSpec = effectiveNpmSpec;
-          result = await installPluginFromNpmSpec({
-            spec: effectiveNpmSpec,
-            config: params.config,
-            mode: "update",
-            expectedPluginId: targetPluginId,
-            trustedSourceLinkedOfficialInstall,
-            logger,
-          });
-        }
-      } else {
-        result = await installPluginFromNpmSpec({
-          spec: effectiveNpmSpec,
-          config: params.config,
-          mode: "update",
-          expectedPluginId: targetPluginId,
-          trustedSourceLinkedOfficialInstall,
-          logger,
-        });
-      }
+        },
+      });
+      const installSource = installedSource.source;
 
       if (!result.ok) {
         const clawHubTrustWarning =
@@ -247,7 +382,7 @@ export async function syncPluginsForUpdateChannel(params: {
         if (clawHubTrustWarning) {
           summary.warnings.push(clawHubTrustWarning);
         }
-        const message =
+        const failure =
           installSource === "clawhub"
             ? formatClawHubInstallFailure({
                 pluginId: targetPluginId,
@@ -261,7 +396,8 @@ export async function syncPluginsForUpdateChannel(params: {
                 phase: "update",
                 result,
               });
-        summary.errors.push(message);
+        const message = `${failure}\nBundled relocation did not install the replacement plugin payload; resolve the error above, then run "openclaw update repair".`;
+        summary.errors.push({ pluginId: targetPluginId, message, code: result.code });
         logger.error?.(message);
         continue;
       }
@@ -271,40 +407,35 @@ export async function syncPluginsForUpdateChannel(params: {
         next = migratePluginConfigId(next, existing.pluginId, resolvedPluginId);
       }
       const nextVersion = result.version ?? (await readInstalledPackageVersion(result.targetDir));
+      let record: PluginInstallRecord;
       if (installSource === "clawhub") {
         const clawhubResult = result as Extract<
           Awaited<ReturnType<typeof installPluginFromClawHub>>,
           { ok: true }
         >;
-        next = recordPluginInstall(next, {
-          pluginId: resolvedPluginId,
+        record = {
           ...buildClawHubPluginInstallRecordFields(clawhubResult.clawhub),
-          spec: installSpec,
+          spec: channelClawHubSpecs?.recordSpec ?? installSpec,
           installPath: result.targetDir,
           version: nextVersion,
-        });
+        };
       } else {
         const npmResult = result as Extract<
           Awaited<ReturnType<typeof installPluginFromNpmSpec>>,
           { ok: true }
         >;
-        next = recordPluginInstall(next, {
-          pluginId: resolvedPluginId,
+        record = {
           source: "npm",
-          spec: resolveNpmInstallRecordSpec({
-            requestedSpec:
-              params.channel === "extended-stable" && installSource === "npm"
-                ? (channelNpmSpecs?.recordSpec ?? installSpec)
-                : installSpec,
-            resolution: npmResult.npmResolution,
-            pinResolvedRegistrySpec:
-              trustedSourceLinkedOfficialInstall && params.channel !== "extended-stable",
-          }),
+          spec: channelNpmSpecs?.recordSpec ?? installSpec,
           installPath: result.targetDir,
           version: nextVersion,
           ...buildNpmResolutionInstallFields(npmResult.npmResolution),
-        });
+        };
       }
+      next = recordPluginInstall(next, {
+        pluginId: resolvedPluginId,
+        ...capabilityConsent.applyAcceptedSurface(resolvedPluginId, record),
+      });
       installs = next.plugins?.installs ?? {};
       if (existing?.record.sourcePath) {
         loadHelpers.removePath(existing.record.sourcePath);
@@ -323,7 +454,7 @@ export async function syncPluginsForUpdateChannel(params: {
 
     for (const [pluginId, record] of Object.entries(installs)) {
       const bundledInfo = bundled.get(pluginId);
-      if (!bundledInfo) {
+      if (!bundledInfo || retainedLinks.has(pluginId) || params.skipIds?.has(pluginId)) {
         continue;
       }
 
@@ -335,17 +466,11 @@ export async function syncPluginsForUpdateChannel(params: {
       if (record.source !== "path") {
         continue;
       }
-      if (!pathsEqual(record.sourcePath, bundledInfo.localPath, env)) {
+      if (!userPathsEqual(record.sourcePath, bundledInfo.localPath, env)) {
         continue;
       }
-      // Keep explicit bundled installs on release channels. Replacing them with
-      // npm installs can reintroduce duplicate-id shadowing and packaging drift.
-      loadHelpers.addPath(bundledInfo.localPath);
-      const alreadyBundled =
-        record.source === "path" &&
-        pathsEqual(record.sourcePath, bundledInfo.localPath, env) &&
-        pathsEqual(record.installPath, bundledInfo.localPath, env);
-      if (alreadyBundled) {
+      addBundledLoadPath(bundledInfo.localPath);
+      if (userPathsEqual(record.installPath, bundledInfo.localPath, env)) {
         continue;
       }
 
@@ -354,6 +479,9 @@ export async function syncPluginsForUpdateChannel(params: {
         source: "path",
         sourcePath: bundledInfo.localPath,
         installPath: bundledInfo.localPath,
+        ...(bundledInfo.contextEngineIds
+          ? { contextEngineIdsByPlugin: { [pluginId]: [...bundledInfo.contextEngineIds] } }
+          : {}),
         spec: record.spec ?? bundledInfo.npmSpec,
         version: record.version,
       });

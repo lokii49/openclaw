@@ -1,6 +1,10 @@
-// Line type declarations define plugin contracts.
 import type { BaseProbeResult } from "openclaw/plugin-sdk/channel-contract";
 import type { MessageReceipt } from "openclaw/plugin-sdk/channel-outbound";
+import type { MediaKind } from "openclaw/plugin-sdk/media-runtime";
+import type { Static } from "typebox";
+import type { z } from "zod";
+import type { LineAccountConfigSchema, LineConfigSchema } from "./config-schema.js";
+import type { lineChannelDataSchema } from "./rich-message-schema.js";
 
 export type LineTokenSource = "config" | "env" | "file" | "none";
 export type LineCredentialStatus = "available" | "configured_unavailable" | "missing";
@@ -9,46 +13,8 @@ export type LineCredentialUnavailableDiagnostic = Extract<
   { status: "configured_unavailable" }
 >["diagnostic"];
 
-interface LineThreadBindingsConfig {
-  enabled?: boolean;
-  idleHours?: number;
-  maxAgeHours?: number;
-  spawnSessions?: boolean;
-  defaultSpawnContext?: "isolated" | "fork";
-}
-
-interface LineAccountBaseConfig {
-  enabled?: boolean;
-  channelAccessToken?: string;
-  channelSecret?: string;
-  tokenFile?: string;
-  secretFile?: string;
-  name?: string;
-  allowFrom?: Array<string | number>;
-  groupAllowFrom?: Array<string | number>;
-  dmPolicy?: "open" | "allowlist" | "pairing" | "disabled";
-  groupPolicy?: "open" | "allowlist" | "disabled";
-  responsePrefix?: string;
-  mediaMaxMb?: number;
-  webhookPath?: string;
-  threadBindings?: LineThreadBindingsConfig;
-  groups?: Record<string, LineGroupConfig>;
-}
-
-export interface LineConfig extends LineAccountBaseConfig {
-  accounts?: Record<string, LineAccountConfig>;
-  defaultAccount?: string;
-}
-
-export interface LineAccountConfig extends LineAccountBaseConfig {}
-
-export interface LineGroupConfig {
-  enabled?: boolean;
-  allowFrom?: Array<string | number>;
-  requireMention?: boolean;
-  systemPrompt?: string;
-  skills?: string[];
-}
+export type LineConfig = z.input<typeof LineConfigSchema>;
+export type LineAccountConfig = z.input<typeof LineAccountConfigSchema>;
 
 export interface ResolvedLineAccount {
   accountId: string;
@@ -70,18 +36,34 @@ export interface LineSendResult {
   receipt: MessageReceipt;
 }
 
+export type LineProbeWebhookState = { status: "active" | "disabled" | "unset" };
+
+export type LineMessageQuota =
+  | { kind: "unlimited" }
+  | { kind: "limited"; limit: number; used: number };
+
 export type LineProbeResult = BaseProbeResult<string> & {
+  elapsedMs?: number;
   bot?: {
     displayName?: string;
     userId?: string;
     basicId?: string;
     pictureUrl?: string;
   };
+  webhook?: LineProbeWebhookState;
+  quota?: LineMessageQuota;
 };
 
-type LineFlexMessagePayload = {
-  altText: string;
-  contents: unknown;
+export type LineQuickReplyItem = {
+  label: string;
+  action: { type: "command"; command: string } | { type: "callback"; value: string };
+};
+
+export type LineTemplateActionPayload = {
+  type: "message" | "uri" | "postback";
+  label: string;
+  data?: string;
+  uri?: string;
 };
 
 export type LineTemplateMessagePayload =
@@ -98,12 +80,7 @@ export type LineTemplateMessagePayload =
       type: "buttons";
       title?: string;
       text: string;
-      actions: Array<{
-        type: "message" | "uri" | "postback";
-        label: string;
-        data?: string;
-        uri?: string;
-      }>;
+      actions: LineTemplateActionPayload[];
       thumbnailImageUrl?: string;
       altText?: string;
     }
@@ -113,28 +90,19 @@ export type LineTemplateMessagePayload =
         title?: string;
         text: string;
         thumbnailImageUrl?: string;
-        actions: Array<{
-          type: "message" | "uri" | "postback";
-          label: string;
-          data?: string;
-          uri?: string;
-        }>;
+        actions: LineTemplateActionPayload[];
       }>;
       altText?: string;
     };
 
-export type LineChannelData = {
+export type LineChannelData = Static<typeof lineChannelDataSchema>["line"] & {
   quickReplies?: string[];
-  mediaKind?: "image" | "video" | "audio";
-  previewImageUrl?: string;
-  durationMs?: number;
-  trackingId?: string;
-  location?: {
-    title: string;
-    address: string;
-    latitude: number;
-    longitude: number;
+  quickReplyItems?: LineQuickReplyItem[];
+  flexMessage?: {
+    altText: string;
+    contents: unknown;
   };
-  flexMessage?: LineFlexMessagePayload;
   templateMessage?: LineTemplateMessagePayload;
 };
+
+export type LineOutboundMediaKind = Extract<MediaKind, "image" | "video" | "audio">;

@@ -10,39 +10,37 @@ export type PluginConfigMigration = (config: OpenClawConfig) =>
   | null
   | undefined;
 
-type MigrationItemStatus = "planned" | "migrated" | "skipped" | "warning" | "conflict" | "error";
-type MigrationItemKind =
-  | "auth"
-  | "config"
-  | "secret"
-  | "memory"
-  | "skill"
-  | "workspace"
-  | "session"
-  | "file"
-  | "archive"
-  | "manual";
-type MigrationItemAction =
-  | "copy"
-  | "create"
-  | "update"
-  | "merge"
-  | "append"
-  | "archive"
-  | "skip"
-  | "manual";
+type MigrationDeferredApplyContract = {
+  retrySafe: true;
+};
 
 export type MigrationItem = {
   id: string;
-  kind: MigrationItemKind | (string & {});
-  action: MigrationItemAction | (string & {});
-  status: MigrationItemStatus;
+  kind:
+    | (
+        | "auth"
+        | "config"
+        | "secret"
+        | "memory"
+        | "skill"
+        | "workspace"
+        | "session"
+        | "file"
+        | "archive"
+        | "manual"
+      )
+    | (string & {});
+  action:
+    | ("copy" | "create" | "update" | "merge" | "append" | "archive" | "skip" | "manual")
+    | (string & {});
+  status: "planned" | "migrated" | "skipped" | "warning" | "conflict" | "error";
   source?: string;
   target?: string;
   message?: string;
   reason?: string;
   sensitive?: boolean;
-  /** Core-owned source revision bound by reviewed embedded migration flows. */
+  applyPhase?: "before-promotion" | "after-promotion";
+  deferredCompletion?: true;
   sourceRevision?: { algorithm: "sha256"; digest: string };
   details?: Record<string, unknown>;
 };
@@ -85,14 +83,18 @@ type MigrationProviderPreparation = {
   dispose?: () => void | Promise<void>;
 };
 
+export type MigrationConfigRuntime = Pick<
+  NonNullable<PluginRuntime["config"]>,
+  "current" | "mutateConfigFile"
+>;
+
 export type MigrationProviderContext = {
   config: OpenClawConfig;
   runtime?: PluginRuntime;
+  configRuntime?: MigrationConfigRuntime;
   logger: PluginLogger;
   stateDir: string;
-  /** Explicit destination agent for embedded migration surfaces such as Control UI. */
   targetAgentId?: string;
-  /** Optional item-kind scope used by embedded migration surfaces to avoid unrelated discovery. */
   itemKinds?: readonly string[];
   source?: string;
   includeSecrets?: boolean;
@@ -103,13 +105,12 @@ export type MigrationProviderContext = {
   signal?: AbortSignal;
 };
 
-/** Migration source implemented by a plugin and orchestrated by `openclaw migrate`. */
 export type MigrationProviderPlugin = {
   id: string;
   label: string;
   description?: string;
-  /** Item kinds this provider can expose without requiring a full plan. */
   supportedItemKinds?: readonly string[];
+  deferredApply?: MigrationDeferredApplyContract;
   detect?: (ctx: MigrationProviderContext) => MigrationDetection | Promise<MigrationDetection>;
   prepareApply?: (
     ctx: MigrationProviderContext,
@@ -121,11 +122,7 @@ export type MigrationProviderPlugin = {
   ) => MigrationApplyResult | Promise<MigrationApplyResult>;
 };
 
-type PluginSetupAutoEnableContext = {
+export type PluginSetupAutoEnableProbe = (ctx: {
   config: OpenClawConfig;
   env: NodeJS.ProcessEnv;
-};
-
-export type PluginSetupAutoEnableProbe = (
-  ctx: PluginSetupAutoEnableContext,
-) => string | string[] | null | undefined;
+}) => string | string[] | null | undefined;

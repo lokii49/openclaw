@@ -1,8 +1,10 @@
-// Doctor cleanup for state left by the retired experimental Workspaces plugin.
 import { lstat, realpath, rm } from "node:fs/promises";
 import path from "node:path";
+import { listAgentEntries } from "../agents/agent-scope-config.js";
 import { resolveStateDir } from "../config/paths.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { ignoreMissingPath } from "../infra/errno.js";
+import { isPathInside } from "../infra/path-guards.js";
 import { resolveUserPath } from "../utils.js";
 import type { HealthCheck, HealthRepairEffect } from "./health-checks.js";
 
@@ -13,18 +15,8 @@ function resolveRemovedWorkspacesStateDir(): string {
 }
 
 async function pathKind(target: string): Promise<"directory" | "file" | null> {
-  try {
-    const stats = await lstat(target);
-    if (stats.isDirectory()) {
-      return "directory";
-    }
-    return stats.isFile() ? "file" : null;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return null;
-    }
-    throw error;
-  }
+  const stats = await lstat(target).catch(ignoreMissingPath);
+  return stats?.isDirectory() ? "directory" : stats?.isFile() ? "file" : null;
 }
 
 async function hasRemovedWorkspacesFingerprint(target: string): Promise<boolean> {
@@ -54,22 +46,14 @@ async function canonicalPath(target: string): Promise<string> {
   }
 }
 
-function isSameOrDescendant(parent: string, candidate: string): boolean {
-  const relative = path.relative(parent, candidate);
-  return (
-    relative === "" ||
-    (!path.isAbsolute(relative) && !relative.startsWith(`..${path.sep}`) && relative !== "..")
-  );
-}
-
 async function configuredAgentWorkspaceCollisions(
   cfg: OpenClawConfig,
   target: string,
 ): Promise<string[]> {
   const configured: Array<{ label: string; workspace: string | undefined }> = [
     { label: "agents.defaults.workspace", workspace: cfg.agents?.defaults?.workspace },
-    ...(cfg.agents?.list ?? []).map((agent) => ({
-      label: `agents.list.${agent.id}.workspace`,
+    ...listAgentEntries(cfg).map((agent) => ({
+      label: `agents.entries.${agent.id}.workspace`,
       workspace: agent.workspace,
     })),
   ];
@@ -88,8 +72,8 @@ async function configuredAgentWorkspaceCollisions(
   return resolvedEntries
     .filter(
       (entry) =>
-        isSameOrDescendant(resolvedTarget, entry.resolvedWorkspace) ||
-        isSameOrDescendant(entry.resolvedWorkspace, resolvedTarget),
+        isPathInside(resolvedTarget, entry.resolvedWorkspace) ||
+        isPathInside(entry.resolvedWorkspace, resolvedTarget),
     )
     .map((entry) => entry.label);
 }
@@ -124,23 +108,18 @@ export const removedWorkspacesStateCheck: HealthCheck = {
       return [];
     }
     const collisions = await configuredAgentWorkspaceCollisions(ctx.cfg, target);
-    if (collisions.length > 0) {
-      return [
-        {
-          checkId: CHECK_ID,
-          severity: "warning",
-          message: collisionWarning(target, collisions),
-          path: target,
-        },
-      ];
-    }
     return [
       {
         checkId: CHECK_ID,
         severity: "warning",
-        message: `Retired Workspaces plugin state remains at ${target}.`,
+        message:
+          collisions.length > 0
+            ? collisionWarning(target, collisions)
+            : `Retired Workspaces plugin state remains at ${target}.`,
         path: target,
-        fixHint: "Run `openclaw doctor --fix` to remove the stale plugin state.",
+        ...(collisions.length > 0
+          ? {}
+          : { fixHint: "Run `openclaw doctor --fix` to remove the stale plugin state." }),
       },
     ];
   },

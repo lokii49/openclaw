@@ -1,17 +1,28 @@
+import CoreImage
 import OpenClawKit
 import SwiftUI
 
 enum OnboardingStep: Int, CaseIterable {
     case intro
-    case permissions
     case welcome
     case mode
     case connect
     case auth
     case success
 
-    var previous: Self? {
-        Self(rawValue: rawValue - 1)
+    /// The manual steps pushed over the Connect Gateway screen to reach this one. The system back
+    /// button and the back swipe pop them one at a time.
+    var pushedSteps: [Self] {
+        switch self {
+        case .intro, .welcome, .success:
+            []
+        case .mode:
+            [.mode]
+        case .connect:
+            [.mode, .connect]
+        case .auth:
+            [.mode, .connect, .auth]
+        }
     }
 
     /// Progress label for the manual setup flow (mode → connect → auth → success).
@@ -24,21 +35,11 @@ enum OnboardingStep: Int, CaseIterable {
     var title: LocalizedStringKey {
         switch self {
         case .intro: "Welcome"
-        case .permissions: "Permissions"
         case .welcome: "Connect Gateway"
         case .mode: "Gateway Setup"
         case .connect: "Gateway Details"
         case .auth: "Gateway Status"
         case .success: "Connected"
-        }
-    }
-
-    var canGoBack: Bool {
-        switch self {
-        case .intro, .permissions, .welcome, .success:
-            false
-        case .mode, .connect, .auth:
-            true
         }
     }
 }
@@ -75,22 +76,47 @@ enum OnboardingGatewayConnectionAttempt: Equatable {
     case trustCertificate
 }
 
-struct GatewaySetupLinkStaging {
-    private(set) var link: GatewayConnectDeepLink?
+enum OnboardingQRCodeDestination: Equatable {
+    case mainUI
+    case successScreen
+}
+
+struct OnboardingQRCodeCompletion {
+    private var targetStableID: String?
 
     mutating func stage(_ link: GatewayConnectDeepLink) {
-        self.link = link
+        self.targetStableID = GatewayConnectionController.ManualAuthOverride.manualStableID(
+            host: link.host,
+            port: link.port,
+            contextPath: link.contextPath)
     }
 
-    mutating func take() -> GatewayConnectDeepLink? {
-        defer { self.link = nil }
-        return self.link
+    mutating func cancel() {
+        self.targetStableID = nil
     }
 
-    @discardableResult
-    mutating func cancel() -> Bool {
-        guard self.link != nil else { return false }
-        self.link = nil
-        return true
+    mutating func destination(connectedStableID: String?) -> OnboardingQRCodeDestination {
+        guard let targetStableID else { return .successScreen }
+        self.targetStableID = nil
+        return GatewayStableIdentifier.matches(targetStableID, connectedStableID)
+            ? .mainUI
+            : .successScreen
+    }
+}
+
+extension OnboardingWizardView {
+    func detectQRCode(from data: Data) -> String? {
+        guard let ciImage = CIImage(data: data) else { return nil }
+        let detector = CIDetector(
+            ofType: CIDetectorTypeQRCode,
+            context: nil,
+            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
+        let features = detector?.features(in: ciImage) ?? []
+        for feature in features {
+            if let qr = feature as? CIQRCodeFeature, let message = qr.messageString {
+                return message
+            }
+        }
+        return nil
     }
 }

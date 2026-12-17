@@ -2,13 +2,8 @@ import type {
   WorkboardNotification,
   WorkboardNotificationSubscription,
 } from "@openclaw/workboard-contract";
-import type { PersistedWorkboardNotificationSubscription } from "./persistence-types.js";
-import {
-  cardRunId,
-  cardSessionKey,
-  compareNotifications,
-  notificationSequence,
-} from "./store-card-helpers.js";
+import { resolveIntegerOption } from "openclaw/plugin-sdk/number-runtime";
+import { cardRunId, cardSessionKey, compareNotifications } from "./store-card-helpers.js";
 import type {
   WorkboardNotificationEventsInput,
   WorkboardNotificationListOptions,
@@ -37,24 +32,20 @@ export class WorkboardNotificationStore extends WorkboardWorkflowStore {
   ): Promise<{ subscriptions: WorkboardNotificationSubscription[] }> {
     const boardId = normalizeBoardId(input.boardId);
     const cardId = normalizeBoundedString(input.cardId, undefined, 120, "card id");
-    const subscriptions = (await this.subscriptionStore.entries())
-      .map((entry) => entry.value)
-      .filter(
-        (entry): entry is PersistedWorkboardNotificationSubscription =>
-          entry?.version === 1 && Boolean(entry.subscription?.id),
-      )
-      .map((entry) => entry.subscription)
-      .filter((subscription) => !boardId || subscription.boardId === boardId)
+    const subscriptions = (await this.subscriptionStore.entries({ boardId, cardId }))
+      .map(({ value }) => value.subscription)
       .filter((subscription) => !cardId || subscription.cardId === cardId)
       .toSorted((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
     return { subscriptions };
   }
 
   async deleteNotificationSubscription(id: string): Promise<{ deleted: boolean }> {
-    return { deleted: await this.subscriptionStore.delete(id.trim()) };
+    return await this.enqueueMutation(async () => ({
+      deleted: await this.subscriptionStore.delete(id.trim()),
+    }));
   }
 
-  private async collectNotificationEvents(input: WorkboardNotificationEventsInput = {}): Promise<{
+  async notificationEvents(input: WorkboardNotificationEventsInput = {}): Promise<{
     subscription?: WorkboardNotificationSubscription;
     events: WorkboardNotification[];
   }> {
@@ -66,10 +57,7 @@ export class WorkboardNotificationStore extends WorkboardWorkflowStore {
     );
     const boardId = normalizeBoardId(input.boardId);
     const cardId = normalizeBoundedString(input.cardId, undefined, 120, "card id");
-    const limit =
-      typeof input.limit === "number" && Number.isFinite(input.limit)
-        ? Math.max(1, Math.min(200, Math.trunc(input.limit)))
-        : 50;
+    const limit = resolveIntegerOption(input.limit, 50, { min: 1, max: 200 });
     const subscriptionEntry = subscriptionId
       ? await this.subscriptionStore.lookup(subscriptionId)
       : undefined;
@@ -82,8 +70,14 @@ export class WorkboardNotificationStore extends WorkboardWorkflowStore {
     const effectiveSessionKey = subscription?.sessionKey;
     const effectiveRunId = subscription?.runId;
     const events: WorkboardNotification[] = [];
-    for (const card of await this.list({ boardId: effectiveBoardId })) {
-      if (effectiveCardId && card.id !== effectiveCardId) {
+    const selectedCard = effectiveCardId ? await this.get(effectiveCardId) : undefined;
+    const cards = effectiveCardId
+      ? selectedCard
+        ? [selectedCard]
+        : []
+      : await this.list({ boardId: effectiveBoardId });
+    for (const card of cards) {
+      if (card.metadata?.archivedAt || (effectiveCardId && card.id !== effectiveCardId)) {
         continue;
       }
       const stale = card.metadata?.stale;
@@ -115,20 +109,17 @@ export class WorkboardNotificationStore extends WorkboardWorkflowStore {
         if (subscription?.eventKinds?.length && !subscription.eventKinds.includes(event.kind)) {
           continue;
         }
-        const eventSequence = notificationSequence(event);
-        if (subscription?.lastEventSequence && eventSequence !== undefined) {
-          if (
-            eventSequence < subscription.lastEventSequence ||
-            (eventSequence === subscription.lastEventSequence &&
-              event.id <= (subscription.lastEventId ?? ""))
-          ) {
-            continue;
-          }
-        } else if (
-          subscription?.lastEventAt &&
-          (event.createdAt < subscription.lastEventAt ||
-            (event.createdAt === subscription.lastEventAt &&
-              event.id <= (subscription.lastEventId ?? "")))
+        if (
+          subscription?.lastEventAt !== undefined &&
+          compareNotifications(event, {
+            id: subscription.lastEventId ?? "",
+            kind: event.kind,
+            createdAt: subscription.lastEventAt,
+            ...(subscription.lastEventSequence !== undefined
+              ? { sequence: subscription.lastEventSequence }
+              : {}),
+            message: "",
+          }) <= 0
         ) {
           continue;
         }
@@ -137,13 +128,6 @@ export class WorkboardNotificationStore extends WorkboardWorkflowStore {
     }
     const sorted = events.toSorted(compareNotifications).slice(0, limit);
     return { ...(subscription ? { subscription } : {}), events: sorted };
-  }
-
-  async notificationEvents(input: WorkboardNotificationEventsInput = {}): Promise<{
-    subscription?: WorkboardNotificationSubscription;
-    events: WorkboardNotification[];
-  }> {
-    return await this.collectNotificationEvents(input);
   }
 
   async advanceNotificationEvents(input: WorkboardNotificationEventsInput = {}): Promise<{
@@ -160,12 +144,12 @@ export class WorkboardNotificationStore extends WorkboardWorkflowStore {
       throw new Error("subscriptionId is required to advance notification events.");
     }
     return await this.enqueueMutation(async () => {
-      const result = await this.collectNotificationEvents({ ...input, subscriptionId });
+      const result = await this.notificationEvents({ ...input, subscriptionId });
       if (!result.subscription || !result.events.length) {
         return result;
       }
       const last = result.events.at(-1)!;
-      const lastSequence = notificationSequence(last);
+      const lastSequence = last.sequence;
       const subscription: WorkboardNotificationSubscription = {
         ...result.subscription,
         lastEventAt: last.createdAt,

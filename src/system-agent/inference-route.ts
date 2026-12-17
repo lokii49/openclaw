@@ -1,14 +1,30 @@
-// Resolves the configured default agent route shared by OpenClaw inference calls.
 import { isDeepStrictEqual } from "node:util";
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import {
+  listAgentEntries,
+  resolveAmbientOwnerAgentId,
+  toAgentEntriesRecord,
+} from "../agents/agent-scope-config.js";
 import {
   cliBackendAcceptsAuthProfileForwarding,
   resolveCliExecutionAuthProfileId,
 } from "../agents/cli-execution-auth.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { resolveConfiguredSetupModelForAgent } from "../agents/utility-model.js";
+import { resolveAgentModelPrimaryValue } from "../config/model-input.js";
+import { copyConfigResolutionFacts } from "../config/resolution-facts.js";
+import { captureRuntimeConfigWithSource } from "../config/runtime-config-capture-state.js";
+import { createRuntimeConfigReader } from "../config/runtime-snapshot.js";
+import { projectConfigOntoRuntimeSourceSnapshot } from "../config/runtime-source-projection.js";
+import type { ModelProviderConfig } from "../config/types.models.js";
+import type { ConfigFileSnapshot, OpenClawConfig } from "../config/types.openclaw.js";
+import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
 import { normalizeAgentId } from "../routing/session-key.js";
+import { SYSTEM_AGENT_ID } from "./agent-id.js";
 
 export type SystemAgentConfiguredRoute = {
+  modelTarget?: "utility";
+  sourceConfig: OpenClawConfig;
   runConfig: OpenClawConfig;
   modelLabel: string;
   provider: string;
@@ -20,21 +36,29 @@ export type SystemAgentConfiguredRoute = {
   | { runner: "cli" }
   | {
       runner: "embedded";
-      agentHarnessRuntimeOverride: string;
+      agentHarnessRuntimeOverride?: string;
     }
 );
 
 export type SystemAgentConfiguredRouteDeps = {
-  readConfigFileSnapshot?: typeof import("../config/config.js").readConfigFileSnapshot;
+  modelTarget?: "primary" | "utility";
+  pluginMetadataPlugins?: PluginMetadataSnapshot["plugins"];
 };
+export type SystemAgentConfigSnapshot = Pick<
+  ConfigFileSnapshot,
+  "sourceConfig" | "runtimeConfig" | "config"
+>;
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
 export type DefaultInferenceRouteProjection = {
-  route: DistributiveOmit<SystemAgentConfiguredRoute, "runConfig"> | null;
-  defaultSelection: { explicitIds: string[]; fallbackId?: string };
+  route: DistributiveOmit<SystemAgentConfiguredRoute, "runConfig" | "sourceConfig"> | null;
+  defaultSelection: { explicitIds: string[] };
   auth: unknown;
-  models: unknown;
+  models: {
+    mode: NonNullable<OpenClawConfig["models"]>["mode"];
+    providers: Record<string, ModelProviderConfig>;
+  };
   defaults: unknown;
   agent?: unknown;
   executionAgent?: unknown;
@@ -44,82 +68,82 @@ export type DefaultInferenceRouteProjection = {
   tools: OpenClawConfig["tools"];
 };
 
-const SYSTEM_AGENT_EXECUTION_AGENT_ID = "openclaw";
-
 function projectSystemAgentExecutionConfig(
   config: OpenClawConfig,
   routeAgentId: string,
+  allowProspectiveAgent: boolean,
 ): OpenClawConfig {
-  const agents = config.agents?.list;
-  if (!agents) {
-    return config;
-  }
-  const routeAgent =
-    routeAgentId === SYSTEM_AGENT_EXECUTION_AGENT_ID
-      ? undefined
-      : agents.find((agent) => normalizeAgentId(agent.id) === routeAgentId);
-  const retainedAgents = agents.filter(
-    (agent) => normalizeAgentId(agent.id) !== SYSTEM_AGENT_EXECUTION_AGENT_ID,
-  );
-  const hasProjectedSettings = routeAgent?.params !== undefined || routeAgent?.tools !== undefined;
-  if (retainedAgents.length === agents.length && !hasProjectedSettings) {
-    return config;
-  }
-  return {
+  const agents = listAgentEntries(config);
+  const routeAgent = agents.find((agent) => normalizeAgentId(agent.id) === routeAgentId);
+  const retainedAgents = agents.filter((agent) => normalizeAgentId(agent.id) !== SYSTEM_AGENT_ID);
+  const projectedAgents = [
+    ...retainedAgents,
+    ...(allowProspectiveAgent && !routeAgent && routeAgentId !== SYSTEM_AGENT_ID
+      ? [{ id: routeAgentId }]
+      : []),
+    {
+      id: SYSTEM_AGENT_ID,
+      ...(routeAgent?.params !== undefined ? { params: structuredClone(routeAgent.params) } : {}),
+      ...(routeAgent?.tools !== undefined ? { tools: structuredClone(routeAgent.tools) } : {}),
+    },
+  ];
+  const projected = {
     ...config,
     agents: {
       ...config.agents,
-      list: [
-        ...retainedAgents,
-        ...(hasProjectedSettings
-          ? [
-              {
-                id: SYSTEM_AGENT_EXECUTION_AGENT_ID,
-                ...(routeAgent?.params !== undefined
-                  ? { params: structuredClone(routeAgent.params) }
-                  : {}),
-                ...(routeAgent?.tools !== undefined
-                  ? { tools: structuredClone(routeAgent.tools) }
-                  : {}),
-              },
-            ]
-          : []),
-      ],
+      entries: toAgentEntriesRecord(projectedAgents),
     },
   };
+  copyConfigResolutionFacts(config, projected);
+  return captureRuntimeConfigWithSource(projected, projectConfigOntoRuntimeSourceSnapshot(config));
 }
 
 export async function resolveSystemAgentConfiguredRouteFromConfig(
   runConfig: OpenClawConfig,
   requestedAgentId?: string,
+  deps: SystemAgentConfiguredRouteDeps = {},
+  configSnapshot?: SystemAgentConfigSnapshot,
 ): Promise<SystemAgentConfiguredRoute | null> {
-  const [agentScope, modelSelection, modelRuntimeAliases, simpleCompletion, harnessPolicy] =
-    await Promise.all([
-      import("../agents/agent-scope.js"),
-      import("../agents/model-selection.js"),
-      import("../agents/model-runtime-aliases.js"),
-      import("../agents/simple-completion-runtime.js"),
-      import("../agents/harness/policy.js"),
-    ]);
-  const modelOwnerAgentId = normalizeAgentId(
-    requestedAgentId ?? agentScope.resolveDefaultAgentId(runConfig),
-  );
-  if (!agentScope.resolveAgentEffectiveModelPrimary(runConfig, modelOwnerAgentId)) {
+  const source =
+    configSnapshot && runConfig === (configSnapshot.runtimeConfig ?? configSnapshot.config)
+      ? configSnapshot.sourceConfig
+      : runConfig;
+  const prepared = createRuntimeConfigReader(source)();
+  const preparedConfig = prepared === source ? runConfig : prepared;
+  const [modelSelection, modelRuntimeAliases, simpleCompletion, harnessPolicy] = await Promise.all([
+    import("../agents/model-selection.js"),
+    import("../agents/model-runtime-aliases.js"),
+    import("../agents/simple-completion-selection.js"),
+    import("../agents/harness/policy.js"),
+  ]);
+  const modelOwnerAgentId = resolveAmbientOwnerAgentId(runConfig, requestedAgentId);
+  const configuredSelection = resolveConfiguredSetupModelForAgent({
+    cfg: runConfig,
+    agentId: modelOwnerAgentId,
+    modelTarget: deps.modelTarget,
+  });
+  if (!configuredSelection) {
     return null;
   }
   const selection = simpleCompletion.resolveSimpleCompletionSelectionForAgent({
     cfg: runConfig,
     agentId: modelOwnerAgentId,
+    modelRef: configuredSelection.implicitPrimary ? undefined : configuredSelection.modelRef,
+    manifestPlugins: deps.pluginMetadataPlugins,
   });
   if (!selection) {
     return null;
   }
+  const metadataSnapshot = deps.pluginMetadataPlugins
+    ? { plugins: deps.pluginMetadataPlugins }
+    : undefined;
   const cliExecutionProvider = modelRuntimeAliases.resolveCliRuntimeExecutionProvider({
     provider: selection.provider,
     cfg: runConfig,
     agentId: modelOwnerAgentId,
     modelId: selection.modelId,
     ...(selection.profileId ? { authProfileId: selection.profileId } : {}),
+    ...(metadataSnapshot ? { metadataSnapshot } : {}),
   });
   const executionProvider = cliExecutionProvider ?? selection.runtimeProvider ?? selection.provider;
   const isCliRoute = modelSelection.isCliProvider(executionProvider, runConfig);
@@ -131,7 +155,7 @@ export async function resolveSystemAgentConfiguredRouteFromConfig(
       agentId: modelOwnerAgentId,
     });
   const cliAuthProfileId = allowCliAuthProfileForwarding
-    ? resolveCliExecutionAuthProfileId({
+    ? await resolveCliExecutionAuthProfileId({
         cliExecutionProvider: executionProvider,
         authProfileProvider: selection.provider,
         config: runConfig,
@@ -147,10 +171,21 @@ export async function resolveSystemAgentConfiguredRouteFromConfig(
       })
     : undefined;
   const authProfileId = allowCliAuthProfileForwarding ? cliAuthProfileId : selection.profileId;
-  const executionConfig = projectSystemAgentExecutionConfig(runConfig, modelOwnerAgentId);
+  const executionConfig = projectSystemAgentExecutionConfig(
+    preparedConfig,
+    modelOwnerAgentId,
+    deps.modelTarget === "primary",
+  );
+  const modelLabel = modelSelection.resolveConfiguredRouteModelLabel({
+    configuredRef: configuredSelection.modelRef,
+    resolved: { provider: selection.provider, model: selection.modelId },
+    ...(selection.profileId ? { profileId: selection.profileId } : {}),
+  });
   const base = {
+    ...(configuredSelection.modelTarget ? { modelTarget: configuredSelection.modelTarget } : {}),
+    sourceConfig: runConfig,
     runConfig: executionConfig,
-    modelLabel: `${selection.provider}/${selection.modelId}`,
+    modelLabel,
     provider: executionProvider,
     model: selection.modelId,
     agentDir: selection.agentDir,
@@ -160,13 +195,17 @@ export async function resolveSystemAgentConfiguredRouteFromConfig(
   if (isCliRoute) {
     return { runner: "cli", ...base };
   }
-  const runtime = harnessPolicy.resolveAgentHarnessPolicy({
+  const policy = harnessPolicy.resolveAgentHarnessPolicy({
     config: runConfig,
     agentId: modelOwnerAgentId,
     provider: selection.provider,
     modelId: selection.modelId,
-  }).runtime;
-  return { runner: "embedded", agentHarnessRuntimeOverride: runtime, ...base };
+  });
+  return {
+    runner: "embedded",
+    ...(policy.runtimeSource === "implicit" ? {} : { agentHarnessRuntimeOverride: policy.runtime }),
+    ...base,
+  };
 }
 
 function projectRelevantModelMap(params: {
@@ -193,81 +232,92 @@ function projectRelevantModelMap(params: {
   return Object.keys(relevant).length > 0 ? relevant : undefined;
 }
 
-/** Project every config input that can change the configured default-agent route. */
-export async function projectDefaultInferenceRoute(
-  config: OpenClawConfig,
-): Promise<DefaultInferenceRouteProjection> {
-  return await projectInferenceRoute(config);
-}
-
-/** Project every config input that can change one configured agent route. */
 export async function projectInferenceRoute(
   config: OpenClawConfig,
   requestedAgentId?: string,
+  deps: SystemAgentConfiguredRouteDeps = {},
+  sourceConfig: OpenClawConfig = config,
 ): Promise<DefaultInferenceRouteProjection> {
-  const [{ resolveDefaultAgentId }, { resolveProviderIdForAuth }] = await Promise.all([
-    import("../agents/agent-scope.js"),
-    import("../agents/provider-auth-aliases.js"),
-  ]);
-  const defaultAgentId = resolveDefaultAgentId(config);
-  const routeAgentId = normalizeAgentId(requestedAgentId ?? defaultAgentId);
-  const route = await resolveSystemAgentConfiguredRouteFromConfig(config, routeAgentId);
-  const list = config.agents?.list ?? [];
+  const { resolveProviderIdForAuth } = await import("../agents/provider-auth-aliases.js");
+  const routeAgentId = resolveAmbientOwnerAgentId(config, requestedAgentId);
+  const route = await resolveSystemAgentConfiguredRouteFromConfig(config, routeAgentId, deps);
+  const list = listAgentEntries(config);
   const agent = list.find((entry) => normalizeAgentId(entry.id) === routeAgentId);
-  const executionAgent = route?.runConfig.agents?.list?.find(
-    (entry) => normalizeAgentId(entry.id) === SYSTEM_AGENT_EXECUTION_AGENT_ID,
+  const executionAgent = listAgentEntries(route?.runConfig ?? {}).find(
+    (entry) => normalizeAgentId(entry.id) === SYSTEM_AGENT_ID,
   );
   const defaults = config.agents?.defaults;
   const logicalProvider = normalizeProviderId(route?.modelLabel.split("/", 1)[0] ?? "");
   const providerIds = new Set(
     [logicalProvider, normalizeProviderId(route?.provider ?? "")].filter(Boolean),
   );
+  const metadataSnapshot = deps.pluginMetadataPlugins
+    ? { plugins: deps.pluginMetadataPlugins }
+    : undefined;
+  const authAliasParams = {
+    config,
+    ...(metadataSnapshot ? { metadataSnapshot } : {}),
+  };
   const authProviderIds = new Set(
-    [...providerIds].map((provider) => resolveProviderIdForAuth(provider, { config })),
+    [...providerIds].map((provider) => resolveProviderIdForAuth(provider, authAliasParams)),
   );
   const authProfiles = Object.fromEntries(
     Object.entries(config.auth?.profiles ?? {}).filter(([, profile]) =>
-      authProviderIds.has(resolveProviderIdForAuth(profile.provider, { config })),
+      authProviderIds.has(
+        resolveProviderIdForAuth(profile.provider, { ...authAliasParams, storedCredential: true }),
+      ),
     ),
   );
   const authOrder = Object.fromEntries(
     Object.entries(config.auth?.order ?? {}).filter(([provider]) =>
-      authProviderIds.has(resolveProviderIdForAuth(provider, { config })),
+      authProviderIds.has(resolveProviderIdForAuth(provider, authAliasParams)),
     ),
   );
   const modelProviders = Object.fromEntries(
     Object.entries(config.models?.providers ?? {})
       .filter(([provider]) => providerIds.has(normalizeProviderId(provider)))
-      // Provider model arrays are replaced as a unit by config patches. Keep
-      // the whole active provider so concurrent catalog additions cannot be
-      // silently erased, including hierarchical model ids.
-      .map(([provider, providerConfig]) => [provider, structuredClone(providerConfig)]),
+      .map(([provider, providerConfig]) => [provider, structuredClone(providerConfig)] as const),
   );
   const rawModel =
-    typeof agent?.model === "string"
-      ? agent.model
-      : agent?.model?.primary ||
-        (typeof defaults?.model === "string" ? defaults.model : defaults?.model?.primary);
+    route?.modelTarget === "utility"
+      ? (resolveAgentModelPrimaryValue(agent?.utilityModel) ??
+        resolveAgentModelPrimaryValue(defaults?.utilityModel))
+      : typeof agent?.model === "string"
+        ? agent.model
+        : agent?.model?.primary ||
+          (typeof defaults?.model === "string" ? defaults.model : defaults?.model?.primary);
+  const agentRouteOverrides = agent
+    ? {
+        model: structuredClone(agent.model),
+        ...(route?.modelTarget === "utility"
+          ? { utilityModel: structuredClone(agent.utilityModel) }
+          : {}),
+        params: structuredClone(agent.params),
+        tools: structuredClone(agent.tools),
+        models: projectRelevantModelMap({
+          models: agent.models,
+          providerIds,
+          modelId: route?.model,
+          rawModel,
+        }),
+      }
+    : undefined;
+  const hasAgentRouteOverrides =
+    agentRouteOverrides !== undefined &&
+    Object.values(agentRouteOverrides).some((value) => value !== undefined);
   let projectedRoute: DefaultInferenceRouteProjection["route"] = null;
   if (route) {
-    const { runConfig: _runConfig, ...routeWithoutConfig } = route;
+    const { runConfig: _runConfig, sourceConfig: _sourceConfig, ...routeWithoutConfig } = route;
     projectedRoute = routeWithoutConfig;
   }
-  const explicitDefaultIds = requestedAgentId
-    ? [routeAgentId]
-    : list.filter((entry) => entry.default).map((entry) => normalizeAgentId(entry.id));
   return {
     route: projectedRoute,
     defaultSelection: {
-      explicitIds: explicitDefaultIds,
-      ...(!requestedAgentId && explicitDefaultIds.length === 0 && list[0]?.id
-        ? { fallbackId: normalizeAgentId(list[0].id) }
-        : {}),
+      explicitIds: [routeAgentId],
     },
     auth: {
       profiles: authProfiles,
       order: authOrder,
-      cooldowns: structuredClone(config.auth?.cooldowns),
     },
     models: {
       mode: config.models?.mode,
@@ -275,6 +325,9 @@ export async function projectInferenceRoute(
     },
     defaults: {
       model: structuredClone(defaults?.model),
+      ...(route?.modelTarget === "utility"
+        ? { utilityModel: structuredClone(defaults?.utilityModel) }
+        : {}),
       params: structuredClone(defaults?.params),
       models: projectRelevantModelMap({
         models: defaults?.models,
@@ -282,35 +335,19 @@ export async function projectInferenceRoute(
         modelId: route?.model,
         rawModel,
       }),
-      agentRuntime: structuredClone(defaults?.agentRuntime),
-      cliBackends: Object.fromEntries(
-        Object.entries(defaults?.cliBackends ?? {}).filter(([provider]) =>
-          providerIds.has(normalizeProviderId(provider)),
-        ),
-      ),
     },
-    ...(agent
+    ...(agent && hasAgentRouteOverrides
       ? {
           agent: {
             id: normalizeAgentId(agent.id),
-            agentDir: agent.agentDir,
-            model: structuredClone(agent.model),
-            params: structuredClone(agent.params),
-            tools: structuredClone(agent.tools),
-            models: projectRelevantModelMap({
-              models: agent.models,
-              providerIds,
-              modelId: route?.model,
-              rawModel,
-            }),
-            agentRuntime: structuredClone(agent.agentRuntime),
+            ...agentRouteOverrides,
           },
         }
       : {}),
     ...(executionAgent
       ? {
           executionAgent: {
-            id: SYSTEM_AGENT_EXECUTION_AGENT_ID,
+            id: SYSTEM_AGENT_ID,
             params: structuredClone(executionAgent.params),
             tools: structuredClone(executionAgent.tools),
           },
@@ -318,14 +355,44 @@ export async function projectInferenceRoute(
       : {}),
     env: structuredClone(config.env),
     secrets: structuredClone(config.secrets),
-    plugins: structuredClone(config.plugins),
+    plugins: structuredClone(sourceConfig.plugins),
     tools: structuredClone(config.tools),
   };
 }
 
-export function sameDefaultInferenceRoute(
+function withoutAgentIdentity(projection: DefaultInferenceRouteProjection): unknown {
+  const agent = isRecord(projection.agent)
+    ? { ...projection.agent, id: "<agent>" }
+    : projection.agent;
+  return {
+    ...projection,
+    route: projection.route
+      ? { ...projection.route, agentId: "<agent>", agentDir: "<agent-dir>" }
+      : null,
+    defaultSelection: { explicitIds: [] },
+    ...(agent ? { agent } : {}),
+  };
+}
+
+export function sameSetupInferenceRoute(
   left: DefaultInferenceRouteProjection,
   right: DefaultInferenceRouteProjection,
+  ignoreAgentIdentity: boolean,
 ): boolean {
-  return isDeepStrictEqual(left, right);
+  return ignoreAgentIdentity
+    ? isDeepStrictEqual(withoutAgentIdentity(left), withoutAgentIdentity(right))
+    : isDeepStrictEqual(left, right);
+}
+
+export function sameSetupConfiguredRoute(
+  left: DefaultInferenceRouteProjection["route"],
+  right: DefaultInferenceRouteProjection["route"],
+  ignoreAgentIdentity: boolean,
+): boolean {
+  if (!ignoreAgentIdentity) {
+    return isDeepStrictEqual(left, right);
+  }
+  const normalize = (route: DefaultInferenceRouteProjection["route"]) =>
+    route ? { ...route, agentId: "<agent>", agentDir: "<agent-dir>" } : null;
+  return isDeepStrictEqual(normalize(left), normalize(right));
 }

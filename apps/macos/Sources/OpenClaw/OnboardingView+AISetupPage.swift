@@ -1,87 +1,101 @@
 import SwiftUI
 
+struct GatewayAuthenticationReturnDecision: Equatable {
+    let connectionPage: Int
+    let authIssue: RemoteGatewayAuthIssue
+    let probeState: RemoteOnboardingProbeState
+    let showRemoteChoices: Bool
+}
+
 extension OnboardingView {
-    /// Structured AI setup: detect what's already on this machine, test the
-    /// best option live, fall through automatically, offer an API-key form
-    /// when nothing works. OpenClaw becomes available only after inference
-    /// has completed a live round-trip.
+    /// Detect available AI access, then wait for the user to select a connection.
+    /// OpenClaw becomes available after that choice completes a live round-trip.
     func aiSetupPage(contentHeight: CGFloat) -> some View {
         VStack(spacing: 12) {
-            Text("Connect your AI")
-                .font(.largeTitle.weight(.semibold))
-            Text(self.aiSetupSubtitle)
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 540)
-                .fixedSize(horizontal: false, vertical: true)
-
-            ScrollView {
-                OnboardingAISetupView(
-                    model: self.aiSetup,
-                    systemAgentChat: self.systemAgentState.chat,
-                    showSystemAgentChat: self.$systemAgentState.isPresented,
-                    retryConfiguredGatewayProbe: { self.retryConfiguredGatewayProbe() })
-                    .padding(.vertical, 4)
-                    .padding(.trailing, 12)
+            Group {
+                if self.aiSetup.configuredGatewayAuthIssue != nil {
+                    Text("Authenticate with your Gateway")
+                } else {
+                    Text("Connect your AI")
+                }
             }
-            .scrollIndicators(.automatic)
+            .font(.largeTitle.weight(.semibold))
+            .padding(.bottom, 8)
+            if let subtitle = self.aiSetupSubtitle {
+                Text(subtitle)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 540)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            OnboardingAISetupView(
+                model: self.aiSetup,
+                returnToGatewayAuthentication: { self.returnToGatewayAuthentication() },
+                retryConfiguredGatewayProbe: { self.retryConfiguredGatewayProbe(intent: $0) })
         }
-        .padding(.horizontal, 28)
-        .padding(.top, 48)
+        .padding(.horizontal, 64)
+        .padding(.top, 24)
         .frame(width: self.pageWidth, height: contentHeight, alignment: .top)
     }
 
-    private var aiSetupSubtitle: String {
-        if aiSetup.connected {
-            return "All good — your assistant has a working AI connection."
+    /// The provider list speaks for itself; only a remote Gateway needs a word about where AI is set up.
+    private var aiSetupSubtitle: String? {
+        if self.aiSetup.configuredGatewayAuthIssue != nil {
+            return "Finish the remote Gateway connection before continuing."
         }
-        return "OpenClaw needs an AI account to think. " +
-            "It reuses what you already have — nothing new to sign up for if " +
-            "Claude Code, Codex, or an API key is on this Mac."
+        if state.connectionMode == .remote {
+            return "AI access is configured on the remote Gateway. OpenClaw will use that existing setup."
+        }
+        return nil
     }
 
     func maybeStartAISetup(for pageIndex: Int) {
         guard pageIndex == aiPageIndex else { return }
-        // Local mode reaches this page only after the CLI/gateway install page,
-        // so the gateway is up before the first RPC.
-        guard state.connectionMode != .local || cliInstalled else { return }
+        // Only app-managed local installs need CLI activation; external attachments
+        // proceed through the existing route-bound Gateway probe.
+        guard !requiresLocalCLI || cliInstalled else { return }
         self.prepareSystemAgentHandoff()
         // A selected/reconnected Gateway may already have a configured default
         // agent. Check that route before setup tries to author inference.
-        probeConfiguredGatewayForDashboard(startAISetupWhenMissing: true)
+        probeConfiguredGatewayForDashboard(intent: .startSetup)
     }
 
     func prepareSystemAgentHandoff() {
-        systemAgentState.chat.onAgentHandoff = { [self] agentDraft in
-            self.finish(agentDraft: agentDraft)
-        }
         aiSetup.onPendingActivationDeadline = { [self] deadline, routeIdentity in
             let currentRouteIdentity = self.aiSetupRouteIdentityProvider()
             guard currentRouteIdentity == routeIdentity else { return }
             self.configuredGatewayProbe.schedulePendingActivationRecheck(deadline: deadline) {
-                self.probeConfiguredGatewayForDashboard(startAISetupWhenMissing: true)
+                guard self.aiSetupRouteIdentityProvider() == routeIdentity else { return }
+                self.probeConfiguredGatewayForDashboard(intent: .resumePending)
             }
         }
         if aiSetup.onConnected == nil {
             aiSetup.onConnected = { [self] in
                 // Activation already persisted the resume marker before its RPC.
                 self.configuredGatewayProbe.cancelPendingActivationRecheck()
-                self.systemAgentState.presentAndStart()
+                self.advanceAfterInference()
             }
         }
     }
 
     @discardableResult
-    func resumePendingSystemAgent(modelRef: String) -> Task<Void, Never> {
+    func resumePendingSystemAgent(
+        modelRef: String,
+        modelTarget: OnboardingAISetupModel.ModelTarget? = nil,
+        intent: OnboardingAISetupModel.SetupIntent = .resumePending) -> Task<Void, Never>
+    {
         self.prepareSystemAgentHandoff()
         let expectedRouteIdentity = self.aiSetupRouteIdentityProvider()
-        aiSetup.resumeConfiguredInference(modelRef: modelRef)
-        if let page = pageOrder.firstIndex(of: aiPageIndex) {
-            currentPage = page
-        }
+        aiSetup.resumeConfiguredInference(modelRef: modelRef, modelTarget: modelTarget)
+        self.selectAISetupPage()
         return Task {
             let outcome = await self.aiSetup.verifyPendingConfiguredInference()
+            if case let .freshSetupAllowed(context) = outcome {
+                if intent != .inspectOnly { self.aiSetup.resumeSetup(ifCurrent: context, intent: intent) }
+                return
+            }
             // The outcome belongs to the exact attempt and route captured by
             // verification. Never infer success from newer mutable UI state.
             let currentRouteIdentity = self.aiSetupRouteIdentityProvider()
@@ -91,37 +105,70 @@ extension OnboardingView {
                   !Task.isCancelled
             else { return }
             self.configuredGatewayProbe.cancelPendingActivationRecheck()
-            // `onConnected` already owns presentation. Await that exact start
-            // task without starting a replacement route's chat after suspension.
-            await self.systemAgentState.waitForStartIfNeeded()
+            self.advanceAfterInference()
         }
     }
 
     func waitForPendingInferenceSetup() {
         self.prepareSystemAgentHandoff()
-        if let page = pageOrder.firstIndex(of: aiPageIndex) {
-            currentPage = page
-        }
+        self.selectAISetupPage()
         aiSetup.waitForPendingActivationDeadline()
     }
 
     @discardableResult
-    func retryConfiguredGatewayProbe() -> Task<Void, Never>? {
+    func retryConfiguredGatewayProbe(intent: OnboardingAISetupModel.SetupIntent = .startSetup) -> Task<Void, Never>? {
+        // The action carries intent; expiry or a changed view state must never
+        // turn Check again into a new activation. Timer/reconnect callers own auto-resume.
         aiSetup.beginConfiguredGatewayProbeRetry()
         // The retry button itself proves the onboarding view is visible even
         // before SwiftUI commits an @State visibility write.
         return probeConfiguredGatewayForDashboard(
-            startAISetupWhenMissing: true,
+            intent: intent,
             knownVisible: true,
             knownAISetupPage: true)
     }
 
+    func returnToGatewayAuthentication() {
+        guard let decision = Self.gatewayAuthenticationReturnDecision(
+            connectionMode: state.connectionMode,
+            authIssue: aiSetup.configuredGatewayAuthIssue,
+            pageOrder: pageOrder,
+            connectionPageIndex: findPageIndex,
+            probeInput: remoteGatewayProbeInput)
+        else { return }
+        remoteAuthIssue = decision.authIssue
+        remoteProbeState = decision.probeState
+        showRemoteChoices = decision.showRemoteChoices
+        withAnimation { currentPage = decision.connectionPage }
+    }
+
+    static func gatewayAuthenticationReturnDecision(
+        connectionMode: AppState.ConnectionMode,
+        authIssue: RemoteGatewayAuthIssue?,
+        pageOrder: [Int],
+        connectionPageIndex: Int,
+        probeInput: RemoteGatewayProbeInput) -> GatewayAuthenticationReturnDecision?
+    {
+        guard connectionMode == .remote,
+              let authIssue,
+              let connectionPage = pageOrder.firstIndex(of: connectionPageIndex)
+        else { return nil }
+        return GatewayAuthenticationReturnDecision(
+            connectionPage: connectionPage,
+            authIssue: authIssue,
+            probeState: .failed(probeInput, authIssue.statusMessage),
+            showRemoteChoices: true)
+    }
+
     func resumePendingInferenceSetup() {
         self.prepareSystemAgentHandoff()
+        self.selectAISetupPage()
+        aiSetup.resumeSetup()
+    }
+
+    private func selectAISetupPage() {
         if let page = pageOrder.firstIndex(of: aiPageIndex) {
             currentPage = page
         }
-        aiSetup.resetForGatewayChange(clearPendingHandoff: false)
-        aiSetup.startIfNeeded()
     }
 }

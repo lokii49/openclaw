@@ -1,4 +1,4 @@
-/** Versioned metadata-only durable audit contract. */
+import type { ExecutionIdentityAdmissionToken } from "./execution-identity-admission.js";
 
 export const AUDIT_EVENT_SCHEMA_VERSION = 1 as const;
 
@@ -26,6 +26,7 @@ export const AUDIT_INBOUND_MESSAGE_COMPLETED_REASONS = [
   "before_dispatch_handled",
   "acp_dispatch_completed",
   "acp_dispatch_empty",
+  "active_run_injected",
 ] as const;
 
 export type AuditInboundMessageCompletedReasonCode =
@@ -55,7 +56,6 @@ export type AuditOutboundMessageSuppressedReasonCode =
   (typeof AUDIT_OUTBOUND_MESSAGE_SUPPRESSED_REASONS)[number];
 
 type AuditEventInputBase = {
-  /** Stable trusted-source identity used only for local replay deduplication. */
   sourceId: string;
   sourceSequence: number;
   occurredAt: number;
@@ -84,6 +84,16 @@ type AgentRunAuditLifecycle =
 type AgentRunAuditEventInput = AuditEventInputBase &
   AgentAuditAttribution &
   AgentRunAuditLifecycle & { kind: "agent_run" };
+
+export type AgentRunStartedAuditEventInput = Extract<
+  AgentRunAuditEventInput,
+  { action: "agent.run.started" }
+>;
+
+export type AgentRunFinishedAuditEventInput = Extract<
+  AgentRunAuditEventInput,
+  { action: "agent.run.finished" }
+>;
 
 type ToolActionFinishedAuditTerminal =
   | { status: "succeeded"; errorCode?: never }
@@ -153,8 +163,27 @@ export type InboundMessageAuditTerminal =
       reasonCode?: AuditInboundMessageFailureReasonCode;
     };
 
-type OutboundMessageAuditTerminal =
+type OutboundMessageAuditLifecycle =
   | {
+      action: "message.outbound.queued";
+      status: "started";
+      outcome: "queued";
+      errorCode?: never;
+      reasonCode?: never;
+      failureStage?: never;
+      deliveryKind?: never;
+    }
+  | {
+      action: "message.outbound.platform-started";
+      status: "started";
+      outcome: "platform_started";
+      errorCode?: never;
+      reasonCode?: never;
+      failureStage?: never;
+      deliveryKind?: never;
+    }
+  | {
+      action: "message.outbound.finished";
       status: "succeeded";
       outcome: "sent";
       errorCode?: never;
@@ -163,6 +192,7 @@ type OutboundMessageAuditTerminal =
       deliveryKind?: AuditMessageDeliveryKind;
     }
   | {
+      action: "message.outbound.finished";
       status: "blocked";
       outcome: "suppressed";
       reasonCode: AuditOutboundMessageSuppressedReasonCode;
@@ -171,6 +201,7 @@ type OutboundMessageAuditTerminal =
       deliveryKind?: never;
     }
   | {
+      action: "message.outbound.finished";
       status: "failed";
       outcome: "failed";
       errorCode: "message_delivery_failed" | "message_delivery_partial_failure";
@@ -179,6 +210,7 @@ type OutboundMessageAuditTerminal =
       deliveryKind?: AuditMessageDeliveryKind;
     }
   | {
+      action: "message.outbound.finished";
       status: "unknown";
       outcome: "unknown";
       failureStage: AuditMessageFailureStage;
@@ -187,7 +219,16 @@ type OutboundMessageAuditTerminal =
       deliveryKind?: never;
     };
 
-/** Raw identifiers exist only on the trusted producer-to-writer boundary. */
+export type OutboundMessageProgressInput = MessageAuditEventInputBase &
+  OutboundMessageAuditAttribution &
+  Extract<
+    OutboundMessageAuditLifecycle,
+    { action: "message.outbound.queued" | "message.outbound.platform-started" }
+  > & {
+    direction: "outbound";
+    executionIdentityToken?: ExecutionIdentityAdmissionToken;
+  };
+
 type InboundMessageAuditEventInput = MessageAuditEventInputBase &
   InboundMessageAuditAttribution &
   InboundMessageAuditTerminal & {
@@ -197,21 +238,30 @@ type InboundMessageAuditEventInput = MessageAuditEventInputBase &
     failureStage?: never;
   };
 
-/** Raw identifiers exist only on the trusted producer-to-writer boundary. */
 type OutboundMessageAuditEventInput = MessageAuditEventInputBase &
   OutboundMessageAuditAttribution &
-  OutboundMessageAuditTerminal & {
-    action: "message.outbound.finished";
+  OutboundMessageAuditLifecycle & {
     direction: "outbound";
+    executionIdentityToken?: ExecutionIdentityAdmissionToken;
   };
 
 export type MessageAuditEventInput = InboundMessageAuditEventInput | OutboundMessageAuditEventInput;
 
-/** Durable columns accepted from trusted lifecycle projections. */
 export type AuditEventInput =
   | AgentRunAuditEventInput
   | ToolActionAuditEventInput
   | MessageAuditEventInput;
+
+export function isOutboundMessageProgressInput(
+  input: AuditEventInput,
+): input is OutboundMessageProgressInput {
+  return (
+    input.kind === "message" &&
+    input.direction === "outbound" &&
+    (input.action === "message.outbound.queued" ||
+      input.action === "message.outbound.platform-started")
+  );
+}
 
 type AuditEventRecordBase = {
   schemaVersion: typeof AUDIT_EVENT_SCHEMA_VERSION;
@@ -282,19 +332,17 @@ export type InboundMessageAuditEventRecord = MessageAuditEventRecordBase &
 
 export type OutboundMessageAuditEventRecord = MessageAuditEventRecordBase &
   OutboundMessageAuditAttribution &
-  OutboundMessageAuditTerminal & {
-    action: "message.outbound.finished";
+  OutboundMessageAuditLifecycle & {
     direction: "outbound";
   };
 
-/** Public record returned by the bounded operator read surface. */
 export type AuditEventRecord =
   | AgentRunAuditEventRecord
   | ToolActionAuditEventRecord
   | InboundMessageAuditEventRecord
   | OutboundMessageAuditEventRecord;
 
-export type AuditEventListFilters = {
+type AuditEventListFilters = {
   agentId?: string;
   sessionKey?: string;
   runId?: string;
@@ -310,4 +358,11 @@ export type AuditEventListFilters = {
 export type AuditEventListPage = {
   events: AuditEventRecord[];
   nextCursor?: number;
+};
+
+export type AuditEventListQuery = {
+  filters?: AuditEventListFilters;
+  cursor?: number;
+  limit: number;
+  now: number;
 };

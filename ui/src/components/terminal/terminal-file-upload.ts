@@ -1,63 +1,75 @@
-// Keep this client guard aligned with the gateway protocol's 16 MiB limit so
-// oversized files never expand into a WebSocket base64 payload.
-const MAX_TERMINAL_UPLOAD_BYTES = 16 * 1024 * 1024;
+import { containsAsciiControlCharacter } from "@openclaw/normalization-core/string-normalization";
+import { MAX_TERMINAL_UPLOAD_BYTES } from "../../../../packages/gateway-protocol/src/schema/terminal-constants.js";
+import type {
+  TerminalUploadPathStyle,
+  TerminalUploadResult,
+} from "../../../../packages/gateway-protocol/src/schema/terminal.ts";
+import { t } from "../../i18n/index.ts";
+import { registerTerminalEnglish } from "../../i18n/locales/en-terminal.ts";
+import { bytesToBase64 } from "../../lib/bytes-base64.ts";
+import type { TerminalGatewayClient } from "./terminal-connection.ts";
+
+registerTerminalEnglish();
 
 type TerminalUploadFile = { name: string; contentBase64: string };
-type TerminalUploadResult = { path: string; size: number };
-
-type TerminalUploadClient = {
-  request<T = unknown>(
-    method: string,
-    params?: unknown,
-    options?: { signal?: AbortSignal },
-  ): Promise<T>;
-};
 
 export async function uploadTerminalFile(
-  client: TerminalUploadClient,
+  client: Pick<TerminalGatewayClient, "request">,
   sessionId: string,
   file: TerminalUploadFile,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ): Promise<TerminalUploadResult> {
   const params = { sessionId, ...file };
-  return await (signal
-    ? client.request<TerminalUploadResult>("terminal.upload", params, { signal })
-    : client.request<TerminalUploadResult>("terminal.upload", params));
+  return await client.request<TerminalUploadResult>("terminal.upload", params, { signal });
 }
 
 export async function encodeTerminalUpload(file: File): Promise<string> {
   if (file.size > MAX_TERMINAL_UPLOAD_BYTES) {
-    throw new Error(`File exceeds the 16 MiB terminal upload limit: ${file.name}`);
+    throw new Error(t("terminal.uploadTooLarge", { file: file.name }));
   }
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const chunks: string[] = [];
-  const chunkSize = 32 * 1024;
-  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + chunkSize)));
-  }
-  return btoa(chunks.join(""));
+  return bytesToBase64(new Uint8Array(await file.arrayBuffer()));
 }
 
-/** Quotes one staged path for the shell that owns the active terminal. */
-export function quoteTerminalUploadPath(filePath: string, shell: string): string {
+function quotePosixUploadPath(filePath: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/u.test(filePath)) {
+    return filePath;
+  }
+  return `'${filePath.replaceAll("'", "'\\''")}'`;
+}
+
+export function quoteTerminalUploadPath(
+  filePath: string,
+  shell: string,
+  uploadPathStyle?: TerminalUploadPathStyle,
+): string {
+  if (uploadPathStyle === "native") {
+    if (containsAsciiControlCharacter(filePath)) {
+      throw new Error(t("terminal.uploadInvalidNativePath"));
+    }
+    if (/^(?:[a-z]:[\\/]|\\\\)/iu.test(filePath)) {
+      if (filePath.includes('"')) {
+        throw new Error(t("terminal.uploadInvalidNativePath"));
+      }
+      return `"${filePath}"`;
+    }
+    if (!filePath.startsWith("/")) {
+      throw new Error(t("terminal.uploadInvalidNativePath"));
+    }
+    return `"${filePath.replace(/[\\"$`]/gu, "\\$&")}"`;
+  }
   const shellName = shell.split(/[\\/]/u).pop()?.toLowerCase() ?? "";
   if (/^(?:pwsh|powershell)(?:\.exe)?$/u.test(shellName)) {
     return `'${filePath.replaceAll("'", "''")}'`;
   }
   if (/^cmd(?:\.exe)?$/u.test(shellName)) {
     if (/[%!]/u.test(filePath)) {
-      throw new Error("Cannot safely insert an uploaded path containing % or ! into cmd.exe");
+      throw new Error(t("terminal.uploadUnsafeCmdPath"));
     }
     return `"${filePath.replaceAll('"', '""')}"`;
   }
   const posixShell = /^(?:(?:ba|da|a|k|z)?sh|fish)(?:\.exe)?$/u.test(shellName);
   if (!posixShell) {
-    throw new Error(
-      `Cannot safely insert an uploaded path into unsupported shell: ${shellName || shell}`,
-    );
+    throw new Error(t("terminal.uploadUnsupportedShell", { shell: shellName || shell }));
   }
-  if (/^[A-Za-z0-9_@%+=:,./-]+$/u.test(filePath)) {
-    return filePath;
-  }
-  return `'${filePath.replaceAll("'", "'\\''")}'`;
+  return quotePosixUploadPath(filePath);
 }

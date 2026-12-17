@@ -3,133 +3,171 @@ import { WORKER_TRANSCRIPT_MAX_BATCH_MESSAGES } from "../../packages/gateway-pro
 import type { WorkerInferenceContext } from "../../packages/gateway-protocol/src/schema/worker-inference.js";
 import { WORKER_INFERENCE_MAX_CONTEXT_MESSAGES } from "../../packages/gateway-protocol/src/schema/worker-inference.js";
 import type { AgentMessage } from "../agents/runtime/index.js";
-import type { AgentSessionWriteLockRunner } from "../agents/sessions/agent-session.js";
-import type { Context, Message } from "../llm/types.js";
+import type { AgentSessionWriteSettlementRunner } from "../agents/sessions/agent-session.js";
+import { readAgentAssistantSource } from "../infra/agent-events.js";
 import {
-  cloneImageContent,
-  cloneTextContent,
-  cloneUsage,
+  hasRuntimeContextMarker,
+  isRuntimeContextMessage,
+  readRuntimeContextMetadata,
+  type Context,
+  type Message,
+  type AssistantMessageEventStreamLike,
+} from "../llm/types.js";
+import { projectWorkerTextOrImageContent } from "./assistant-message-projection.js";
+import {
+  windowWorkerReplayMessages,
+  type WorkerReplayMessageWindowUnavailable,
+} from "./replay-message-window.js";
+import {
   isWorkerTranscriptMessageFrameSafe,
   toWorkerTranscriptMessage,
+  type WorkerMessageProjection,
+  type WorkerProviderReplayUnavailable,
 } from "./transcript-message.js";
 
-export function toAgentMessage(message: WorkerTranscriptMessage): Message {
+function toWorkerInferenceMessage(
+  message: Message,
+): WorkerMessageProjection<WorkerInferenceContext["messages"][number]> {
+  if (hasRuntimeContextMarker(message) && !isRuntimeContextMessage(message)) {
+    throw new Error(
+      "Cloud worker cannot preserve runtime context with media. Stop or reclaim the cloud worker, then retry locally.",
+    );
+  }
+  if (isRuntimeContextMessage(message)) {
+    return {
+      kind: "complete",
+      message: {
+        role: "user",
+        content: message.content,
+        timestamp: message.timestamp,
+        runtimeContext: readRuntimeContextMetadata(message),
+      },
+    };
+  }
   if (message.role === "user") {
     return {
-      role: "user",
-      content: message.content.map((part) =>
-        part.type === "text" ? cloneTextContent(part) : cloneImageContent(part),
-      ),
-      timestamp: message.timestamp,
+      kind: "complete",
+      message: {
+        role: "user",
+        content:
+          typeof message.content === "string"
+            ? message.content
+            : message.content.map(projectWorkerTextOrImageContent),
+        timestamp: message.timestamp,
+        ...(message.operatorMessage ? { operatorMessage: message.operatorMessage } : {}),
+      },
     };
   }
-  if (message.role === "toolResult") {
-    return {
-      role: "toolResult",
-      toolCallId: message.toolCallId,
-      toolName: message.toolName,
-      content: message.content.map((part) =>
-        part.type === "text" ? cloneTextContent(part) : cloneImageContent(part),
-      ),
-      ...(message.details === undefined ? {} : { details: structuredClone(message.details) }),
-      isError: message.isError,
-      timestamp: message.timestamp,
-    };
-  }
-  return {
-    ...cloneUsage(message),
-    diagnostics: message.diagnostics?.map((diagnostic) => structuredClone(diagnostic)),
-  };
-}
-
-function toWorkerInferenceMessage(message: Message): WorkerInferenceContext["messages"][number] {
-  if (message.role === "user") {
-    return {
-      role: "user",
-      content:
-        typeof message.content === "string"
-          ? message.content
-          : message.content.map((part) =>
-              part.type === "text" ? cloneTextContent(part) : cloneImageContent(part),
-            ),
-      timestamp: message.timestamp,
-      ...(message.runtimeContextCarrier ? { runtimeContextCarrier: true } : {}),
-    };
-  }
-  const projected = toWorkerTranscriptMessage(message);
+  const projected = toWorkerTranscriptMessage(message, "inference");
   if (!projected) {
     throw new Error(`Unsupported inference message role: ${message.role}`);
   }
   return projected;
 }
 
-function windowWorkerInferenceMessages(messages: Context["messages"]): Context["messages"] {
-  if (messages.length <= WORKER_INFERENCE_MAX_CONTEXT_MESSAGES) {
-    return messages;
-  }
-  const minimumStart = messages.length - WORKER_INFERENCE_MAX_CONTEXT_MESSAGES;
-  // Start at a user turn when possible so truncation cannot orphan a tool result
-  // from the assistant tool call that owns it.
-  for (let index = minimumStart; index < messages.length; index += 1) {
-    if (messages[index]?.role === "user") {
-      return messages.slice(index);
-    }
-  }
-  throw new Error("Worker inference context has no complete user turn within the message limit.");
-}
+type WorkerInferenceContextProjection =
+  | { kind: "complete"; context: WorkerInferenceContext }
+  | {
+      kind: "provider-replay-unavailable";
+      details: WorkerProviderReplayUnavailable | WorkerReplayMessageWindowUnavailable;
+    };
 
-export function toWorkerInferenceContext(context: Context): WorkerInferenceContext {
+export function toWorkerInferenceContext(context: Context): WorkerInferenceContextProjection {
+  const windowed = windowWorkerReplayMessages(
+    context.messages,
+    WORKER_INFERENCE_MAX_CONTEXT_MESSAGES,
+  );
+  if (windowed.kind === "provider-replay-unavailable") {
+    return windowed;
+  }
+  const messages: WorkerInferenceContext["messages"] = [];
+  for (const message of windowed.messages) {
+    const projected = toWorkerInferenceMessage(message);
+    if (projected.kind === "provider-replay-unavailable") {
+      return projected;
+    }
+    messages.push(projected.message);
+  }
   return {
-    ...(context.systemPrompt === undefined ? {} : { systemPrompt: context.systemPrompt }),
-    messages: windowWorkerInferenceMessages(context.messages).map(toWorkerInferenceMessage),
-    ...(context.tools
-      ? {
-          tools: context.tools.map((tool) => ({
-            name: tool.name,
-            description: tool.description,
-            parameters: structuredClone(tool.parameters),
-          })),
-        }
-      : {}),
+    kind: "complete",
+    context: {
+      ...(context.systemPrompt === undefined ? {} : { systemPrompt: context.systemPrompt }),
+      messages,
+      ...(context.tools
+        ? {
+            tools: context.tools.map((tool) => ({
+              name: tool.name,
+              description: tool.description,
+              parameters: tool.parameters,
+            })),
+          }
+        : {}),
+    },
   };
 }
 
-type WorkerTranscriptClient = {
-  commit: (messages: WorkerTranscriptMessage[]) => Promise<void>;
-};
-
-type WorkerTranscriptRuntime = {
-  onMessagePersisted: (message: AgentMessage) => void;
-  withSessionWriteLock: AgentSessionWriteLockRunner;
+export type WorkerTranscriptClient = {
+  commit: (messages: WorkerTranscriptMessage[], onSubmitted?: () => void) => Promise<unknown>;
 };
 
 export function createWorkerTranscriptRuntime(
   client: WorkerTranscriptClient,
-): WorkerTranscriptRuntime {
+  signal?: AbortSignal,
+) {
+  let pipeliningInput = false;
   const pendingTranscriptMessages: WorkerTranscriptMessage[] = [];
+  let failedCommit: { error: unknown } | undefined;
   const onMessagePersisted = (message: AgentMessage) => {
-    const projected = toWorkerTranscriptMessage(message);
-    if (projected) {
-      if (!isWorkerTranscriptMessageFrameSafe(projected)) {
-        throw new Error("Worker transcript message exceeds the protocol payload limit.");
-      }
-      pendingTranscriptMessages.push(projected);
+    const projected = toWorkerTranscriptMessage(message, "transcript");
+    if (!projected) {
+      return;
     }
+    if (projected.kind === "provider-replay-unavailable") {
+      throw new Error(
+        `Worker transcript cannot persist authoritative provider replay: ${projected.details.reason}.`,
+      );
+    }
+    const itemId = readAgentAssistantSource(message)?.itemId;
+    if (projected.message.role === "assistant" && itemId) {
+      projected.message.itemId = itemId;
+    }
+    if (!isWorkerTranscriptMessageFrameSafe(projected.message)) {
+      throw new Error("Worker transcript message exceeds the protocol payload limit.");
+    }
+    pendingTranscriptMessages.push(projected.message);
   };
-  const flushTranscript = async () => {
+  const flushTranscript = async (onSubmitted?: () => void) => {
     while (pendingTranscriptMessages.length > 0) {
+      if (signal?.aborted) {
+        if (failedCommit) {
+          throw failedCommit.error;
+        }
+        return;
+      }
       const batch = pendingTranscriptMessages.slice(0, WORKER_TRANSCRIPT_MAX_BATCH_MESSAGES);
-      await client.commit(batch);
+      try {
+        if (onSubmitted && batch.length === pendingTranscriptMessages.length) {
+          await client.commit(batch, onSubmitted);
+        } else {
+          await client.commit(batch);
+        }
+      } catch (error) {
+        failedCommit = { error };
+        throw error;
+      }
+      failedCommit = undefined;
       pendingTranscriptMessages.splice(0, batch.length);
     }
   };
   let sessionWriteQueue: Promise<unknown> = Promise.resolve();
-  const withSessionWriteLock: AgentSessionWriteLockRunner = <T>(
+  const withSessionWriteSettlement: AgentSessionWriteSettlementRunner = <T>(
     operation: () => Promise<T> | T,
   ): Promise<T> => {
     const result = sessionWriteQueue.then(async () => {
       const value = await operation();
-      await flushTranscript();
+      if (!pipeliningInput) {
+        await flushTranscript();
+      }
       return value;
     });
     sessionWriteQueue = result.then(
@@ -138,5 +176,42 @@ export function createWorkerTranscriptRuntime(
     );
     return result;
   };
-  return { onMessagePersisted, withSessionWriteLock };
+  const withPipelinedInput = async (operation: () => Promise<void>) => {
+    pipeliningInput = true;
+    try {
+      await operation();
+    } finally {
+      pipeliningInput = false;
+    }
+  };
+  const startInference = async (
+    start: (signal: AbortSignal | undefined) => AssistantMessageEventStreamLike,
+    inferenceSignal?: AbortSignal,
+  ): Promise<AssistantMessageEventStreamLike> => {
+    pipeliningInput = false;
+    if (pendingTranscriptMessages.length === 0) {
+      return start(inferenceSignal);
+    }
+    const controller = new AbortController();
+    const combinedSignal = inferenceSignal
+      ? AbortSignal.any([inferenceSignal, controller.signal])
+      : controller.signal;
+    let stream: Promise<AssistantMessageEventStreamLike> | undefined;
+    const submit = () => {
+      if (!stream) {
+        stream = Promise.resolve().then(() => start(combinedSignal));
+        void stream.catch(() => {});
+      }
+    };
+    try {
+      await flushTranscript(submit);
+      submit();
+      return await stream!;
+    } catch (error) {
+      controller.abort(error);
+      await stream?.then((active) => active.result()).catch(() => undefined);
+      throw error;
+    }
+  };
+  return { onMessagePersisted, withSessionWriteSettlement, withPipelinedInput, startInference };
 }

@@ -1,11 +1,46 @@
 const ISO_ABSOLUTE_RE =
-  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?)?$/;
+  /^(?!-000000)([+-]\d{6}|\d{4})-(\d{2})-(\d{2})(?:[Tt](?<hour>\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(?<offset>[Zz]|[+-]\d{2}:?\d{2})?)?$/;
 
-/** Checks the calendar components of the ISO-like forms accepted by existing callers. */
+const GREGORIAN_CYCLE_MS = 146_097 * 86_400_000;
+
+export function isOffsetlessIsoDateTime(raw: string): boolean {
+  const match = ISO_ABSOLUTE_RE.exec(raw);
+  return match !== null && match.groups?.offset === undefined;
+}
+
+export function normalizeUtcIso(raw: string): string {
+  const match = ISO_ABSOLUTE_RE.exec(raw);
+  return match && match.groups?.offset === undefined
+    ? `${raw}${match.groups?.hour === undefined ? "T00:00:00" : ""}Z`
+    : raw;
+}
+
 export function hasValidIsoCalendarComponents(raw: string): boolean {
+  return parseIsoCalendarTimeMs(raw) !== undefined;
+}
+
+export function getUtcCalendarTimeMs(
+  year: number,
+  monthIndex: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  millisecond: number,
+): number {
+  const yearInCycle = year % 400;
+  const date = new Date(0);
+  date.setUTCFullYear(yearInCycle, monthIndex, day);
+  return (
+    date.setUTCHours(hour, minute, second, millisecond) +
+    ((year - yearInCycle) / 400) * GREGORIAN_CYCLE_MS
+  );
+}
+
+export function parseIsoCalendarTimeMs(raw: string): number | undefined {
   const match = ISO_ABSOLUTE_RE.exec(raw);
   if (!match) {
-    return false;
+    return undefined;
   }
 
   const [
@@ -28,18 +63,28 @@ export function hasValidIsoCalendarComponents(raw: string): boolean {
   const hasZeroFraction = !fractionRaw || !/[1-9]/.test(fractionRaw);
   const isEndOfDay = hour === 24 && minute === 0 && second === 0 && hasZeroFraction;
 
-  // Date.parse rolls invalid calendar components forward, so validate them independently.
-  const probe = new Date(0);
-  probe.setUTCFullYear(year, month - 1, day);
-  probe.setUTCHours(isEndOfDay ? 0 : hour, minute, second, millisecond);
-
-  return (
-    probe.getUTCFullYear() === year &&
-    probe.getUTCMonth() === month - 1 &&
-    probe.getUTCDate() === day &&
-    probe.getUTCHours() === (isEndOfDay ? 0 : hour) &&
-    probe.getUTCMinutes() === minute &&
-    probe.getUTCSeconds() === second &&
-    probe.getUTCMilliseconds() === millisecond
+  const yearInCycle = year % 400;
+  const probe = new Date(
+    getUtcCalendarTimeMs(
+      yearInCycle,
+      month - 1,
+      day,
+      isEndOfDay ? 0 : hour,
+      minute,
+      second,
+      millisecond,
+    ),
   );
+  if (
+    probe.getUTCFullYear() !== yearInCycle ||
+    probe.getUTCMonth() !== month - 1 ||
+    probe.getUTCDate() !== day ||
+    probe.getUTCHours() !== (isEndOfDay ? 0 : hour) ||
+    probe.getUTCMinutes() !== minute ||
+    probe.getUTCSeconds() !== second ||
+    probe.getUTCMilliseconds() !== millisecond
+  ) {
+    return undefined;
+  }
+  return getUtcCalendarTimeMs(year, month - 1, day, hour, minute, second, millisecond);
 }

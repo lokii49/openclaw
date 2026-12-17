@@ -1,63 +1,138 @@
-// Loads node:sqlite with OpenClaw warning handling.
-import { createRequire } from "node:module";
-import { formatErrorMessage } from "./errors.js";
-import { isSqliteWalResetSafeVersion } from "./sqlite-runtime-version.js";
-import { installProcessWarningFilter } from "./warning-filter.js";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { getSqliteRuntimeCapabilities } from "./bun-sqlite-library.js";
+import { registerNodeSqliteDisposeCallback } from "./kysely-sync-cache-state.js";
+import { rememberSqliteBusyTimeout } from "./sqlite-busy-timeout.js";
+import {
+  bindSqliteDatabaseAdmission,
+  prepareSqliteDatabaseAdmission,
+} from "./sqlite-database-admission.js";
+import { requireNodeSqlite } from "./sqlite-native-runtime.js";
+import { registerSqliteReaderConnection } from "./sqlite-reader-lifecycle.js";
+import { trackSqliteSchema } from "./sqlite-schema-facts.js";
 
-const require = createRequire(import.meta.url);
-let validatedSqliteModule: typeof import("node:sqlite") | undefined;
+export {
+  captureSqliteNativeRuntimeAdmission,
+  installSqliteNativeRuntimeAdmission,
+  requireNodeSqlite,
+  supportsNodeSqliteExtensionLoading,
+  supportsNodeSqliteJsonb,
+} from "./sqlite-native-runtime.js";
 
-function assertSqliteWalResetSafeVersion(version: string, nodeVersion: string): void {
-  if (isSqliteWalResetSafeVersion(version)) {
-    return;
+export let bunSqliteNativeCleanupPending = false;
+
+type NodeSqliteDatabaseOptions = ConstructorParameters<
+  typeof import("node:sqlite").DatabaseSync
+>[1];
+
+export function resolveSqliteFilesystemPath(pathname: string): string {
+  if (process.platform !== "win32") {
+    return pathname;
   }
-  const variables = (process.config as { variables?: Record<string, unknown> } | undefined)
-    ?.variables;
-  const isShared =
-    variables?.node_shared_sqlite === true || variables?.node_shared_sqlite === "true";
-  const wording = isShared ? "uses shared system" : "embeds";
-  const remediation = isShared
-    ? "Upgrade the system SQLite library to one of those safe versions, or use a Node build embedding a safe version."
-    : "Upgrade to Node 22.22.3+, 24.15.0+, or 25.9.0+ before retrying.";
-  throw new Error(
-    `OpenClaw requires SQLite 3.51.3+, 3.50.7+ within 3.50.x, or 3.44.6+ within 3.44.x for WAL safety; ` +
-      `Node ${nodeVersion} ${wording} SQLite ${version}, which is affected by the upstream WAL-reset ` +
-      `database corruption bug. ${remediation}`,
+  return path.toNamespacedPath(path.resolve(pathname));
+}
+
+export function resolveNodeSqliteLocation(location: string): string {
+  if (location === "" || location === ":memory:" || location.startsWith("file:")) {
+    return location;
+  }
+  return resolveSqliteFilesystemPath(location);
+}
+
+export function openPrivateNodeSqliteDatabase(
+  location: string,
+): import("node:sqlite").DatabaseSync {
+  const { DatabaseSync } = requireNodeSqlite();
+  return new DatabaseSync(resolveNodeSqliteLocation(location));
+}
+
+function resolveSqliteFileUriPath(pathname: string, platform: NodeJS.Platform): string {
+  if (platform === "win32") {
+    const namespacedPath = path.win32.toNamespacedPath(path.win32.resolve(pathname));
+    return `file:${encodeURIComponent(namespacedPath)}`;
+  }
+  return pathToFileURL(path.resolve(pathname)).href;
+}
+
+export function resolveReadOnlyShmSqliteFileUri(
+  pathname: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return `${resolveSqliteFileUriPath(pathname, platform)}?mode=ro&readonly_shm=1`;
+}
+
+export function resolveExistingSqliteFileUri(
+  pathname: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return `${resolveSqliteFileUriPath(pathname, platform)}?mode=rw`;
+}
+
+export function resolveImmutableSqliteFileUri(
+  pathname: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return `${resolveSqliteFileUriPath(pathname, platform)}?mode=ro&immutable=1`;
+}
+
+export function openNodeSqliteDatabase(
+  location: string,
+  options?: NodeSqliteDatabaseOptions,
+  expectedAdmissionIdentity?: string,
+): import("node:sqlite").DatabaseSync {
+  const sqlite = requireNodeSqlite();
+  const resolvedLocation = resolveNodeSqliteLocation(location);
+  const identity =
+    options?.open === false
+      ? undefined
+      : prepareSqliteDatabaseAdmission(resolvedLocation, { create: options?.readOnly !== true });
+  if (
+    options?.open !== false &&
+    expectedAdmissionIdentity !== undefined &&
+    identity !== expectedAdmissionIdentity
+  ) {
+    throw new Error("SQLite staging database changed before native open");
+  }
+  const database = new sqlite.DatabaseSync(resolvedLocation, options ?? {});
+  if (database.isOpen) {
+    try {
+      bindSqliteDatabaseAdmission(database, identity);
+    } catch (error) {
+      database.close();
+      throw error;
+    }
+  }
+  database.open = () => {
+    const reopenedIdentity = prepareSqliteDatabaseAdmission(resolvedLocation, {
+      create: options?.readOnly !== true,
+    });
+    if (expectedAdmissionIdentity !== undefined && reopenedIdentity !== expectedAdmissionIdentity) {
+      throw new Error("SQLite staging database changed before native open");
+    }
+    sqlite.DatabaseSync.prototype.open.call(database);
+    try {
+      bindSqliteDatabaseAdmission(database, reopenedIdentity);
+    } catch (error) {
+      database.close();
+      throw error;
+    }
+  };
+  trackSqliteSchema(
+    database,
+    {
+      DatabaseSync: sqlite.DatabaseSync,
+      StatementSync: sqlite.StatementSync,
+    },
+    options?.readOnly !== true,
   );
-}
-
-function assertSafeSqliteRuntime(sqlite: typeof import("node:sqlite")): void {
-  if (validatedSqliteModule === sqlite) {
-    return;
+  if (database.isOpen && options?.timeout !== undefined) {
+    rememberSqliteBusyTimeout(database, Math.max(0, options.timeout));
   }
-  // Shared-SQLite Node builds can load a different library than process.versions
-  // reports, so query the loaded library before callers open real state databases.
-  const database = new sqlite.DatabaseSync(":memory:");
-  try {
-    const row = database.prepare("SELECT sqlite_version() AS version").get() as
-      | { version?: unknown }
-      | undefined;
-    const version = typeof row?.version === "string" ? row.version : "unknown";
-    assertSqliteWalResetSafeVersion(version, process.versions.node);
-    validatedSqliteModule = sqlite;
-  } finally {
-    database.close();
-  }
-}
-
-// node:sqlite is optional across Node versions, so callers get a clear runtime
-// error instead of a low-level module resolution failure.
-/** Load node:sqlite after installing the process warning filter. */
-export function requireNodeSqlite(): typeof import("node:sqlite") {
-  installProcessWarningFilter();
-  try {
-    const sqlite = require("node:sqlite") as typeof import("node:sqlite");
-    assertSafeSqliteRuntime(sqlite);
-    return sqlite;
-  } catch (err) {
-    const message = formatErrorMessage(err);
-    throw new Error(`SQLite support is unavailable or unsafe in this Node runtime. ${message}`, {
-      cause: err,
+  if (!getSqliteRuntimeCapabilities().explicitSqliteCloseReleasesNativeResources) {
+    registerNodeSqliteDisposeCallback(database, () => {
+      bunSqliteNativeCleanupPending = true;
     });
   }
+  registerSqliteReaderConnection(database);
+  return database;
 }

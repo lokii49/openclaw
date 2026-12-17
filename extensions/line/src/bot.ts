@@ -1,71 +1,72 @@
-// Line plugin module implements bot behavior.
-import type { webhook } from "@line/bot-sdk";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import { DEFAULT_GROUP_HISTORY_LIMIT, type HistoryEntry } from "openclaw/plugin-sdk/reply-history";
-import { getRuntimeConfig } from "openclaw/plugin-sdk/runtime-config-snapshot";
+import { resolvePromptHistoryLimit } from "openclaw/plugin-sdk/number-runtime";
+import type { HistoryEntry } from "openclaw/plugin-sdk/reply-history";
 import {
-  createNonExitingRuntime,
-  logVerbose,
-  type RuntimeEnv,
-} from "openclaw/plugin-sdk/runtime-env";
+  getRuntimeConfigSnapshot,
+  getRuntimeConfigSourceSnapshot,
+  selectApplicableRuntimeConfig,
+} from "openclaw/plugin-sdk/runtime-config-snapshot";
+import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
 import { resolveLineAccount } from "./accounts.js";
 import { handleLineWebhookEvents } from "./bot-handlers.js";
-import type { LineInboundContext } from "./bot-message-context.js";
-import type { ResolvedLineAccount } from "./types.js";
-import { createLineWebhookSpool, type LineWebhookTurnAdoptionLifecycle } from "./webhook-spool.js";
+import { createLineWebhookSpool } from "./webhook-spool.js";
 
+const DEFAULT_MEDIA_MAX_MB = 10;
 interface LineBotOptions {
-  channelAccessToken: string;
-  channelSecret: string;
   accountId?: string;
-  runtime?: RuntimeEnv;
-  config?: OpenClawConfig;
-  mediaMaxMb?: number;
-  onMessage?: (
-    ctx: LineInboundContext,
-    control: { turnAdoptionLifecycle?: LineWebhookTurnAdoptionLifecycle },
-  ) => Promise<void>;
+  runtime: RuntimeEnv;
+  config: OpenClawConfig;
+  onMessage: Parameters<typeof handleLineWebhookEvents>[1]["processMessage"];
 }
 
-interface LineBot {
-  handleWebhook: (body: webhook.CallbackRequest) => Promise<void>;
-  account: ResolvedLineAccount;
-  stop: () => Promise<void>;
-}
-
-export function createLineBot(opts: LineBotOptions): LineBot {
-  const runtime: RuntimeEnv = opts.runtime ?? createNonExitingRuntime();
-
-  const cfg = opts.config ?? getRuntimeConfig();
+export function createLineBot(opts: LineBotOptions) {
+  const { runtime, config: startupConfig } = opts;
+  const startupRuntimeConfig = getRuntimeConfigSnapshot();
+  const startupRuntimeSourceConfig = getRuntimeConfigSourceSnapshot();
+  const followsRuntimeConfig =
+    startupRuntimeConfig === startupConfig ||
+    (startupRuntimeSourceConfig !== null &&
+      selectApplicableRuntimeConfig({
+        inputConfig: startupConfig,
+        runtimeConfig: startupRuntimeConfig,
+        runtimeSourceConfig: startupRuntimeSourceConfig,
+      }) === startupRuntimeConfig);
+  const resolveTurnConfig = (): OpenClawConfig =>
+    (followsRuntimeConfig ? getRuntimeConfigSnapshot() : undefined) ?? startupConfig;
   const account = resolveLineAccount({
-    cfg,
+    cfg: startupConfig,
     accountId: opts.accountId,
   });
 
-  const mediaMaxBytes = (opts.mediaMaxMb ?? account.config.mediaMaxMb ?? 10) * 1024 * 1024;
+  const configuredMediaMaxMb = account.config.mediaMaxMb;
+  const effectiveMediaMaxMb =
+    configuredMediaMaxMb !== undefined && configuredMediaMaxMb > 0
+      ? configuredMediaMaxMb
+      : DEFAULT_MEDIA_MAX_MB;
+  const mediaMaxBytes = effectiveMediaMaxMb * 1024 * 1024;
 
-  const processMessage =
-    opts.onMessage ??
-    (async () => {
-      logVerbose("line: no message handler configured");
-    });
   const groupHistories = new Map<string, HistoryEntry[]>();
   const spool = createLineWebhookSpool({
     accountId: account.accountId,
     runtime,
-    deliver: async (event, _destination, control) =>
-      await handleLineWebhookEvents([event], {
+    deliver: async (events, _destination, control) => {
+      const cfg = resolveTurnConfig();
+      await handleLineWebhookEvents(events, {
         cfg,
         account,
         runtime,
         mediaMaxBytes,
-        processMessage,
+        processMessage: opts.onMessage,
         ...(control.turnAdoptionLifecycle
           ? { turnAdoptionLifecycle: control.turnAdoptionLifecycle }
           : {}),
+        ...(control.missingParts === undefined ? {} : { missingParts: control.missingParts }),
         groupHistories,
-        historyLimit: cfg.messages?.groupChat?.historyLimit ?? DEFAULT_GROUP_HISTORY_LIMIT,
-      }),
+        historyLimit: resolvePromptHistoryLimit(
+          account.config.historyLimit ?? cfg.messages?.groupChat?.historyLimit,
+        ),
+      });
+    },
   });
   spool.start();
 

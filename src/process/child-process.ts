@@ -1,81 +1,79 @@
-/**
- * Child-process output cleanup for commands whose descendants inherit pipes.
- */
 import type { ChildProcess } from "node:child_process";
 
-const EXIT_STDIO_GRACE_MS = 100;
+export const EXIT_STDIO_GRACE_MS = 100;
 const EXIT_STDIO_MAX_DRAIN_MS = 1_000;
 
-/**
- * Execa waits for stdout/stderr after the direct child exits. Bound that wait
- * when detached descendants keep inherited pipes open, while still draining
- * short output tails. The returned cleanup must run after awaiting the child.
- */
-export function releaseChildProcessOutputAfterExit(child: ChildProcess): () => void {
-  let exited = false;
-  let idleTimer: NodeJS.Timeout | undefined;
-  let idleReleaseImmediate: NodeJS.Immediate | undefined;
-  let deadlineTimer: NodeJS.Timeout | undefined;
+export function hasChildProcessExited(child: ChildProcess): boolean {
+  return child.exitCode != null || child.signalCode != null;
+}
 
-  const clearTimers = () => {
-    if (idleTimer) {
-      clearTimeout(idleTimer);
-      idleTimer = undefined;
-    }
-    if (idleReleaseImmediate) {
-      clearImmediate(idleReleaseImmediate);
-      idleReleaseImmediate = undefined;
-    }
-    if (deadlineTimer) {
-      clearTimeout(deadlineTimer);
-      deadlineTimer = undefined;
-    }
-  };
+export function createChildProcessOutputRelease(releaseOutput: () => void) {
+  let idleTimer: NodeJS.Timeout | undefined;
+  let releaseTimer: NodeJS.Timeout | undefined;
+  let deadlineTimer: NodeJS.Timeout | undefined;
+  let disposed = false;
+
   const cleanup = () => {
-    clearTimers();
-    child.removeListener("exit", onExit);
-    child.stdout?.removeListener("data", onData);
-    child.stderr?.removeListener("data", onData);
+    disposed = true;
+    clearTimeout(idleTimer);
+    clearTimeout(releaseTimer);
+    clearTimeout(deadlineTimer);
+    deadlineTimer = undefined;
   };
   const release = () => {
     cleanup();
-    child.stdout?.destroy();
-    child.stderr?.destroy();
+    releaseOutput();
+  };
+  const scheduleRelease = () => {
+    releaseTimer ??= setTimeout(release, 0);
+    releaseTimer.unref();
   };
   const armIdleTimer = () => {
-    if (idleTimer) {
-      clearTimeout(idleTimer);
-    }
-    if (idleReleaseImmediate) {
-      clearImmediate(idleReleaseImmediate);
-      idleReleaseImmediate = undefined;
-    }
-    idleTimer = setTimeout(() => {
-      idleTimer = undefined;
-      // A loaded event loop can observe the idle timer before already-buffered
-      // pipe data. Give the poll phase one turn so that data can rearm the grace.
-      idleReleaseImmediate = setImmediate(() => {
-        idleReleaseImmediate = undefined;
-        release();
-      });
-      idleReleaseImmediate.unref();
-    }, EXIT_STDIO_GRACE_MS);
+    clearTimeout(idleTimer);
+    clearTimeout(releaseTimer);
+    releaseTimer = undefined;
+    idleTimer = setTimeout(scheduleRelease, EXIT_STDIO_GRACE_MS);
     idleTimer.unref();
   };
   const onData = () => {
-    if (exited) {
+    if (deadlineTimer) {
       armIdleTimer();
     }
   };
   const onExit = () => {
-    exited = true;
-    armIdleTimer();
-    deadlineTimer = setTimeout(release, EXIT_STDIO_MAX_DRAIN_MS);
+    if (disposed) {
+      return;
+    }
+    deadlineTimer = setTimeout(() => {
+      deadlineTimer = undefined;
+      scheduleRelease();
+    }, EXIT_STDIO_MAX_DRAIN_MS);
     deadlineTimer.unref();
+    armIdleTimer();
   };
 
+  return { onData, onExit, dispose: cleanup };
+}
+
+export function releaseChildProcessOutputAfterExit(child: ChildProcess): () => void {
+  const release = createChildProcessOutputRelease(() => {
+    cleanup();
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  });
+  const { onData, onExit } = release;
+  const cleanup = () => {
+    release.dispose();
+    child.removeListener("exit", onExit);
+    child.stdout?.removeListener("data", onData);
+    child.stderr?.removeListener("data", onData);
+  };
   child.stdout?.on("data", onData);
   child.stderr?.on("data", onData);
-  child.once("exit", onExit);
+  if (hasChildProcessExited(child)) {
+    onExit();
+  } else {
+    child.once("exit", onExit);
+  }
   return cleanup;
 }

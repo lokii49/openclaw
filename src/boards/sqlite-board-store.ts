@@ -1,602 +1,473 @@
-import { createHash, randomBytes } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
-import type { Selectable } from "kysely";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes } from "node:crypto";
+import { isPromise } from "node:util/types";
+import type { Result } from "@openclaw/normalization-core/result";
 import type {
-  BoardMcpAppDescriptor,
   BoardOp,
   BoardSnapshot,
-  BoardTab,
-  BoardWidget,
-  BoardWidgetPutParams,
+  BoardWidgetMaterializedPutParams,
 } from "../../packages/gateway-protocol/src/index.js";
-import { executeSqliteQuerySync, getNodeSqliteKysely } from "../infra/kysely-sync.js";
+import { cloneEnvWithPlatformSemantics } from "../config/config-env-vars.js";
+import { withSessionActorStorage } from "../config/sessions/session-actor-storage-acquisition.js";
+import { captureSessionActorStorageOwner } from "../config/sessions/session-actor-storage-binding.js";
+import { sessionStoreLane } from "../config/sessions/session-transcript-worker-resources.js";
 import {
-  runSqliteDeferredTransactionSync,
-  runSqliteImmediateTransactionSync,
-} from "../infra/sqlite-transaction.js";
-import { OPENCLAW_AGENT_BOARD_SCHEMA_SQL } from "../state/openclaw-agent-board-schema.js";
-import { withOpenClawAgentDatabaseReadOnly } from "../state/openclaw-agent-db-readonly.js";
+  withSessionHistoryWorkerDatabase,
+  type SessionHistoryWorkerDatabase,
+} from "../config/sessions/session-transcript-worker-runtime.js";
+import { captureSessionTranscriptStorageEnvironment } from "../config/sessions/transcript-target-binding.js";
+import { resolveStateDir } from "../config/state-dir.js";
+import { runtimeProcessEntrypoints } from "../infra/runtime-process-entrypoints.js";
+import { resolveRuntimeWorkerUrl } from "../infra/runtime-worker-url.js";
+import type { SqliteWorkerStore } from "../infra/sqlite-worker-contract.js";
+import {
+  readDatabasePathIdentitySync,
+  type DatabaseFileIdentity,
+} from "../infra/sqlite-worker-identity.js";
+import { sessionChanges } from "../sessions/session-row-changes.js";
+import { assertAgentDatabaseReadAdmitted } from "../state/agent-database-admission.js";
+import { IncognitoSessionMissingError } from "../state/incognito-session-error.js";
+import { resolveOpenClawAgentSqlitePath } from "../state/openclaw-agent-db.js";
+import { openOpenClawAgentSqliteWorkerStoreV2 } from "../state/openclaw-agent-worker-store.js";
+import {
+  runOpenClawAgentBoardReadAdmission,
+  runOpenClawAgentWriteAdmission,
+} from "../state/openclaw-agent-write-admission.js";
+import { BoardValidationError } from "./board-layout.js";
+import { hasUnknownBoardWriteOutcome, restoreBoardError } from "./board-store-errors.js";
 import type {
-  BoardTabs as BoardTabRow,
-  BoardWidgets as BoardWidgetRow,
-  DB as OpenClawAgentKyselyDatabase,
-} from "../state/openclaw-agent-db.generated.js";
-import {
-  listOpenClawRegisteredAgentDatabases,
-  openOpenClawAgentDatabase,
-  resolveOpenClawAgentSqlitePath,
-  runOpenClawAgentWriteTransaction,
-  type OpenClawAgentDatabase,
-} from "../state/openclaw-agent-db.js";
-import { applyBoardOps, BoardValidationError, normalizeBoardLayout } from "./board-layout.js";
-import {
-  cloneBoardSnapshot,
-  createBoardDeclaredSummary,
-  createBoardGrantSnapshot,
-  createBoardWidgetPutSnapshot,
-  type BoardStore,
-  type BoardWidgetDocument,
+  BoardSessionTarget,
+  BoardStore,
+  BoardWriteOptions,
+  BoardWidgetWriteOptions,
+  BoardWidgetDocument,
+  BoardSnapshotWithHtmlViewMetadata,
+  BoardWidgetMcpAppDocument,
 } from "./board-store.js";
+import { createSessionActorBoardStore } from "./session-actor-board-store.js";
+import { reportBoardCleanupFailure } from "./sqlite-board-authority.js";
+import type { BoardWriteOperations, BoardWriteOutcome } from "./sqlite-board-operations.js";
+import type { BoardSessionIdentity } from "./sqlite-board-store.kernel.js";
+import type { BoardWorkerInput } from "./sqlite-board-store.worker.js";
 
-type BoardDatabase = Pick<
-  OpenClawAgentKyselyDatabase,
-  "board_tabs" | "board_widgets" | "session_entries"
->;
-type BoardDatabaseHandle = Pick<OpenClawAgentDatabase, "db" | "path">;
-type SelectedBoardTabRow = Selectable<BoardTabRow>;
-type SelectedBoardWidgetRow = Selectable<BoardWidgetRow>;
-
-type StoredBoard = {
-  snapshot: BoardSnapshot;
-  tabRows: SelectedBoardTabRow[];
-  widgetRows: SelectedBoardWidgetRow[];
+type ResolvedBoardSession = {
+  agentId: string;
+  path?: string;
+  sessionKey: string;
+  assertCurrent?: () => void;
+  absent?: { assertCurrent(): void };
 };
 
-const ensuredBoardDatabases = new WeakSet<DatabaseSync>();
-
-function ensureBoardSchema(database: OpenClawAgentDatabase): void {
-  if (ensuredBoardDatabases.has(database.db)) {
-    return;
-  }
-  if (database.db.isTransaction) {
-    throw new Error("board schema must be ensured before the write transaction starts");
-  }
-  runSqliteImmediateTransactionSync(
-    database.db,
-    () => database.db.exec(OPENCLAW_AGENT_BOARD_SCHEMA_SQL), // sqlite-allow-raw: one-time DDL bootstrap before Kysely access.
-    {
-      databaseLabel: database.path,
-      operationLabel: "board.ensure-schema",
-    },
-  );
-  // Additive-surface rule: fold this into the next natural schema bump, then delete this lazy ensure.
-  ensuredBoardDatabases.add(database.db);
-}
-
 type SqliteBoardStoreOptions = {
-  resolveSession: (sessionKey: string) => {
-    agentId: string;
-    path?: string;
-    sessionKey: string;
-  };
+  resolveSession: (
+    target: BoardSessionTarget,
+  ) => ResolvedBoardSession | Promise<ResolvedBoardSession>;
   env?: NodeJS.ProcessEnv;
 };
 
-function parseManifest(value: string): BoardWidgetPutParams["declared"] {
-  const parsed = JSON.parse(value) as { netOrigins?: unknown; tools?: unknown };
-  const netOrigins = Array.isArray(parsed.netOrigins)
-    ? parsed.netOrigins.filter((entry): entry is string => typeof entry === "string")
-    : undefined;
-  const tools = Array.isArray(parsed.tools)
-    ? parsed.tools.filter((entry): entry is string => typeof entry === "string")
-    : undefined;
-  return {
-    ...(netOrigins?.length ? { netOrigins } : {}),
-    ...(tools?.length ? { tools } : {}),
-  };
-}
-
-function parseDescriptor(value: string): BoardMcpAppDescriptor {
-  return JSON.parse(value) as BoardMcpAppDescriptor;
-}
-
-function rowToTab(row: SelectedBoardTabRow): BoardTab {
-  return {
-    tabId: row.tab_id,
-    title: row.title,
-    position: row.position,
-    chatDock: row.chat_dock as BoardTab["chatDock"],
-  };
-}
-
-function rowToWidget(row: SelectedBoardWidgetRow): BoardWidget {
-  const declaredSummary = createBoardDeclaredSummary(parseManifest(row.manifest));
-  return {
-    name: row.name,
-    tabId: row.tab_id,
-    ...(row.title !== null ? { title: row.title } : {}),
-    contentKind: row.content_kind as BoardWidget["contentKind"],
-    sizeW: row.size_w,
-    sizeH: row.size_h,
-    position: row.position,
-    grantState: row.grant_state as BoardWidget["grantState"],
-    revision: row.revision,
-    ...(declaredSummary ? { declaredSummary } : {}),
-  };
-}
-
-function readStoredBoard(database: BoardDatabaseHandle, sessionKey: string): StoredBoard {
-  // Write callers already hold an IMMEDIATE transaction; the shared helper nests
-  // this consistent read as a savepoint instead of issuing a second BEGIN.
-  return runSqliteDeferredTransactionSync(
-    database.db,
-    () => {
-      const db = getNodeSqliteKysely<BoardDatabase>(database.db);
-      const tabRows = executeSqliteQuerySync(
-        database.db,
-        db
-          .selectFrom("board_tabs")
-          .selectAll()
-          .where("session_key", "=", sessionKey)
-          .orderBy("position", "asc")
-          .orderBy("tab_id", "asc"),
-      ).rows as SelectedBoardTabRow[];
-      const widgetRows = executeSqliteQuerySync(
-        database.db,
-        db
-          .selectFrom("board_widgets")
-          .selectAll()
-          .where("session_key", "=", sessionKey)
-          .orderBy("tab_id", "asc")
-          .orderBy("position", "asc")
-          .orderBy("name", "asc"),
-      ).rows as SelectedBoardWidgetRow[];
-      const layout = normalizeBoardLayout({
-        tabs: tabRows.map(rowToTab),
-        widgets: widgetRows.map(rowToWidget),
-      });
-      return {
-        snapshot: {
-          sessionKey,
-          // Board existence is row-defined; deleting the last empty tab removes
-          // the board, so a later read starts again at the empty revision.
-          revision: tabRows.reduce((revision, row) => Math.max(revision, row.revision), 0),
-          ...layout,
-        },
-        tabRows,
-        widgetRows,
-      };
-    },
-    { databaseLabel: database.path, operationLabel: "board.read" },
-  );
-}
-
-function upsertTabs(
-  database: BoardDatabaseHandle,
-  previous: StoredBoard,
-  next: BoardSnapshot,
-): void {
-  const db = getNodeSqliteKysely<BoardDatabase>(database.db);
-  const createdBy = new Map(previous.tabRows.map((row) => [row.tab_id, row.created_by]));
-  for (const tab of next.tabs) {
-    executeSqliteQuerySync(
-      database.db,
-      db
-        .insertInto("board_tabs")
-        .values({
-          session_key: next.sessionKey,
-          tab_id: tab.tabId,
-          title: tab.title,
-          position: tab.position,
-          chat_dock: tab.chatDock,
-          created_by: createdBy.get(tab.tabId) ?? "agent",
-          revision: next.revision,
-        })
-        .onConflict((conflict) =>
-          conflict.columns(["session_key", "tab_id"]).doUpdateSet({
-            title: tab.title,
-            position: tab.position,
-            chat_dock: tab.chatDock,
-            revision: next.revision,
-          }),
-        ),
-    );
-  }
-}
-
-function updateWidgetLayouts(
-  database: BoardDatabaseHandle,
-  snapshot: BoardSnapshot,
-  updatedAt: number,
-): void {
-  const db = getNodeSqliteKysely<BoardDatabase>(database.db);
-  for (const widget of snapshot.widgets) {
-    executeSqliteQuerySync(
-      database.db,
-      db
-        .updateTable("board_widgets")
-        .set({
-          tab_id: widget.tabId,
-          title: widget.title ?? null,
-          size_w: widget.sizeW,
-          size_h: widget.sizeH,
-          position: widget.position,
-          updated_at: updatedAt,
-        })
-        .where("session_key", "=", snapshot.sessionKey)
-        .where("name", "=", widget.name),
-    );
-  }
-}
-
-function deleteRemovedWidgets(
-  database: BoardDatabaseHandle,
-  previous: StoredBoard,
-  next: BoardSnapshot,
-): void {
-  const db = getNodeSqliteKysely<BoardDatabase>(database.db);
-  const widgetNames = new Set(next.widgets.map((widget) => widget.name));
-  for (const row of previous.widgetRows) {
-    if (!widgetNames.has(row.name)) {
-      executeSqliteQuerySync(
-        database.db,
-        db
-          .deleteFrom("board_widgets")
-          .where("session_key", "=", next.sessionKey)
-          .where("name", "=", row.name),
-      );
-    }
-  }
-}
-
-function deleteRemovedTabs(
-  database: BoardDatabaseHandle,
-  previous: StoredBoard,
-  next: BoardSnapshot,
-): void {
-  const db = getNodeSqliteKysely<BoardDatabase>(database.db);
-  const tabIds = new Set(next.tabs.map((tab) => tab.tabId));
-  for (const row of previous.tabRows) {
-    if (!tabIds.has(row.tab_id)) {
-      executeSqliteQuerySync(
-        database.db,
-        db
-          .deleteFrom("board_tabs")
-          .where("session_key", "=", next.sessionKey)
-          .where("tab_id", "=", row.tab_id),
-      );
-    }
-  }
-}
-
-function contentFields(
-  params: BoardWidgetPutParams,
-  revision: number,
-  grantState: BoardWidget["grantState"],
-  viewGeneration: string,
-  now: number,
-) {
-  const manifest = JSON.stringify(params.declared ?? {});
-  if (params.content.kind === "html") {
-    const sha256 = createHash("sha256").update(params.content.html).digest("hex");
-    return {
-      content_kind: "html",
-      html: Buffer.from(params.content.html, "utf8"),
-      descriptor_json: null,
-      sha256,
-      view_generation: viewGeneration,
-      revision,
-      manifest,
-      grant_state: grantState,
-      granted_sha: grantState === "granted" ? sha256 : null,
-      updated_at: now,
-    };
-  }
-  const descriptorJson = JSON.stringify(params.content.descriptor);
-  const sha256 = createHash("sha256").update(descriptorJson).digest("hex");
-  return {
-    content_kind: "mcp-app",
-    html: null,
-    descriptor_json: descriptorJson,
-    sha256,
-    view_generation: null,
-    revision,
-    manifest,
-    grant_state: grantState,
-    granted_sha: grantState === "granted" ? sha256 : null,
-    updated_at: now,
-  };
-}
-
-function hasSession(database: BoardDatabaseHandle, sessionKey: string): boolean {
-  const db = getNodeSqliteKysely<BoardDatabase>(database.db);
-  return Boolean(
-    executeSqliteQuerySync(
-      database.db,
-      db
-        .selectFrom("session_entries")
-        .select("session_key")
-        .where("session_key", "=", sessionKey)
-        .limit(1),
-    ).rows[0],
-  );
-}
-
-function emptyBoardSnapshot(sessionKey: string): BoardSnapshot {
-  return { sessionKey, revision: 0, tabs: [], widgets: [] };
-}
+type PreparedBoardSession = ResolvedBoardSession & { env: NodeJS.ProcessEnv };
 
 export class SqliteBoardStore implements BoardStore {
   constructor(private readonly options: SqliteBoardStoreOptions) {}
 
-  private resolve(sessionKey: string): { agentId: string; path?: string; sessionKey: string } {
-    return this.options.resolveSession(sessionKey);
-  }
-
-  private requireExistingSession(resolved: {
-    agentId: string;
-    path?: string;
-    sessionKey: string;
-  }): void {
-    const result = withOpenClawAgentDatabaseReadOnly(
-      (database) => hasSession(database, resolved.sessionKey),
-      {
-        agentId: resolved.agentId,
-        ...(resolved.path ? { path: resolved.path } : {}),
-        env: this.options.env,
-      },
-    );
-    if (!result.found || !result.value) {
-      throw new BoardValidationError(
-        "not_found",
-        `board session not found: ${resolved.sessionKey}`,
-      );
+  private async withSession<T>(
+    target: BoardSessionTarget,
+    memoryConsumer: (store: BoardStore) => Promise<T>,
+    durableConsumer: (resolved: PreparedBoardSession) => Promise<T>,
+    missing?: () => T | Promise<T>,
+  ): Promise<T> {
+    const env = cloneEnvWithPlatformSemantics(this.options.env ?? process.env);
+    env.OPENCLAW_STATE_DIR = resolveStateDir(env);
+    const resolved = { ...(await this.options.resolveSession({ ...target })), env };
+    const assertCurrent = () => resolved.assertCurrent?.();
+    const authority = { assertCurrent, authorize: assertCurrent };
+    const scope = {
+      ...resolved,
+      storePath: resolved.path,
+      env: this.options.env ? resolved.env : undefined,
+    };
+    const memory = captureSessionActorStorageOwner(scope, authority);
+    if (!memory) {
+      return durableConsumer(resolved);
     }
+    const result = await withSessionActorStorage(
+      scope,
+      {
+        authority: memory.authority,
+        lifetime: { assertCurrent, assertReadable: assertCurrent },
+      },
+      async (binding) => ({
+        value: await memoryConsumer(createSessionActorBoardStore(() => binding)),
+      }),
+    );
+    if (result) {
+      return result.value;
+    }
+    assertCurrent();
+    if (missing) {
+      return missing();
+    }
+    throw new BoardValidationError("not_found", `board session not found: ${resolved.sessionKey}`);
   }
 
-  private prepareWrite(sessionKey: string): {
-    database: OpenClawAgentDatabase;
-    resolved: { agentId: string; path?: string; sessionKey: string };
-  } {
-    const resolved = this.resolve(sessionKey);
-    this.requireExistingSession(resolved);
-    const database = openOpenClawAgentDatabase({
+  private write<T>(
+    resolved: PreparedBoardSession,
+    options: BoardWriteOptions | undefined,
+    worker: (
+      scope: Pick<SqliteWorkerStore<BoardWriteOperations>, "execute">,
+      sessionKey: string,
+    ) => Promise<BoardWriteOutcome<T>>,
+    prepare?: () => Promise<void>,
+  ): Promise<T> {
+    if (resolved.absent) {
+      options?.assertCurrent?.();
+      resolved.assertCurrent?.();
+      resolved.absent.assertCurrent();
+      throw new IncognitoSessionMissingError();
+    }
+    const { env } = resolved;
+    const databaseOptions = {
       agentId: resolved.agentId,
-      ...(resolved.path ? { path: resolved.path } : {}),
-      env: this.options.env,
-    });
-    ensureBoardSchema(database);
-    return { database, resolved };
-  }
-
-  getSnapshot(sessionKey: string): BoardSnapshot {
-    const resolved = this.resolve(sessionKey);
-    const result = withOpenClawAgentDatabaseReadOnly(
-      (database) =>
-        hasSession(database, resolved.sessionKey)
-          ? readStoredBoard(database, resolved.sessionKey).snapshot
-          : undefined,
-      {
-        agentId: resolved.agentId,
-        ...(resolved.path ? { path: resolved.path } : {}),
-        env: this.options.env,
-      },
-    );
-    return cloneBoardSnapshot(
-      result.found && result.value ? result.value : emptyBoardSnapshot(resolved.sessionKey),
-    );
-  }
-
-  applyOps(sessionKey: string, ops: readonly BoardOp[]): BoardSnapshot {
-    if (ops.length === 0) {
-      return this.getSnapshot(sessionKey);
-    }
-    const { database, resolved } = this.prepareWrite(sessionKey);
-    return runOpenClawAgentWriteTransaction(
-      (transactionDatabase) => {
-        if (!hasSession(transactionDatabase, resolved.sessionKey)) {
+      env,
+      path: resolveOpenClawAgentSqlitePath({ ...resolved, env }),
+    };
+    const assertCurrent = () => resolved.assertCurrent?.();
+    assertCurrent();
+    return runOpenClawAgentWriteAdmission(
+      databaseOptions,
+      async (identity, assertDatabaseCurrent) => {
+        const source = await withSessionHistoryWorkerDatabase(
+          databaseOptions,
+          (reader) =>
+            reader.readExactEntries({
+              env,
+              sessionKeys: [resolved.sessionKey],
+              projection: "exact",
+              snapshotFields: [],
+              expectedIdentity: identity,
+            }),
+          sessionStoreLane,
+        );
+        assertDatabaseCurrent();
+        assertCurrent();
+        const entry = source.entries[0]?.entry;
+        if (!entry) {
           throw new BoardValidationError(
             "not_found",
             `board session not found: ${resolved.sessionKey}`,
           );
         }
-        const previous = readStoredBoard(transactionDatabase, resolved.sessionKey);
-        const layout = applyBoardOps(previous.snapshot, ops);
-        const next: BoardSnapshot = {
-          sessionKey: resolved.sessionKey,
-          revision: previous.snapshot.revision + 1,
-          ...layout,
+        const expectedSession: BoardSessionIdentity = {
+          sessionId: entry.sessionId,
+          lifecycleRevision: entry.lifecycleRevision,
         };
-        const now = Date.now();
-        upsertTabs(transactionDatabase, previous, next);
-        deleteRemovedWidgets(transactionDatabase, previous, next);
-        updateWidgetLayouts(transactionDatabase, next, now);
-        deleteRemovedTabs(transactionDatabase, previous, next);
-        return cloneBoardSnapshot(next);
-      },
-      { agentId: resolved.agentId, path: database.path, env: this.options.env },
-      { operationLabel: "board.apply-ops" },
-    );
-  }
-
-  putWidget(params: BoardWidgetPutParams): BoardSnapshot {
-    const { database, resolved } = this.prepareWrite(params.sessionKey);
-    const canonicalParams = { ...params, sessionKey: resolved.sessionKey };
-    const viewGeneration = randomBytes(16).toString("hex");
-    return runOpenClawAgentWriteTransaction(
-      (transactionDatabase) => {
-        if (!hasSession(transactionDatabase, resolved.sessionKey)) {
-          throw new BoardValidationError(
-            "not_found",
-            `board session not found: ${resolved.sessionKey}`,
-          );
+        const assertPreparedCurrent = () => {
+          assertDatabaseCurrent();
+          assertCurrent();
+        };
+        options?.assertCurrent?.();
+        if (prepare) {
+          await prepare();
         }
-        const previous = readStoredBoard(transactionDatabase, resolved.sessionKey);
-        const next = createBoardWidgetPutSnapshot(previous.snapshot, canonicalParams);
-        const widget = next.widgets.find((candidate) => candidate.name === canonicalParams.name)!;
-        const existing = previous.widgetRows.find((row) => row.name === canonicalParams.name);
-        const now = Date.now();
-        upsertTabs(transactionDatabase, previous, next);
-        const db = getNodeSqliteKysely<BoardDatabase>(transactionDatabase.db);
-        const fields = contentFields(
-          canonicalParams,
-          widget.revision,
-          widget.grantState,
-          viewGeneration,
-          now,
+        assertPreparedCurrent();
+        const publication = await openOpenClawAgentSqliteWorkerStoreV2<BoardWriteOperations>(
+          databaseOptions,
+          { version: 2, assertCurrent: assertPreparedCurrent },
+          {
+            moduleUrl: resolveRuntimeWorkerUrl(runtimeProcessEntrypoints.boardStore),
+            input: {
+              agentId: databaseOptions.agentId,
+              sessionKey: resolved.sessionKey,
+              expectedSession,
+            } satisfies BoardWorkerInput,
+          },
         );
-        executeSqliteQuerySync(
-          transactionDatabase.db,
-          db
-            .insertInto("board_widgets")
-            .values({
-              session_key: resolved.sessionKey,
-              name: canonicalParams.name,
-              tab_id: widget.tabId,
-              title: widget.title ?? null,
-              size_w: widget.sizeW,
-              size_h: widget.sizeH,
-              position: widget.position,
-              created_by: existing?.created_by ?? "agent",
-              created_at: existing?.created_at ?? now,
-              ...fields,
-            })
-            .onConflict((conflict) =>
-              conflict.columns(["session_key", "name"]).doUpdateSet({
-                tab_id: widget.tabId,
-                title: widget.title ?? null,
-                size_w: widget.sizeW,
-                size_h: widget.sizeH,
-                position: widget.position,
-                ...fields,
-              }),
-            ),
-        );
-        updateWidgetLayouts(transactionDatabase, next, now);
-        return cloneBoardSnapshot(next);
+        let outcome: Result<T, unknown>;
+        try {
+          const value = await publication.run(async (scope) => {
+            options?.assertCurrent?.();
+            let committed: BoardWriteOutcome<T>;
+            try {
+              committed = await worker(scope, resolved.sessionKey);
+            } catch (error) {
+              if (hasUnknownBoardWriteOutcome(error)) {
+                sessionChanges.emit({
+                  sessionKey: resolved.sessionKey,
+                  storePath: identity.canonicalPath,
+                });
+              }
+              throw error;
+            }
+            sessionChanges.emitBatch(committed.changes);
+            return committed.value;
+          }, assertPreparedCurrent);
+          outcome = { ok: true, value };
+        } catch (error) {
+          outcome = { ok: false, error: restoreBoardError(error) };
+        }
+        let cleanup: Result<void, unknown>;
+        try {
+          await publication.close();
+          cleanup = { ok: true, value: undefined };
+        } catch (error) {
+          cleanup = { ok: false, error };
+        }
+        if (!outcome.ok) {
+          if (!cleanup.ok) {
+            throw new AggregateError(
+              [outcome.error, cleanup.error],
+              "Board publication and cleanup failed",
+              { cause: outcome.error },
+            );
+          }
+          throw outcome.error;
+        }
+        if (!cleanup.ok) {
+          reportBoardCleanupFailure(cleanup.error);
+        }
+        return outcome.value;
       },
-      { agentId: resolved.agentId, path: database.path, env: this.options.env },
-      { operationLabel: "board.put-widget" },
+      true,
     );
   }
 
-  grant(
-    sessionKey: string,
+  async getSnapshot(target: BoardSessionTarget): Promise<BoardSnapshot> {
+    return this.useSnapshot(target, (snapshot) => snapshot);
+  }
+
+  async getSnapshotWithHtmlViewMetadata(
+    target: BoardSessionTarget,
+  ): Promise<BoardSnapshotWithHtmlViewMetadata> {
+    return this.withSession<BoardSnapshotWithHtmlViewMetadata>(
+      target,
+      (store) => store.getSnapshotWithHtmlViewMetadata(target),
+      (resolved) =>
+        this.consumeSnapshotWithHtmlViewMetadata(resolved, (snapshot) => snapshot, true),
+      () => ({
+        snapshot: { sessionKey: target.sessionKey, revision: 0, tabs: [], widgets: [] },
+        htmlViewMetadata: new Map(),
+      }),
+    );
+  }
+
+  private async consumeRead<Value, T>(
+    resolved: PreparedBoardSession,
+    worker: (
+      reader: SessionHistoryWorkerDatabase,
+      sessionKey: string,
+      env: NodeJS.ProcessEnv,
+      expectedIdentity: DatabaseFileIdentity,
+    ) => Promise<Value | undefined>,
+    consume: (value: Value | undefined, sessionKey: string) => T,
+    snapshotOnly = false,
+  ): Promise<Awaited<T>> {
+    if (resolved.absent) {
+      resolved.assertCurrent?.();
+      resolved.absent.assertCurrent();
+      const result = await consume(undefined, resolved.sessionKey);
+      resolved.assertCurrent?.();
+      resolved.absent.assertCurrent();
+      return result;
+    }
+    const env = captureSessionTranscriptStorageEnvironment(resolved.env);
+    const captured = {
+      agentId: resolved.agentId,
+      sessionKey: resolved.sessionKey,
+      env,
+      path: resolveOpenClawAgentSqlitePath({ ...resolved, env }),
+    };
+    const runInCallerContext = AsyncLocalStorage.snapshot();
+    const accept = (value: Value | undefined) => {
+      resolved.assertCurrent?.();
+      if (snapshotOnly) {
+        assertAgentDatabaseReadAdmitted(captured.agentId, { env });
+      }
+      const result = runInCallerContext(consume, value, captured.sessionKey);
+      if (isPromise(result)) {
+        void result.catch(() => {});
+      }
+      return { value: result };
+    };
+    const identity = readDatabasePathIdentitySync(captured.path);
+    if (!identity.key.startsWith("file:")) {
+      const result = await runOpenClawAgentBoardReadAdmission(captured, async () =>
+        accept(undefined),
+      );
+      return await result.value;
+    }
+    const result = await withSessionHistoryWorkerDatabase(
+      { ...captured, path: identity.canonicalPath, requestedPaths: [captured.path] },
+      (reader) =>
+        runOpenClawAgentBoardReadAdmission(
+          captured,
+          async () => {
+            resolved.assertCurrent?.();
+            const value = await worker(reader, captured.sessionKey, env, identity);
+            reader.assertCurrent();
+            return accept(value);
+          },
+          snapshotOnly,
+        ),
+      sessionStoreLane,
+    ).catch((error: unknown) => {
+      throw restoreBoardError(error);
+    });
+    return await result.value;
+  }
+
+  async useSnapshot<T>(
+    target: BoardSessionTarget,
+    consume: (snapshot: BoardSnapshot) => T,
+  ): Promise<Awaited<T>> {
+    return await this.withSession(
+      target,
+      (store) => store.useSnapshot(target, consume),
+      (resolved) =>
+        this.consumeSnapshotWithHtmlViewMetadata(resolved, ({ snapshot }) => consume(snapshot)),
+      async () => consume({ sessionKey: target.sessionKey, revision: 0, tabs: [], widgets: [] }),
+    );
+  }
+
+  async useWidgetDocument<T>(
+    target: BoardSessionTarget,
+    name: string,
+    consume: (document: BoardWidgetDocument | undefined) => T,
+  ): Promise<Awaited<T>> {
+    return await this.withSession(
+      target,
+      (store) => store.useWidgetDocument(target, name, consume),
+      (resolved) => this.consumeWidgetDocument(resolved, name, consume),
+      async () => consume(undefined),
+    );
+  }
+
+  private consumeSnapshotWithHtmlViewMetadata<T>(
+    resolved: PreparedBoardSession,
+    consume: (snapshot: BoardSnapshotWithHtmlViewMetadata) => T,
+    snapshotOnly = false,
+  ): Promise<Awaited<T>> {
+    return this.consumeRead(
+      resolved,
+      (reader, sessionKey, env, expectedIdentity) =>
+        reader.readBoardSnapshot({ sessionKey, env, expectedIdentity }),
+      (stored, sessionKey) =>
+        consume(
+          stored ?? {
+            snapshot: { sessionKey, revision: 0, tabs: [], widgets: [] },
+            htmlViewMetadata: new Map(),
+          },
+        ),
+      snapshotOnly,
+    );
+  }
+
+  async applyOps(
+    target: BoardSessionTarget,
+    ops: readonly BoardOp[],
+    options?: BoardWriteOptions,
+  ): Promise<BoardSnapshot> {
+    if (ops.length === 0) {
+      return this.getSnapshot(target);
+    }
+    const capturedOps = structuredClone(ops);
+    return this.withSession(
+      target,
+      (store) => store.applyOps(target, capturedOps, options),
+      (resolved) =>
+        this.write(resolved, options, (scope, sessionKey) =>
+          scope.execute({
+            type: "boards.applyOps",
+            input: { sessionKey, ops: capturedOps },
+          }),
+        ),
+    );
+  }
+
+  async putWidget(params: BoardWidgetMaterializedPutParams, options?: BoardWidgetWriteOptions) {
+    let preparedParams = structuredClone(params);
+    return this.withSession(
+      params,
+      (store) => store.putWidget(preparedParams, options),
+      (resolved) => {
+        const viewGeneration = randomBytes(16).toString("hex");
+        const content = preparedParams.content;
+        const resolveInteraction = options?.resolveMcpAppInteraction;
+        const prepare =
+          content.kind === "mcp-app" && content.interactive && resolveInteraction
+            ? async () => {
+                if (!(await resolveInteraction())) {
+                  preparedParams = {
+                    ...preparedParams,
+                    content: { ...content, interactive: false },
+                    declared: undefined,
+                  };
+                }
+              }
+            : undefined;
+        return this.write(
+          resolved,
+          options,
+          (scope, sessionKey) =>
+            scope.execute({
+              type: "boards.putWidget",
+              input: { sessionKey, params: preparedParams, viewGeneration },
+            }),
+          prepare,
+        );
+      },
+    );
+  }
+
+  async grant(
+    target: BoardSessionTarget,
     name: string,
     decision: "granted" | "rejected",
     revision: number,
-  ): BoardSnapshot {
-    const { database, resolved } = this.prepareWrite(sessionKey);
-    return runOpenClawAgentWriteTransaction(
-      (transactionDatabase) => {
-        if (!hasSession(transactionDatabase, resolved.sessionKey)) {
-          throw new BoardValidationError(
-            "not_found",
-            `board session not found: ${resolved.sessionKey}`,
-          );
-        }
-        const previous = readStoredBoard(transactionDatabase, resolved.sessionKey);
-        const next = createBoardGrantSnapshot(previous.snapshot, name, decision, revision);
-        upsertTabs(transactionDatabase, previous, next);
-        const row = previous.widgetRows.find((candidate) => candidate.name === name)!;
-        const db = getNodeSqliteKysely<BoardDatabase>(transactionDatabase.db);
-        executeSqliteQuerySync(
-          transactionDatabase.db,
-          db
-            .updateTable("board_widgets")
-            .set({
-              grant_state: decision,
-              granted_sha: decision === "granted" ? row.sha256 : null,
-              updated_at: Date.now(),
-            })
-            .where("session_key", "=", resolved.sessionKey)
-            .where("name", "=", name),
-        );
-        return cloneBoardSnapshot(next);
-      },
-      { agentId: resolved.agentId, path: database.path, env: this.options.env },
-      { operationLabel: "board.grant-widget" },
+    instanceId?: string,
+    options?: BoardWriteOptions,
+  ): Promise<BoardSnapshot> {
+    return this.withSession(
+      target,
+      (store) => store.grant(target, name, decision, revision, instanceId, options),
+      (resolved) =>
+        this.write(resolved, options, (scope, sessionKey) =>
+          scope.execute({
+            type: "boards.grant",
+            input: { sessionKey, name, decision, revision, instanceId },
+          }),
+        ),
     );
   }
 
-  readWidgetHtml(sessionKey: string, name: string): BoardWidgetDocument | undefined {
-    const resolved = this.resolve(sessionKey);
-    const result = withOpenClawAgentDatabaseReadOnly(
-      (database) => {
-        if (!hasSession(database, resolved.sessionKey)) {
-          return undefined;
-        }
-        const db = getNodeSqliteKysely<BoardDatabase>(database.db);
-        const row = executeSqliteQuerySync(
-          database.db,
-          db
-            .selectFrom("board_widgets")
-            .select([
-              "content_kind",
-              "html",
-              "descriptor_json",
-              "revision",
-              "sha256",
-              "view_generation",
-              "grant_state",
-            ])
-            .where("session_key", "=", resolved.sessionKey)
-            .where("name", "=", name)
-            .limit(1),
-        ).rows[0];
-        if (!row) {
-          return undefined;
-        }
-        if (row.content_kind === "html" && row.html !== null && row.view_generation !== null) {
-          return {
-            html: Buffer.from(row.html).toString("utf8"),
-            revision: row.revision,
-            sha256: row.sha256,
-            viewGeneration: row.view_generation,
-            grantState: row.grant_state as BoardWidget["grantState"],
-          };
-        }
-        if (row.content_kind === "mcp-app" && row.descriptor_json !== null) {
-          return { descriptor: parseDescriptor(row.descriptor_json), revision: row.revision };
-        }
-        return undefined;
-      },
-      {
-        agentId: resolved.agentId,
-        ...(resolved.path ? { path: resolved.path } : {}),
-        env: this.options.env,
-      },
+  private consumeWidgetDocument<T>(
+    resolved: PreparedBoardSession,
+    name: string,
+    consume: (document: BoardWidgetDocument | undefined) => T,
+    contentKind?: "mcp-app",
+  ): Promise<Awaited<T>> {
+    return this.consumeRead(
+      resolved,
+      (reader, sessionKey, env, expectedIdentity) =>
+        reader.readBoardWidgetDocument({ sessionKey, name, contentKind, env, expectedIdentity }),
+      consume,
     );
-    return result.found ? result.value : undefined;
   }
 
-  listSessionsWithBoards(): string[] {
-    const sessionKeys = new Set<string>();
-    const agentIds = new Set(
-      listOpenClawRegisteredAgentDatabases({ env: this.options.env }).map(
-        (registered) => registered.agentId,
-      ),
+  async readWidgetMcpApp(
+    target: BoardSessionTarget,
+    name: string,
+  ): Promise<BoardWidgetMcpAppDocument | undefined> {
+    return this.withSession(
+      target,
+      (store) => store.readWidgetMcpApp(target, name),
+      (resolved) =>
+        this.consumeWidgetDocument(
+          resolved,
+          name,
+          (document) => (document && "descriptor" in document ? document : undefined),
+          "mcp-app",
+        ),
+      () => undefined,
     );
-    for (const agentId of agentIds) {
-      const canonicalPath =
-        this.resolve(`agent:${agentId}:main`).path ??
-        resolveOpenClawAgentSqlitePath({ agentId, env: this.options.env });
-      const result = withOpenClawAgentDatabaseReadOnly(
-        (database) => {
-          const db = getNodeSqliteKysely<BoardDatabase>(database.db);
-          return executeSqliteQuerySync(
-            database.db,
-            db.selectFrom("board_tabs").select("session_key").distinct(),
-          ).rows;
-        },
-        { agentId, path: canonicalPath, env: this.options.env },
-      );
-      if (result.found) {
-        for (const row of result.value) {
-          sessionKeys.add(row.session_key);
-        }
-      }
-    }
-    return [...sessionKeys].toSorted();
   }
 }

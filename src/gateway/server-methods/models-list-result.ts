@@ -1,577 +1,714 @@
-// Model list result building resolves visible model catalogs for an agent and
-// strips runtime-only provider params before sending the browse API payload.
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
-import {
-  resolveAgentDir,
-  resolveAgentEffectiveModelPrimary,
-  resolveAgentWorkspaceDir,
-  resolveDefaultAgentId,
-} from "../../agents/agent-scope.js";
-import { loadAuthProfileStoreWithoutExternalProfiles } from "../../agents/auth-profiles.js";
+import type {
+  ModelChoice,
+  ModelsListResult,
+} from "../../../packages/gateway-protocol/src/schema/model-catalog.js";
+import { resolveAgentEntry } from "../../agents/agent-scope-config.js";
+import { resolveAgentWorkspaceDir, resolveAmbientOwnerAgentId } from "../../agents/agent-scope.js";
+import { resolveConfiguredModelEntries } from "../../agents/configured-model-entries.js";
 import { DEFAULT_PROVIDER } from "../../agents/defaults.js";
-import { resolveAgentHarnessPolicy } from "../../agents/harness/policy.js";
+import { resolveFastModeState } from "../../agents/fast-mode.js";
+import type { ModelAuthAvailabilityEvaluation } from "../../agents/model-auth-availability.js";
+import { projectModelCatalogAccessPrograms } from "../../agents/model-catalog-access-programs.js";
 import {
-  createModelAuthAvailabilityResolver,
-  type ModelAuthAvailability,
-  type ModelAuthAvailabilityEvaluation,
-  type ModelAuthAvailabilityResolver,
-} from "../../agents/model-auth-availability.js";
-import { hasSyntheticLocalProviderAuthConfig } from "../../agents/model-auth.js";
-import {
-  buildProviderConfigModelCatalogForBrowse,
-  loadModelCatalogSnapshotForBrowse,
-  type ModelCatalogBrowseView,
-} from "../../agents/model-catalog-browse.js";
-import {
-  findModelCatalogRouteDonor,
-  projectModelCatalogEntryForRoute,
-  resolveConfiguredModelCatalogOverrides,
-} from "../../agents/model-catalog-route.js";
+  createModelCatalogDecisions,
+  prepareModelCatalogDecisions,
+  resolveCatalogDecisionRuntime,
+  type ModelCatalogDecisionParams,
+} from "../../agents/model-catalog-decisions.js";
+import { createModelPickerRecommendationRank } from "../../agents/model-catalog-order.js";
+import { prepareModelCatalogView } from "../../agents/model-catalog-view.js";
 import {
   resolveLogicalModelCatalogEntryState,
-  resolveLogicalVisibleModelCatalog,
+  prepareLogicalVisibleModelCatalog,
 } from "../../agents/model-catalog-visibility.js";
-import type { ModelCatalogSnapshot } from "../../agents/model-catalog.types.js";
 import type { ModelCatalogEntry } from "../../agents/model-catalog.types.js";
-import { resolveCliRuntimeExecutionProvider } from "../../agents/model-runtime-aliases.js";
+import { createModelSpeedPolicyResolver } from "../../agents/model-fast-mode.js";
+import { modelKey } from "../../agents/model-ref-shared.js";
+import {
+  omitCliRuntimeAliasTwins,
+  resolveCliRuntimeTwinRoute,
+  type CliRuntimeTwinRoute,
+} from "../../agents/model-runtime-aliases.js";
+import { dedupeModelCatalogEntries } from "../../agents/model-selection-shared.js";
 import {
   createModelVisibilityPolicy,
   RUNTIME_MODEL_VISIBILITY_NORMALIZATION,
 } from "../../agents/model-visibility-policy.js";
 import {
-  createOpenAIModelRoutesResolver,
-  openAIModelCatalogRoutePolicy,
+  createModelCatalogIdentityKeyResolver,
+  resolveModelCatalogIdentityKey,
 } from "../../agents/openai-model-routes.js";
-import { resolveProviderIdForAuth } from "../../agents/provider-auth-aliases.js";
+import { prepareOperatorModelPolicy } from "../../agents/operator-model-policy.js";
+import { publishedModelCatalogOwnerMatchesAgent } from "../../agents/prepared-model-catalog-owner.js";
+import { copyPreparedModelFullCatalogAuth } from "../../agents/prepared-model-runtime-auth.js";
+import {
+  PreparedModelRuntimeOwnerNotPublishedError,
+  PreparedModelRuntimePublicationSupersededError,
+} from "../../agents/prepared-model-runtime.errors.js";
+import { isPreparedModelCatalogFull } from "../../agents/prepared-model-runtime.full-catalog.js";
+import { preparedModelRuntimeConfigsMatch } from "../../agents/prepared-model-runtime.js";
+import { resolveSessionModelRef } from "../../agents/session-model-ref.js";
 import { resolveDefaultAgentWorkspaceDir } from "../../agents/workspace.js";
+import { createThinkingCatalogResolver } from "../../auto-reply/thinking.js";
 import { getRuntimeConfigSourceSnapshot } from "../../config/config.js";
-import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { loadPluginRegistrySnapshotWithMetadata } from "../../plugins/plugin-registry.js";
-import { resolveManifestProviderAuthChoices } from "../../plugins/provider-auth-choices.js";
-import type { GatewayAgentRuntime } from "../../shared/session-types.js";
-import type { GatewayRequestContext } from "./types.js";
+import { captureRuntimeConfig } from "../../config/runtime-source-projection.js";
+import { resolveProviderModelCatalogId } from "../../plugins/provider-model-routes.js";
+import { withPluginRuntimeRegistryScope } from "../../plugins/runtime/gateway-request-scope.js";
+import { withCurrentReadAuthority } from "../../shared/current-read-authority.js";
+import { readDeclaredProviderNames } from "../provider-presentation.js";
+import { loadDeferredCatalog } from "../server-model-catalog-auth.js";
+import { resolveGatewayModelThinkingProfile } from "../session-utils-model.js";
+import { projectWorkerPlacementAgentRuntime } from "../worker-environments/placement-session-runtime.js";
+import { prepareChatAccountSelection } from "./chat-account-selection.js";
+import type { ChatMetadataSessionEntry } from "./chat-metadata-contract.js";
+import { resolveSessionCatalogProfiles } from "./chat-metadata-session-projection.js";
+import { resolveModelProviderCapabilities } from "./model-provider-capabilities.js";
+import { createModelsListProviderFilter, listDecisionModels } from "./models-list-capabilities.js";
+import { readModelsListCatalog } from "./models-list-catalog.js";
+import type { BuildModelsListResultParams } from "./models-list-context.js";
+import {
+  buildPublicModelProjection,
+  projectModelCatalogRefreshStatus,
+  projectModelServiceTiers,
+  projectProviderCatalogOutcomes,
+  retainModelChoiceAccountPin,
+} from "./models-list-public-projection.js";
+import { resolveDefaultModelsPreview } from "./models-list-result.default-models.js";
+import { prepareModelPickerRuntimeProjection } from "./models-list-runtime-choices.js";
 
-type ModelsListView = ModelCatalogBrowseView;
-type ModelsListEntry = Pick<
-  ModelCatalogEntry,
-  "alias" | "contextWindow" | "id" | "input" | "name" | "provider" | "reasoning"
-> & { available?: boolean };
-type ModelsListEntryWithCapabilities = ModelsListEntry & {
-  agentRuntime?: GatewayAgentRuntime;
-  apiKeySupported?: boolean;
+type StatedRuntimeModelChoice = ModelChoice & {
+  agentRuntime: NonNullable<ModelChoice["agentRuntime"]>;
 };
-type ApiKeyProviderCapabilities = {
-  providers: ReadonlyMap<string, boolean>;
-  resolveProvider(provider: string): string;
+
+type PreparedModelsListResult = {
+  read: () => ModelsListResult;
+  isCurrent: () => boolean;
 };
-type ModelsListAvailability = ModelAuthAvailability;
-type ModelsListEntryEvaluation = ModelAuthAvailabilityEvaluation;
 
-let loggedSlowModelsListCatalog = false;
-
-// Unknown views are rejected by protocol validation first; this helper keeps the
-// handler default explicit for older clients that omit the field.
-function resolveModelsListView(params: Record<string, unknown>): ModelsListView {
-  const view = params.view;
-  return view === "configured" || view === "provider-config" || view === "all" ? view : "default";
-}
-
-function resolvePositiveSafeInteger(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
-}
-
-// Project explicitly onto the public protocol shape. Concrete route, base URL,
-// auth, and cost facts stay private; runtime intent is attached separately.
-function buildPublicModelProjection(entry: ModelCatalogEntry): ModelsListEntry {
-  const contextWindow = resolvePositiveSafeInteger(entry.contextWindow);
-  return {
-    id: entry.id,
-    name: entry.name,
-    provider: entry.provider,
-    ...(entry.alias ? { alias: entry.alias } : {}),
-    ...(contextWindow ? { contextWindow } : {}),
-    ...(typeof entry.reasoning === "boolean" ? { reasoning: entry.reasoning } : {}),
-  };
-}
-
-function resolveModelChoiceAgentRuntime(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  entry: ModelCatalogEntry;
-}): GatewayAgentRuntime | undefined {
-  const harnessPolicy = resolveAgentHarnessPolicy({
-    provider: params.entry.provider,
-    modelId: params.entry.id,
-    modelApi: params.entry.api,
-    modelBaseUrl: params.entry.baseUrl,
-    config: params.cfg,
-    agentId: params.agentId,
-  });
-  if (harnessPolicy.runtime === "auto") {
-    return undefined;
-  }
-  return {
-    id: harnessPolicy.runtime,
-    source: harnessPolicy.runtimeSource ?? "implicit",
-  };
-}
-
-function listEnabledSyntheticAuthProviderRefs(params: {
-  cfg: OpenClawConfig;
-  workspaceDir: string;
-}): readonly string[] {
-  const result = loadPluginRegistrySnapshotWithMetadata({
-    config: params.cfg,
-    workspaceDir: params.workspaceDir,
-    env: process.env,
-  });
-  if (result.source !== "persisted" && result.source !== "provided") {
-    return [];
-  }
-  return result.snapshot.plugins
-    .filter((plugin) => plugin.enabled)
-    .flatMap((plugin) => plugin.syntheticAuthRefs ?? []);
-}
-
-function createModelsListAuthResolver(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  includeOpenAIExternalProfiles: boolean;
-  workspaceDir: string;
-  routeResolverFactory?: typeof createOpenAIModelRoutesResolver;
-}): ModelAuthAvailabilityResolver {
-  const agentDir = resolveAgentDir(params.cfg, params.agentId);
-  // Browse reads persisted auth because another CLI process may have refreshed
-  // it after the Gateway execution snapshot was built.
-  const authStore = loadAuthProfileStoreWithoutExternalProfiles(agentDir, {
-    allowKeychainPrompt: false,
-  });
-  return createModelAuthAvailabilityResolver({
-    cfg: params.cfg,
-    authStore,
-    agentDir,
-    workspaceDir: params.workspaceDir,
-    env: process.env,
-    skipSetupProviderFallback: true,
-    syntheticAuthProviderRefs: listEnabledSyntheticAuthProviderRefs(params),
-    externalCliProviderIds: params.includeOpenAIExternalProfiles ? ["openai"] : [],
-    routeResolverFactory: params.routeResolverFactory,
-  });
-}
-
-function resolveLegacyEntryAvailability(params: {
-  authResolver: ModelAuthAvailabilityResolver;
-  entry: ModelCatalogEntry;
-  primaryAvailability: ModelsListAvailability;
-  cfg: OpenClawConfig;
-  agentId: string;
-}): ModelsListAvailability {
-  if (params.primaryAvailability === true) {
-    return true;
-  }
-  let available = params.primaryAvailability;
-  const runtimeProvider = resolveCliRuntimeExecutionProvider({
-    provider: params.entry.provider,
-    cfg: params.cfg,
-    agentId: params.agentId,
-    modelId: params.entry.id,
-  });
-  if (
-    runtimeProvider &&
-    normalizeProviderId(runtimeProvider) !== normalizeProviderId(params.entry.provider)
-  ) {
-    const runtimeAvailable = params.authResolver.resolveProviderAuthAvailability(runtimeProvider);
-    if (runtimeAvailable === true) {
-      return true;
-    }
-    if (available === false && runtimeAvailable === undefined) {
-      available = undefined;
-    }
-  }
-  return available;
-}
-
-function createModelsListEntryEvaluator(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  authResolver: ModelAuthAvailabilityResolver;
-  preferredProfileId?: string;
-  lockedProfileId?: string;
-}): (
-  entry: ModelCatalogEntry,
-  routeVariants?: readonly ModelCatalogEntry[],
-) => Promise<ModelsListEntryEvaluation> {
-  const pending = new Map<string, Promise<ModelsListEntryEvaluation>>();
-  return (entry, routeVariants = [entry]) => {
-    const identity = openAIModelCatalogRoutePolicy.resolveIdentity(entry);
-    const cacheKey = resolveGatewayModelCatalogRouteKey(entry);
-    const cached = pending.get(cacheKey);
-    if (cached) {
-      return cached;
-    }
-    const next = Promise.resolve().then(() => {
-      const evaluation = params.authResolver.evaluateModelAuth(entry.provider, {
-        modelId: identity?.id ?? entry.id,
-        ...(params.preferredProfileId ? { preferredProfileId: params.preferredProfileId } : {}),
-        ...(params.lockedProfileId ? { lockedProfileId: params.lockedProfileId } : {}),
-        observedRoutes: routeVariants.map((variant) => ({
-          api: variant.api,
-          baseUrl: variant.baseUrl,
-        })),
-      });
-      return evaluation.routeResolution === null && normalizeProviderId(entry.provider) !== "openai"
-        ? {
-            ...evaluation,
-            availability: resolveLegacyEntryAvailability({
-              authResolver: params.authResolver,
-              entry,
-              primaryAvailability: evaluation.availability,
-              cfg: params.cfg,
-              agentId: params.agentId,
-            }),
-          }
-        : evaluation;
-    });
-    pending.set(cacheKey, next);
-    return next;
-  };
-}
-
-function resolveGatewayModelCatalogRouteKey(entry: ModelCatalogEntry): string {
-  return (
-    openAIModelCatalogRoutePolicy.resolveIdentity(entry)?.key ??
-    `${normalizeProviderId(entry.provider)}/${entry.id}`
-  );
-}
-
-function resolveProviderConfigInventoryEntries(params: {
-  authoredEntries: readonly ModelCatalogEntry[];
-  canonicalEntries: readonly ModelCatalogEntry[];
-}): ModelCatalogEntry[] {
-  const canonicalByKey = new Map<string, ModelCatalogEntry>();
-  for (const entry of params.canonicalEntries) {
-    const key = resolveGatewayModelCatalogRouteKey(entry);
-    if (!canonicalByKey.has(key)) {
-      canonicalByKey.set(key, entry);
-    }
-  }
-  const seen = new Set<string>();
-  const inventory: ModelCatalogEntry[] = [];
-  for (const authoredEntry of params.authoredEntries) {
-    const key = resolveGatewayModelCatalogRouteKey(authoredEntry);
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    // Authored config owns inventory membership. Canonical catalog rows own
-    // route metadata; configured logical overrides are applied by the projector.
-    inventory.push(canonicalByKey.get(key) ?? authoredEntry);
-  }
-  return inventory;
-}
-
-/** Builds one per-agent, snapshot-scoped route projection for Gateway thinking metadata. */
-export function createGatewayAgentModelCatalogProjector(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  snapshot: ModelCatalogSnapshot;
-  preferredProfileId?: string;
-  lockedProfileId?: string;
-  routeResolverFactory?: typeof createOpenAIModelRoutesResolver;
-}) {
-  const defaultModel = resolveAgentEffectiveModelPrimary(params.cfg, params.agentId);
-  const visibilityPolicy = createModelVisibilityPolicy({
-    cfg: params.cfg,
-    catalog: params.snapshot.entries,
-    defaultProvider: DEFAULT_PROVIDER,
-    defaultModel,
-    agentId: params.agentId,
-    ...RUNTIME_MODEL_VISIBILITY_NORMALIZATION,
-  });
-  const workspaceDir =
-    resolveAgentWorkspaceDir(params.cfg, params.agentId) ?? resolveDefaultAgentWorkspaceDir();
-  const projectionCatalog =
-    params.snapshot.routeVariants.length > 0
-      ? params.snapshot.routeVariants
-      : params.snapshot.entries;
-  const routeVariantsByKey = new Map<string, ModelCatalogEntry[]>();
-  for (const entry of projectionCatalog) {
-    const key = resolveGatewayModelCatalogRouteKey(entry);
-    const variants = routeVariantsByKey.get(key) ?? [];
-    variants.push(entry);
-    routeVariantsByKey.set(key, variants);
-  }
-  const resolveRouteVariants = (entry: ModelCatalogEntry) =>
-    routeVariantsByKey.get(resolveGatewayModelCatalogRouteKey(entry)) ?? [entry];
-  const logicalEntries: ModelCatalogEntry[] = [];
-  const logicalEntryKeys = new Set<string>();
-  for (const entry of params.snapshot.entries) {
-    const key = resolveGatewayModelCatalogRouteKey(entry);
-    if (!logicalEntryKeys.has(key)) {
-      logicalEntryKeys.add(key);
-      logicalEntries.push(entry);
-    }
-  }
-  const authResolver = createModelsListAuthResolver({
-    cfg: params.cfg,
-    agentId: params.agentId,
-    includeOpenAIExternalProfiles:
-      projectionCatalog.some((entry) => normalizeProviderId(entry.provider) === "openai") ||
-      [...visibilityPolicy.configuredKeys].some((key) => key.startsWith("openai/")),
-    workspaceDir,
-    routeResolverFactory: params.routeResolverFactory,
-  });
-  const evaluateEntry = createModelsListEntryEvaluator({
-    cfg: params.cfg,
-    agentId: params.agentId,
-    authResolver,
-    ...(params.preferredProfileId ? { preferredProfileId: params.preferredProfileId } : {}),
-    ...(params.lockedProfileId ? { lockedProfileId: params.lockedProfileId } : {}),
-  });
-  let projectedCatalog: Promise<ModelCatalogEntry[]> | undefined;
-  return {
-    evaluateEntry,
-    projectCatalog: () =>
-      (projectedCatalog ??= Promise.all(
-        logicalEntries.map(async (entry) => {
-          const routeVariants = resolveRouteVariants(entry);
-          const evaluation = await evaluateEntry(entry, routeVariants);
-          const state = resolveLogicalModelCatalogEntryState({
-            entry,
-            evaluation,
-            routePolicy: openAIModelCatalogRoutePolicy,
-          });
-          const overrides = resolveConfiguredModelCatalogOverrides({
-            cfg: params.cfg,
-            entry,
-            policy: openAIModelCatalogRoutePolicy,
-          });
-          const projected = projectModelCatalogEntryForRoute({
-            entry,
-            projection: state.routeProjection,
-            catalog: routeVariants,
-            ...(overrides ? { overrides } : {}),
-          });
-          if (state.routeProjection.kind !== "selected") {
-            return projected;
-          }
-          const donor = findModelCatalogRouteDonor({
-            entry,
-            route: state.routeProjection.route,
-            policy: openAIModelCatalogRoutePolicy,
-            catalog: routeVariants,
-          });
-          if (donor && Object.hasOwn(donor, "compat")) {
-            projected.compat = donor.compat;
-          }
-          if (donor && Object.hasOwn(donor, "params")) {
-            projected.params = donor.params;
-          }
-          return projected;
-        }),
-      )),
-  };
-}
-
-async function buildPublicModelsListEntries(params: {
-  catalog: ModelCatalogEntry[];
-  cfg: OpenClawConfig;
-  agentId: string;
-  evaluateEntry(entry: ModelCatalogEntry): Promise<ModelsListEntryEvaluation>;
-  includeInput?: boolean;
-  preserveUnknownAvailability?: boolean;
-  apiKeyCapabilities?: ApiKeyProviderCapabilities;
-}): Promise<ModelsListEntryWithCapabilities[]> {
-  return await Promise.all(
-    params.catalog.map(async (entry): Promise<ModelsListEntryWithCapabilities> => {
-      const evaluation = await params.evaluateEntry(entry);
-      const publicEntry = buildPublicModelProjection(entry);
-      const syntheticLocalAvailable =
-        evaluation.availability === undefined &&
-        evaluation.routeResolution === null &&
-        normalizeProviderId(entry.provider) !== "openai" &&
-        hasSyntheticLocalProviderAuthConfig({ cfg: params.cfg, provider: entry.provider });
-      const available = evaluation.availability ?? (syntheticLocalAvailable ? true : undefined);
-      // Legacy views keep emitting a boolean because existing clients treat
-      // omission as selectable. Inventory consumers preserve unknown state.
-      const capabilityProvider = params.apiKeyCapabilities?.resolveProvider(entry.provider);
-      const agentRuntime = resolveModelChoiceAgentRuntime({
-        cfg: params.cfg,
-        agentId: params.agentId,
-        entry,
-      });
-      return {
-        ...publicEntry,
-        ...(agentRuntime ? { agentRuntime } : {}),
-        ...(capabilityProvider && params.apiKeyCapabilities?.providers.has(capabilityProvider)
-          ? {
-              apiKeySupported: params.apiKeyCapabilities.providers.get(capabilityProvider) === true,
-            }
-          : {}),
-        ...(params.includeInput && entry.input?.length ? { input: entry.input } : {}),
-        ...(params.preserveUnknownAvailability && available === undefined
-          ? {}
-          : { available: available ?? false }),
-      };
-    }),
-  );
-}
-
-function apiKeyProviderCapabilities(params: {
-  cfg: OpenClawConfig;
-  workspaceDir: string;
-}): ApiKeyProviderCapabilities {
-  const capabilities = new Map<string, boolean>();
-  const resolveProvider = (provider: string) =>
-    resolveProviderIdForAuth(provider, {
-      config: params.cfg,
-      workspaceDir: params.workspaceDir,
-      env: process.env,
-      includeUntrustedWorkspacePlugins: false,
-    });
-  for (const choice of resolveManifestProviderAuthChoices({
-    config: params.cfg,
-    workspaceDir: params.workspaceDir,
-    env: process.env,
-    includeUntrustedWorkspacePlugins: false,
-  })) {
-    const provider = resolveProvider(choice.providerId);
-    capabilities.set(
-      provider,
-      capabilities.get(provider) === true || choice.methodId === "api-key",
+export async function buildModelsListResult(
+  params: BuildModelsListResultParams,
+): Promise<ModelsListResult> {
+  const prepared = await prepareModelsListResult(params);
+  if (!prepared.isCurrent()) {
+    throw new PreparedModelRuntimePublicationSupersededError(
+      "Model catalog changed while preparing this result. Retry the request.",
     );
   }
-  return { providers: capabilities, resolveProvider };
+  params.readScope?.draftAccountSelection?.assertCurrent();
+  return prepared.read();
 }
 
-export async function buildModelsListResult(params: {
-  context: GatewayRequestContext;
-  agentId?: string;
-  params: Record<string, unknown>;
-  preloadedCatalog?: ModelCatalogSnapshot;
-  catalogProjector?: ReturnType<typeof createGatewayAgentModelCatalogProjector>;
-  routeResolverFactory?: typeof createOpenAIModelRoutesResolver;
-}): Promise<{ models: ModelsListEntryWithCapabilities[] }> {
-  const cfg = params.context.getRuntimeConfig();
-  const agentId = params.agentId ?? resolveDefaultAgentId(cfg);
-  const workspaceDir = resolveAgentWorkspaceDir(cfg, agentId) ?? resolveDefaultAgentWorkspaceDir();
-  const view = resolveModelsListView(params.params);
-  const snapshot = await loadModelCatalogSnapshotForBrowse({
-    cfg,
-    view,
-    loadCatalog: async (loadParams) => {
-      const readOnlyLoad = loadParams.readOnly ?? true;
-      if (params.preloadedCatalog && readOnlyLoad) {
-        return params.preloadedCatalog;
-      }
-      return await params.context.loadGatewayModelCatalogSnapshot(loadParams);
-    },
-    onTimeout: (timeoutMs) => {
-      if (loggedSlowModelsListCatalog) {
-        return;
-      }
-      loggedSlowModelsListCatalog = true;
-      params.context.logGateway.debug(
-        `models.list continuing without model catalog after ${timeoutMs}ms`,
-      );
-    },
-  });
-  const catalog = snapshot.entries;
-  const routeVariants = snapshot.routeVariants;
-  const includeProviderCapabilities = params.params.includeProviderCapabilities === true;
-  const capableProviders = includeProviderCapabilities
-    ? apiKeyProviderCapabilities({ cfg, workspaceDir })
-    : undefined;
-  if (view === "provider-config") {
-    const sourceConfig = getRuntimeConfigSourceSnapshot() ?? cfg;
-    const authoredEntries = buildProviderConfigModelCatalogForBrowse({
-      cfg: sourceConfig,
-      workspaceDir,
+export async function prepareModelsListResult({
+  preparationAuthority,
+  ...params
+}: BuildModelsListResultParams): Promise<PreparedModelsListResult> {
+  const { source } = params;
+  const scope = params.readScope;
+  const publicationScope = params.publicationScope ?? scope;
+  const draft = scope?.draftAccountSelection;
+  const authority =
+    preparationAuthority ??
+    (draft
+      ? {
+          withCurrent: publicationScope?.withCurrent,
+          assertCurrent: () => {
+            draft.assertCurrent();
+            publicationScope?.assertCurrent?.();
+          },
+        }
+      : publicationScope);
+  const sessionEntry: ChatMetadataSessionEntry | undefined = draft
+    ? { authProfileOverride: draft.authProfileId, authProfileOverrideSource: "user" }
+    : scope?.sessionEntry;
+  const useRequesterDefaults = !scope?.sessionKey && !scope?.sessionEntry;
+  draft?.assertCurrent();
+  const publishedOwner = source.kind === "published" ? source.owner : undefined;
+  const initialConfig =
+    source.kind === "published" ? source.owner.config : source.context.getRuntimeConfig();
+  const initialAgentId = resolveAmbientOwnerAgentId(initialConfig, params.agentId);
+  const profiles = resolveSessionCatalogProfiles(sessionEntry, initialConfig, initialAgentId);
+  const view = params.params.view ?? "default";
+  const refresh = params.params.refresh === true;
+  const preloadedCatalog =
+    params.preloadedCatalog?.agentId === initialAgentId &&
+    preparedModelRuntimeConfigsMatch(params.preloadedCatalog.config, initialConfig)
+      ? params.preloadedCatalog
+      : undefined;
+  const usedPreloadedCatalog =
+    preloadedCatalog !== undefined && params.catalogProjector !== undefined;
+  if (source.kind === "gateway" && refresh && !params.preloadedOnly) {
+    await loadDeferredCatalog(source.context, initialAgentId, {
+      readOnly: false,
+      refreshFullCatalog: params.waitForCatalogRefresh ? "wait" : true,
+      ...(params.params.provider ? { providerDiscoveryProviderIds: [params.params.provider] } : {}),
     });
-    const inventorySnapshot = {
-      entries: resolveProviderConfigInventoryEntries({
-        authoredEntries,
-        canonicalEntries: catalog,
-      }),
-      routeVariants,
-    };
-    const inventoryProjector = createGatewayAgentModelCatalogProjector({
-      cfg,
-      agentId,
-      snapshot: inventorySnapshot,
-      ...(params.routeResolverFactory ? { routeResolverFactory: params.routeResolverFactory } : {}),
-    });
-    const inventory = await inventoryProjector.projectCatalog();
-    return {
-      models: await buildPublicModelsListEntries({
-        catalog: inventory,
-        cfg,
-        agentId,
-        evaluateEntry: inventoryProjector.evaluateEntry,
-        includeInput: true,
-        preserveUnknownAvailability: true,
-        ...(capableProviders ? { apiKeyCapabilities: capableProviders } : {}),
-      }),
-    };
+    await withCurrentReadAuthority(authority, () => {});
   }
-  const defaultModel = resolveAgentEffectiveModelPrimary(cfg, agentId);
-  const visibilityPolicy = createModelVisibilityPolicy({
-    cfg,
-    catalog,
-    defaultProvider: DEFAULT_PROVIDER,
-    defaultModel,
-    agentId,
-    ...RUNTIME_MODEL_VISIBILITY_NORMALIZATION,
-  });
-  const evaluateEntry =
-    params.catalogProjector?.evaluateEntry ??
-    createModelsListEntryEvaluator({
+  const ownerSnapshot =
+    source.kind === "gateway" && !usedPreloadedCatalog
+      ? await readModelsListCatalog(source.context, initialAgentId, authority)
+      : undefined;
+  await withCurrentReadAuthority(authority, () => {});
+  if (!publishedOwner && !usedPreloadedCatalog && !ownerSnapshot) {
+    throw new PreparedModelRuntimeOwnerNotPublishedError(
+      "Model catalog is not ready. Retry after Gateway startup or refresh finishes.",
+    );
+  }
+  if (
+    ownerSnapshot &&
+    params.agentId !== undefined &&
+    !publishedModelCatalogOwnerMatchesAgent(ownerSnapshot, initialAgentId)
+  ) {
+    return { read: () => ({ models: [] }), isCurrent: () => true };
+  }
+  const snapshot =
+    publishedOwner?.modelCatalog ??
+    (usedPreloadedCatalog ? preloadedCatalog.snapshot : ownerSnapshot);
+  if (!snapshot) {
+    throw new Error("Model catalog omitted its published snapshot");
+  }
+  const sourceOwner = publishedOwner ?? ownerSnapshot;
+  const cfg = captureRuntimeConfig(sourceOwner?.config ?? initialConfig);
+  const agentId = sourceOwner?.agentId ?? initialAgentId;
+  const workspaceDir =
+    sourceOwner?.workspaceDir ??
+    resolveAgentWorkspaceDir(cfg, agentId) ??
+    resolveDefaultAgentWorkspaceDir();
+  const preparedProjectionOwner = sourceOwner ?? params.catalogProjector;
+  const metadataSnapshot = preparedProjectionOwner?.metadataSnapshot;
+  const preparedAuthStore = preparedProjectionOwner?.authStore;
+  const preparedPluginRegistry = preparedProjectionOwner?.pluginRegistry;
+  return withPluginRuntimeRegistryScope(preparedPluginRegistry, async () => {
+    const preparedOwnerIsCurrent = preparedProjectionOwner?.isCurrent;
+    const isCurrent = () =>
+      preparedOwnerIsCurrent?.() === true && publicationScope?.isCurrent?.() !== false;
+    if (!metadataSnapshot || !preparedAuthStore) {
+      throw new Error("Gateway model catalog owner omitted prepared metadata or auth state");
+    }
+    const availableDecisionModels = listDecisionModels({
+      config: cfg,
+      snapshot: metadataSnapshot,
+      catalog: snapshot.entries,
+    });
+    const selectedModel = resolveSessionModelRef(cfg, scope?.sessionEntry, agentId, {
+      allowPluginNormalization: false,
+    });
+    const retainedModel =
+      params.includeManualSelection && view === "configured" && scope?.sessionEntry
+        ? selectedModel
+        : undefined;
+    const preparedCatalog = prepareModelCatalogView({
       cfg,
       agentId,
-      authResolver: createModelsListAuthResolver({
+      agentDir: sourceOwner?.agentDir,
+      workspaceDir,
+      snapshot,
+      view,
+      retainedModel,
+      metadataSnapshot,
+      pluginRegistry: preparedPluginRegistry,
+      isCurrent,
+      observationConfig: preparedProjectionOwner?.observationConfig,
+    });
+    draft?.assertCurrent();
+    const decisionOwner = () => ({
+      cfg,
+      agentId,
+      metadataSnapshot,
+      preparedAuthStore,
+      accountCatalog: preparedProjectionOwner?.accountCatalog,
+      preparedRuntimeAuthModes: preparedProjectionOwner?.authModes,
+      preparedRuntimeAuthMaterializations: preparedProjectionOwner?.authMaterializations,
+      pluginRegistry: preparedPluginRegistry,
+      isCurrent,
+      observationConfig: preparedProjectionOwner?.observationConfig,
+    });
+    const projectorParams: ModelCatalogDecisionParams = {
+      ...decisionOwner(),
+      agentDir: sourceOwner?.agentDir,
+      workspaceDir,
+      snapshot: {
+        ...snapshot,
+        entries: preparedCatalog.catalog,
+        get pendingProviders() {
+          return snapshot.pendingProviders;
+        },
+        get refreshFailed() {
+          return snapshot.refreshFailed;
+        },
+        get refreshFailures() {
+          return snapshot.refreshFailures;
+        },
+      },
+      preparedSyntheticAuthComplete: publishedOwner
+        ? isPreparedModelCatalogFull(publishedOwner.modelCatalog)
+        : ownerSnapshot?.catalogComplete === true,
+      requesterProfileId:
+        view === "provider-config" || !useRequesterDefaults
+          ? undefined
+          : (draft?.owner ?? params.requesterProfileId),
+      ...(view === "provider-config" ? {} : profiles),
+      routeResolverFactory: params.routeResolverFactory,
+    };
+    copyPreparedModelFullCatalogAuth(snapshot, projectorParams.snapshot);
+    const preloadedProjector = usedPreloadedCatalog ? params.catalogProjector : undefined;
+    const projector = preloadedProjector
+      ? await withCurrentReadAuthority(authority, () => preloadedProjector)
+      : await prepareModelCatalogDecisions(projectorParams, authority);
+    if (view !== "provider-config") {
+      await projector.prepareSelectedAccountCatalog(
+        () => {
+          draft?.assertCurrent();
+          publicationScope?.assertCurrent?.();
+          if (!isCurrent()) {
+            throw new PreparedModelRuntimePublicationSupersededError(
+              "Selected account catalog changed",
+            );
+          }
+        },
+        {
+          refresh: refresh && !params.preloadedOnly && !params.params.preparedOnly,
+          withCurrent: authority?.withCurrent,
+          beforeRequest: publicationScope?.beforeRequest,
+        },
+      );
+    }
+    await withCurrentReadAuthority(authority, () => {});
+    const { routeVariants, providerOutcomes, entries: snapshotEntries } = projector.snapshot;
+    const allRows = dedupeModelCatalogEntries([...preparedCatalog.catalog, ...snapshotEntries]);
+    const catalog = allRows.filter((entry) => entry.inference?.chat !== false);
+    const { evaluateNative } = projector;
+    const { normalizeProvider, providerFilter, matchesProvider } = createModelsListProviderFilter({
+      config: cfg,
+      metadataSnapshot,
+      catalog,
+      pluginRegistry: preparedPluginRegistry,
+      provider: params.params.provider,
+    });
+    const decisionModels = availableDecisionModels.filter(matchesProvider);
+    const publicProviderOutcomes = projectProviderCatalogOutcomes(providerOutcomes);
+    const visibilityPolicy = createModelVisibilityPolicy({
+      cfg,
+      catalog: allRows,
+      defaultProvider: DEFAULT_PROVIDER,
+      defaultModel: preparedCatalog.defaultModel,
+      agentId,
+      ...RUNTIME_MODEL_VISIBILITY_NORMALIZATION,
+      manifestPlugins: metadataSnapshot,
+    });
+    draft?.assertCurrent();
+    const modelPreviews = await resolveDefaultModelsPreview({
+      cfg,
+      agentId,
+      agentDir: sourceOwner?.agentDir,
+      workspaceDir,
+      metadataSnapshot,
+      preparedAuthStore,
+      preparedRuntimeAuthModes: preparedProjectionOwner?.authModes,
+      preparedRuntimeAuthMaterializations: preparedProjectionOwner?.authMaterializations,
+      pluginRegistry: preparedPluginRegistry,
+      snapshot,
+      isCurrent,
+      request: params.params,
+      view,
+    });
+    draft?.assertCurrent();
+    const outcomeProjection = {
+      ...modelPreviews,
+      ...(publicProviderOutcomes?.length ? { providerOutcomes: publicProviderOutcomes } : {}),
+    };
+    const readAccountSelection =
+      view === "provider-config" || (!scope && !params.requesterProfileId)
+        ? undefined
+        : await withCurrentReadAuthority(authority, () =>
+            prepareChatAccountSelection({
+              authStore: projector.authStore,
+              sessionEntry,
+              requesterProfileId:
+                draft?.owner ?? scope?.requesterProfileId ?? params.requesterProfileId,
+            }),
+          );
+    await withCurrentReadAuthority(authority, () => {});
+    const readOutcomeProjection = () => {
+      const accountSelection = readAccountSelection?.();
+      const isVisibleProvider = (provider: string) =>
+        (!providerFilter || normalizeProvider(provider) === providerFilter) &&
+        (["all", "provider-config"].includes(view) ||
+          visibilityPolicy.allowAny ||
+          [...visibilityPolicy.allowedKeys].some((key) => key.startsWith(`${provider}/`)));
+      return {
+        ...outcomeProjection,
+        ...projectModelCatalogRefreshStatus({
+          snapshot,
+          pendingProviders: projector.snapshot.pendingProviders,
+          isVisibleProvider,
+        }),
+        ...(accountSelection ? { accountSelection } : {}),
+        ...(decisionModels.length ? { decisionModels } : {}),
+      };
+    };
+    const includeProviderCapabilities = params.params.includeProviderCapabilities === true;
+    const capableProviders = includeProviderCapabilities
+      ? resolveModelProviderCapabilities({ config: cfg, metadataSnapshot, workspaceDir })
+      : undefined;
+    const apiKeyProviders = new Map(
+      capableProviders?.capabilities.map(({ provider, apiKeySupported }) => [
+        provider,
+        apiKeySupported,
+      ]),
+    );
+    const manualSelectionAllowed = params.includeManualSelection
+      ? visibilityPolicy.allows
+      : undefined;
+    const configuredEntriesParams = {
+      cfg,
+      defaultModel: preparedCatalog.defaultModel,
+      canonicalizeRef: (ref) => ({
+        ...ref,
+        model:
+          resolveProviderModelCatalogId({ provider: ref.provider, modelId: ref.model }) ??
+          ref.model,
+      }),
+      ...RUNTIME_MODEL_VISIBILITY_NORMALIZATION,
+      manifestPlugins: metadataSnapshot,
+    } satisfies Parameters<typeof resolveConfiguredModelEntries>[0];
+    const configuredEntriesByKey = resolveConfiguredModelEntries({
+      ...configuredEntriesParams,
+      agentId,
+    }).byKey;
+    const defaultEntriesByKey =
+      modelPreviews &&
+      Object.values(cfg.agents?.defaults?.models ?? {}).some(
+        (entry) => entry.pickerRuntimes?.length,
+      )
+        ? resolveConfiguredModelEntries(configuredEntriesParams).byKey
+        : undefined;
+    const previewDefaultBase = Boolean(
+      modelPreviews &&
+      Object.values(resolveAgentEntry(cfg, agentId)?.models ?? {}).some(
+        ({ agentRuntime }) => agentRuntime,
+      ),
+    );
+    const createPublicProjector = (
+      decisions: ReturnType<typeof createModelCatalogDecisions>,
+      modelCatalog: ModelCatalogEntry[],
+    ) => {
+      const accountCatalog = preparedProjectionOwner?.accountCatalog;
+      const includeDetails = params.params.includeDetails;
+      const projectionIsCurrent =
+        view === "provider-config" ? isCurrent : () => isCurrent() && decisions.isCurrent();
+      const fastMode = createModelSpeedPolicyResolver({
         cfg,
         agentId,
-        includeOpenAIExternalProfiles:
-          catalog.some((entry) => normalizeProviderId(entry.provider) === "openai") ||
-          [...visibilityPolicy.configuredKeys].some((key) => key.startsWith("openai/")),
-        workspaceDir,
-        routeResolverFactory: params.routeResolverFactory,
-      }),
-    });
-  const models = await resolveLogicalVisibleModelCatalog({
-    cfg,
-    catalog,
-    defaultProvider: DEFAULT_PROVIDER,
-    defaultModel,
-    agentId,
-    workspaceDir,
-    view,
-    policy: visibilityPolicy,
-    routePolicy: openAIModelCatalogRoutePolicy,
-    routeVariants,
-    evaluateEntry: async (entry, variants) => {
-      const evaluation = await evaluateEntry(entry, variants);
-      const routeManaged = evaluation.routeResolution !== null;
-      const syntheticLocal =
-        !routeManaged &&
-        normalizeProviderId(entry.provider) !== "openai" &&
-        evaluation.availability === undefined &&
-        evaluation.evidence === "synthetic";
-      return resolveLogicalModelCatalogEntryState({
-        entry,
-        evaluation,
-        authBacked: evaluation.availability === true || syntheticLocal,
-        routePolicy: openAIModelCatalogRoutePolicy,
+        catalog: modelCatalog,
+        metadataSnapshot,
+        pluginRegistry: preparedPluginRegistry,
       });
-    },
+      const catalogResolver = createThinkingCatalogResolver(catalog);
+      const declaredNames = readDeclaredProviderNames(preparedPluginRegistry);
+      const prepared = new WeakMap<ModelCatalogEntry, Map<string, StatedRuntimeModelChoice>>();
+      return (
+        entry: ModelCatalogEntry,
+        evaluation: ModelAuthAvailabilityEvaluation,
+        runtimeChoice?: string,
+      ): ModelChoice => {
+        const runtimeKey = runtimeChoice ?? "";
+        let preparedEntry = prepared.get(entry)?.get(runtimeKey);
+        if (!preparedEntry) {
+          const configuredEntry = configuredEntriesByKey.get(modelKey(entry.provider, entry.id));
+          const alias = configuredEntry?.aliases.at(-1);
+          const publicEntry = configuredEntry?.aliasDisabled
+            ? Object.assign({}, entry, { alias: undefined })
+            : alias && alias !== entry.alias
+              ? Object.assign({}, entry, { alias })
+              : entry;
+          const capabilityProvider = capableProviders?.resolveProvider(entry.provider);
+          const selectedRuntime = runtimeChoice
+            ? { id: runtimeChoice, source: "model" as const }
+            : (resolveCatalogDecisionRuntime({
+                cfg,
+                agentId,
+                entry,
+                evaluation,
+                pluginRegistry: preparedPluginRegistry,
+                resolveOpenAIProviderRoutes: decisions.resolveOpenAIProviderRoutes,
+              }) ?? { id: "openclaw", source: "implicit" as const });
+          const agentRuntime = preparedPluginRegistry
+            ? withPluginRuntimeRegistryScope(preparedPluginRegistry, () =>
+                projectWorkerPlacementAgentRuntime(selectedRuntime),
+              )
+            : projectWorkerPlacementAgentRuntime(selectedRuntime);
+          const thinkingProfile =
+            typeof publicEntry.reasoning !== "boolean"
+              ? undefined
+              : resolveGatewayModelThinkingProfile({
+                  cfg,
+                  agentId,
+                  provider: entry.provider,
+                  model: entry.id,
+                  agentRuntime: selectedRuntime.id,
+                  modelCatalog: runtimeChoice ? [entry] : catalog,
+                  catalogResolver: runtimeChoice
+                    ? createThinkingCatalogResolver([entry])
+                    : catalogResolver,
+                  configuredReasoning: publicEntry.configuredReasoning ?? publicEntry.reasoning,
+                  thinkingPolicyProvider: publicEntry.thinkingPolicyProvider,
+                });
+          const fastModeState = resolveFastModeState({
+            cfg,
+            agentId,
+            provider: entry.provider,
+            model: entry.id,
+          });
+          const providerName = declaredNames.get(normalizeProviderId(entry.provider));
+          preparedEntry = {
+            ...buildPublicModelProjection(publicEntry, { includeDetails }),
+            ...(providerName ? { providerName } : {}),
+            ...(manualSelectionAllowed
+              ? {
+                  manualSelectionAllowed: manualSelectionAllowed({
+                    provider: entry.provider,
+                    model: entry.id,
+                  }),
+                }
+              : {}),
+            ...(configuredEntry?.tags.size ? { tags: [...configuredEntry.tags] } : {}),
+            agentRuntime,
+            ...thinkingProfile,
+            ...(fastModeState.source === "default"
+              ? {}
+              : { effectiveFastMode: fastModeState.mode }),
+            ...(capabilityProvider && apiKeyProviders.has(capabilityProvider)
+              ? {
+                  apiKeySupported: apiKeyProviders.get(capabilityProvider) === true,
+                }
+              : {}),
+            ...(view === "provider-config" && entry.input?.length ? { input: entry.input } : {}),
+          };
+          const entries = prepared.get(entry) ?? new Map<string, StatedRuntimeModelChoice>();
+          entries.set(runtimeKey, preparedEntry);
+          prepared.set(entry, entries);
+        }
+        const projectedAvailability = evaluation.availability;
+        const runtimeId = preparedEntry.agentRuntime.id;
+        const speedPolicy = fastMode(entry, evaluation, runtimeId);
+        const nativeTiers = preparedCatalog
+          .variantsOf(entry)
+          ?.find((variant) => variant.nativeRuntime === runtimeId)?.compat?.supportedServiceTiers;
+        const projectedTiers = projectModelServiceTiers({
+          config: cfg,
+          agentId,
+          pluginRegistry: preparedPluginRegistry,
+          snapshot: decisions.snapshot,
+          entry,
+          evaluation,
+          runtimeId,
+          modelServiceTiers: speedPolicy.serviceTiers,
+          isCurrent: projectionIsCurrent,
+        });
+        const serviceTiers = nativeTiers
+          ? projectedTiers?.filter((tier) => nativeTiers.includes(tier))
+          : projectedTiers;
+        const supportsFastMode =
+          nativeTiers && !nativeTiers.includes("priority") && !serviceTiers?.includes("ultrafast")
+            ? false
+            : speedPolicy.supportsFastMode;
+        const credential = evaluation.selectedCredential;
+        const route = evaluation.selectedRoute;
+        const serviceTierObservations =
+          projectionIsCurrent() &&
+          evaluation.availability === true &&
+          speedPolicy.supportsServiceTierRecovery &&
+          credential &&
+          credential.source !== "harness" &&
+          route
+            ? accountCatalog?.readServiceTierObservations({
+                identityKey: credential.identityKey,
+                modelId: entry.id,
+                runtimeId,
+                api: route.api,
+                baseUrl: route.baseUrl,
+              })
+            : undefined;
+        const choice: ModelChoice = {
+          ...preparedEntry,
+          ...(supportsFastMode === undefined ? {} : { supportsFastMode }),
+          ...(speedPolicy.supportsServiceTierRecovery === true
+            ? { supportsServiceTierRecovery: true }
+            : {}),
+          ...(serviceTiers === undefined ? {} : { serviceTiers }),
+          ...(view === "provider-config"
+            ? {}
+            : projectModelCatalogAccessPrograms({
+                config: cfg,
+                agentId,
+                snapshot: decisions.snapshot,
+                entry,
+                evaluation,
+                runtimeId,
+                isCurrent: projectionIsCurrent,
+              })),
+          ...(serviceTierObservations?.length
+            ? {
+                serviceTierObservation: serviceTierObservations.at(-1),
+                serviceTierObservations: serviceTierObservations.toSorted((a, b) =>
+                  a.requestedTier.localeCompare(b.requestedTier),
+                ),
+              }
+            : {}),
+          ...(projectedAvailability === undefined ? {} : { available: projectedAvailability }),
+          ...(projectedAvailability === false && evaluation.unavailableReason
+            ? {
+                unavailableReason: evaluation.unavailableReason,
+                ...(evaluation.unavailableUntil !== undefined
+                  ? { unavailableUntil: evaluation.unavailableUntil }
+                  : {}),
+              }
+            : {}),
+        };
+        return retainModelChoiceAccountPin(choice, decisions.hasPinnedAccount(entry));
+      };
+    };
+
+    if (view === "provider-config") {
+      const sourceConfig = getRuntimeConfigSourceSnapshot() ?? cfg;
+      const inventorySnapshot = {
+        entries: preparedCatalog.providerInventory(sourceConfig, catalog),
+        routeVariants,
+        ...(providerOutcomes?.length ? { providerOutcomes } : {}),
+      };
+      const inventoryProjector = createModelCatalogDecisions({
+        ...decisionOwner(),
+        snapshot: inventorySnapshot,
+        ...(params.routeResolverFactory
+          ? { routeResolverFactory: params.routeResolverFactory }
+          : {}),
+      });
+      const inventory = await inventoryProjector.projectCatalog(authority);
+      const entries = await withCurrentReadAuthority(authority, () =>
+        inventory.map((entry) => ({
+          entry,
+          host: inventoryProjector.evaluateEntry(entry),
+        })),
+      );
+      const projectPublic = createPublicProjector(inventoryProjector, inventory);
+      return {
+        isCurrent: () => isCurrent() && inventoryProjector.isCurrent(),
+        read: () => ({
+          models: entries
+            .filter(({ entry }) => matchesProvider(entry))
+            .map(({ entry, host }) => projectPublic(entry, evaluateNative(entry, host))),
+          ...readOutcomeProjection(),
+        }),
+      };
+    }
+    const evaluations = new Map<string, ModelAuthAvailabilityEvaluation>();
+    const projectRuntimes = new Map<string, (row: ModelChoice) => void>();
+    const twinRoutes = new Map<string, CliRuntimeTwinRoute>();
+    const selectionPolicies =
+      view === "all"
+        ? []
+        : [
+            visibilityPolicy,
+            ...Object.values(cfg.gateway?.roles?.definitions ?? {}).flatMap(
+              ({ modelPolicy }) =>
+                prepareOperatorModelPolicy({
+                  cfg,
+                  policy: modelPolicy,
+                  manifestPlugins: metadataSnapshot,
+                }) ?? [],
+            ),
+          ];
+    const projectPublic = createPublicProjector(projector, catalog);
+    const readCatalog = await withCurrentReadAuthority(authority, () =>
+      prepareLogicalVisibleModelCatalog({
+        cfg,
+        projection: "runtimeEntry",
+        isCurrent: () => isCurrent() && projector.isCurrent(),
+        metadataSnapshot,
+        catalog: view === "all" && providerFilter ? catalog.filter(matchesProvider) : catalog,
+        defaultProvider: DEFAULT_PROVIDER,
+        defaultModel: preparedCatalog.defaultModel,
+        agentId,
+        workspaceDir,
+        view,
+        policy: visibilityPolicy,
+        retainedModel,
+        selectedModel,
+        routeVariants,
+        prepareEntry: (entry, variants) => {
+          const key = resolveModelCatalogIdentityKey(entry);
+          const twin =
+            view === "all"
+              ? undefined
+              : resolveCliRuntimeTwinRoute(entry, {
+                  config: cfg,
+                  agentId,
+                  cliRuntimeBindings: projector.cliRuntimeBindings,
+                });
+          if (twin) {
+            twinRoutes.set(key, twin);
+          }
+          const ref = modelKey(entry.provider, entry.id);
+          const { host, project } = prepareModelPickerRuntimeProjection({
+            cfg,
+            agentId,
+            entry,
+            variants,
+            requestedRuntimes: configuredEntriesByKey.get(ref)?.pickerRuntimes,
+            defaultRuntimes: defaultEntriesByKey?.get(ref)?.pickerRuntimes,
+            previewDefaultBase,
+            decisions: projector,
+            evaluateNative,
+            projectPublic,
+          });
+          if (project) {
+            projectRuntimes.set(key, project);
+          }
+          return () => {
+            const evaluation = evaluateNative(entry, host);
+            evaluations.set(key, evaluation);
+            const syntheticLocal =
+              evaluation.routeResolution === null &&
+              normalizeProviderId(entry.provider) !== "openai" &&
+              evaluation.availability === undefined &&
+              evaluation.evidence === "synthetic";
+            return resolveLogicalModelCatalogEntryState({
+              evaluation,
+              authBacked: evaluation.availability === true || syntheticLocal,
+            });
+          };
+        },
+      }),
+    );
+
+    return {
+      isCurrent: () => isCurrent() && projector.isCurrent(),
+      read: () => {
+        const currentCatalog = readCatalog();
+        const keyOf = createModelCatalogIdentityKeyResolver();
+        const recommendationRank = createModelPickerRecommendationRank(cfg);
+        return {
+          models: omitCliRuntimeAliasTwins(
+            currentCatalog.filter(matchesProvider).map((entry) => {
+              const key = keyOf(entry);
+              const evaluation = evaluations.get(key);
+              if (!evaluation) {
+                throw new Error("Model catalog publication omitted prepared auth evaluation");
+              }
+              const projected = projectPublic(entry, evaluation);
+              projectRuntimes.get(key)?.(projected);
+              if (recommendationRank(entry) !== undefined) {
+                projected.recommended = true;
+              }
+              return { row: projected, twin: twinRoutes.get(key) };
+            }),
+            selectionPolicies,
+          ),
+          ...readOutcomeProjection(),
+        };
+      },
+    };
   });
-  return {
-    models: await buildPublicModelsListEntries({
-      catalog: models,
-      cfg,
-      agentId,
-      evaluateEntry,
-      ...(capableProviders ? { apiKeyCapabilities: capableProviders } : {}),
-    }),
-  };
 }

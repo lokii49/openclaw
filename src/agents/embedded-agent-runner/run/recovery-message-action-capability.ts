@@ -6,7 +6,6 @@ import type { ChannelId } from "../../../channels/plugins/types.public.js";
 import {
   isTrustedMessageActionTurnIngress,
   mintMessageActionTurnCapability,
-  resolveMessageActionTurnCapabilityLifetime,
 } from "../../../gateway/message-action-turn-capability.js";
 import { normalizeMessageChannel } from "../../../utils/message-channel-normalize.js";
 import type { RunEmbeddedAgentParams } from "./params.js";
@@ -28,10 +27,11 @@ type RecoveryMessageActionCapabilityParams = Pick<
   | "sessionId"
   | "sessionKey"
   | "senderId"
-  | "timeoutMs"
+  | "senderName"
+  | "senderUsername"
+  | "senderE164"
 >;
 
-/** Reconstructs a one-run action capability from host-only restart correlation. */
 export function createRecoveryMessageActionTurnCapability(
   params: RecoveryMessageActionCapabilityParams,
 ): string | undefined {
@@ -52,9 +52,13 @@ export function createRecoveryMessageActionTurnCapability(
     agentId: params.agentId,
     runId: params.runId,
     sessionKey: params.sessionKey,
+    sourceReplySessionKey: params.sessionKey,
     sessionId: params.sessionId,
     requesterAccountId: params.agentAccountId,
     requesterSenderId: params.senderId ?? undefined,
+    requesterSenderName: params.senderName ?? undefined,
+    requesterSenderUsername: params.senderUsername ?? undefined,
+    requesterSenderE164: params.senderE164 ?? undefined,
     toolContext: {
       currentChannelId: params.currentChannelId,
       currentChatType: params.chatType,
@@ -66,6 +70,5 @@ export function createRecoveryMessageActionTurnCapability(
       hasRepliedRef: params.hasRepliedRef,
       sameChannelThreadRequired: readChannelSourceTurnSameThreadRequired(params),
     },
-    ...resolveMessageActionTurnCapabilityLifetime(params.timeoutMs),
   });
 }

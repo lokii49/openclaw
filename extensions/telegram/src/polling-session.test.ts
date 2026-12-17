@@ -1,65 +1,61 @@
-// Telegram tests cover polling session plugin behavior.
 import fs from "node:fs/promises";
+import { createServer, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 import { expectDefined } from "@openclaw/normalization-core";
+import { Bot } from "grammy";
 import type { ChannelAccountSnapshot } from "openclaw/plugin-sdk/channel-contract";
-import { DEFAULT_INGRESS_RETRY_MAX_ATTEMPTS as TELEGRAM_SPOOLED_RETRY_MAX_ATTEMPTS } from "openclaw/plugin-sdk/channel-outbound";
-import {
-  isIngressClaimOwnedByOtherLiveProcess as isTelegramSpooledUpdateClaimOwnedByOtherLiveProcess,
-  resolveIngressRetryDelayMs,
-  shouldDeadLetterRetryableIngressEvent,
-} from "openclaw/plugin-sdk/plugin-state-test-runtime";
+import { buildChannelInboundEventContext } from "openclaw/plugin-sdk/channel-inbound";
+import { toErrorObject } from "openclaw/plugin-sdk/error-runtime";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import {
   closeOpenClawStateDatabaseForTest,
-  createChannelIngressQueueForTests as createChannelIngressQueue,
   executeSqliteQuerySync,
-  getNodeSqliteKysely,
-  openOpenClawStateDatabase,
-  type OpenClawStateKyselyDatabaseForTests,
 } from "openclaw/plugin-sdk/plugin-state-test-runtime";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { commitTelegramMessageDispatchReplay } from "./message-dispatch-dedupe.js";
+import { resolveRuntimeWorkerUrl } from "openclaw/plugin-sdk/process-runtime";
+import { closeOpenClawStateDatabaseAsync } from "openclaw/plugin-sdk/sqlite-runtime-testing";
+import { resolveRuntimeWorkerThreadExecArgv } from "openclaw/plugin-sdk/test-env";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import { listenOnLoopback } from "../../test-support/hanging-loopback-server.js";
+import type * as TelegramProcessingOutcome from "./bot-processing-outcome.js";
+import type { TelegramBotOptions } from "./bot.types.js";
+import { asTelegramClientFetch, createTelegramClientFetch } from "./client-fetch.js";
 import {
-  createTelegramRestartBackoffState,
-  resetTelegramRestartBackoffState,
-  resolveTelegramRestartDelayMs,
-} from "./polling-session-restart-policy.js";
-import { setTelegramRuntime } from "./runtime.js";
+  directUpdate,
+  failedUpdateIds,
+  forumUpdate,
+  openTelegramSpoolTestKysely,
+  topicUpdate,
+  type TestTelegramUpdate,
+} from "./polling-session-spool.test-support.js";
 import {
-  clearTelegramRuntimeForTest as clearTelegramRuntime,
-  resetTelegramPollingSessionStateForTest,
-  resetTelegramReplyFenceForTest as resetTelegramReplyFenceForTests,
-} from "./runtime.test-support.js";
-import type { TelegramRuntime } from "./runtime.types.js";
-const resolveSpooledUpdateRetryDelayMs = (
-  update: { attempts?: number; lastAttemptAt?: number; lastError?: string; receivedAt: number },
-  now?: number,
-) => resolveIngressRetryDelayMs(update, undefined, now);
-const shouldDeadLetterRetryableSpooledUpdate = (
-  update: { receivedAt: number },
-  attempt: number,
-  now?: number,
-) => shouldDeadLetterRetryableIngressEvent(update, attempt, undefined, now);
-import type { TelegramSpooledUpdate } from "./telegram-ingress-spool.test-support.js";
-import type { TelegramIngressWorkerMessage } from "./telegram-ingress-worker.js";
+  installPollingStallWatchdogHarness,
+  registerPollingStallRestartTests,
+} from "./polling-session-watchdog.test-support.js";
+import { installTelegramIngressQueueRuntime } from "./runtime-state.test-support.js";
+import { getTelegramRuntime } from "./runtime.js";
+import { clearTelegramRuntimeForTest as clearTelegramRuntime } from "./runtime.test-support.js";
+import type {
+  TelegramIngressWorkerCommand,
+  TelegramIngressWorkerMessage,
+  TelegramIngressWorkerOptions,
+} from "./telegram-ingress-worker.js";
+import { TELEGRAM_INGRESS_WORKER_RUNTIME_MARKER } from "./telegram-ingress-worker.protocol.js";
+import { createTestLifetime } from "./test-lifetime.test-support.js";
+import { createTelegramUpdateOffsetPersistence } from "./update-offset-persistence.js";
 
 async function waitForTelegramTestState<T>(assertion: () => T | Promise<T>): Promise<T> {
   return await vi.waitFor(assertion, { interval: 1 });
 }
 
-const runMock = vi.hoisted(() => vi.fn());
 const createTelegramBotMock = vi.hoisted(() => vi.fn());
 const isRecoverableTelegramNetworkErrorMock = vi.hoisted(() => vi.fn(() => true));
 const computeBackoffMock = vi.hoisted(() =>
   vi.fn((_policy: { initialMs: number }, _attempt: number) => 0),
 );
-const sleepWithAbortMock = vi.hoisted(() => vi.fn(async () => undefined));
+const sleepWithAbortMock = vi.hoisted(() => vi.fn(async (): Promise<void> => undefined));
 const drainPendingDeliveriesMock = vi.hoisted(() => vi.fn(async (_opts: unknown) => undefined));
-
-vi.mock("@grammyjs/runner", () => ({
-  run: runMock,
-}));
 
 vi.mock("./bot.js", () => ({
   createTelegramBot: createTelegramBotMock,
@@ -97,75 +93,26 @@ vi.mock("openclaw/plugin-sdk/runtime-env", () => ({
 }));
 
 let TelegramPollingSession: typeof import("./polling-session.js").TelegramPollingSession;
-const telegramSpooledRetryDeadLetterMinAgeMs = 24 * 60 * 60 * 1000;
-const pollingSessionTesting = {
-  createTelegramRestartBackoffState,
-  isolatedIngressBacklogStallMs: 25 * 60_000,
-  resetActiveSpooledUpdateHandlersForTests: resetTelegramPollingSessionStateForTest,
-  resetTelegramRestartBackoffState,
-  resolveSpooledUpdateRetryDelayMs,
-  resolveTelegramRestartDelayMs,
-  shouldDeadLetterRetryableSpooledUpdate,
-  // Core drain refreshes every claimLeaseMs/3 (default 30m lease → 10m).
-  spooledClaimRefreshIntervalMs: 10 * 60 * 1000,
-  spooledRetryDeadLetterMinAgeMs: telegramSpooledRetryDeadLetterMinAgeMs,
-  spooledRetryMaxAttempts: TELEGRAM_SPOOLED_RETRY_MAX_ATTEMPTS,
-};
-// Mirrors core INGRESS_CLAIM_LEASE_MS (ingress-claim-owner).
-const telegramSpooledUpdateClaimLeaseMs = 30 * 60 * 1000;
-let claimNextTelegramSpooledUpdate: typeof import("./telegram-ingress-spool.test-support.js").claimNextTelegramSpooledUpdate;
+let createHeldTelegramReplay: typeof import("./telegram-ingress-spool.test-support.js").createHeldTelegramReplay;
 let listTelegramSpooledUpdateClaims: typeof import("./telegram-ingress-spool.test-support.js").listTelegramSpooledUpdateClaims;
 let listTelegramSpooledUpdates: typeof import("./telegram-ingress-spool.test-support.js").listTelegramSpooledUpdates;
-let recoverStaleTelegramSpooledUpdateClaims: typeof import("./telegram-ingress-spool.test-support.js").recoverStaleTelegramSpooledUpdateClaims;
-let writeTelegramSpooledUpdate: typeof import("./telegram-ingress-spool.js").writeTelegramSpooledUpdate;
-let createTelegramSpooledReplayDeferredParticipant: typeof import("./bot-processing-outcome.js").createTelegramSpooledReplayDeferredParticipant;
-type TelegramMessageProcessingResult =
-  import("./bot-processing-outcome.js").TelegramMessageProcessingResult;
+let writeTelegramSpooledUpdate: typeof import("./telegram-ingress-spool.test-support.js").writeTelegramSpooledUpdate;
+let createTelegramSpooledReplayDeferredParticipant: typeof TelegramProcessingOutcome.createTelegramSpooledReplayDeferredParticipant;
+let getTelegramSpooledReplayLifecycle: typeof TelegramProcessingOutcome.getTelegramSpooledReplayLifecycle;
 type TelegramSpooledReplayDeferredParticipant =
-  import("./bot-processing-outcome.js").TelegramSpooledReplayDeferredParticipant;
-async function claimSpooledUpdate(update: TelegramSpooledUpdate) {
-  return await claimNextTelegramSpooledUpdate({
-    spoolDir: path.dirname(update.path),
-    candidateUpdateIds: [update.updateId],
-  });
+  TelegramProcessingOutcome.TelegramSpooledReplayDeferredParticipant;
+function collectDeferredParticipant(
+  participants: TelegramSpooledReplayDeferredParticipant[],
+  key: string,
+): TelegramSpooledReplayDeferredParticipant {
+  const participant = expectDefined(
+    createTelegramSpooledReplayDeferredParticipant(key),
+    "spooled replay participant",
+  );
+  participants.push(participant);
+  return participant;
 }
 
-async function createTelegramMessageDispatchReplayForgetError(): Promise<unknown> {
-  type ReplayGuard = Parameters<typeof commitTelegramMessageDispatchReplay>[0]["guard"];
-  type ReplayClaim = import("openclaw/plugin-sdk/persistent-dedupe").ChannelReplayClaimHandle;
-  const diskError = new Error("dedupe disk write failed");
-  const guard: ReplayGuard = {
-    claim: async () => ({ kind: "invalid" }),
-    forget: async (event) => !("keys" in event && event.keys?.[0] === "first"),
-    warmup: async () => 0,
-  };
-  const claims: ReplayClaim[] = ["first", "second"].map((key) => ({
-    keys: [key],
-    commit: async (options) => {
-      if (key === "second") {
-        options?.onDiskError?.(diskError);
-      }
-      return true;
-    },
-    release: () => undefined,
-  }));
-  try {
-    await commitTelegramMessageDispatchReplay({
-      guard,
-      claims,
-      requirePersistent: true,
-    });
-  } catch (error) {
-    return error;
-  }
-  throw new Error("expected Telegram dispatch rollback failure");
-}
-
-type TelegramApiMiddleware = (
-  prev: (...args: unknown[]) => Promise<unknown>,
-  method: string,
-  payload: unknown,
-) => Promise<unknown>;
 type DrainPendingDeliveriesCall = {
   drainKey: string;
   logLabel: string;
@@ -178,54 +125,36 @@ type DrainPendingDeliveriesCall = {
     now: number,
   ) => { match: boolean; bypassBackoff: boolean };
 };
-type WorkerPollSuccessListener = (message: {
-  type: "poll-success";
-  offset: null;
-  count: number;
-  finishedAt: number;
-}) => void;
-type WorkerPollErrorListener = (message: {
-  type: "poll-error";
-  message: string;
-  errorCode?: number;
-  finishedAt: number;
-}) => void;
 type WorkerMessageListener = (message: TelegramIngressWorkerMessage) => void;
+type TestWorkerMessage =
+  | TelegramIngressWorkerMessage
+  | { type: "poll-success"; finishedAt: number; count: number }
+  | { type: "poll-error"; finishedAt: number; message: string };
 type AsyncVoidFn = () => Promise<void>;
 type MockCallSource = { mock: { calls: Array<Array<unknown>> } };
-type TelegramPollingTestDatabase = Pick<
-  OpenClawStateKyselyDatabaseForTests,
-  "channel_ingress_events"
+type IsolatedIngressOptions = NonNullable<
+  ConstructorParameters<typeof TelegramPollingSession>[0]["ingress"]
 >;
-
-const POLLING_TEST_WATCHDOG_INTERVAL_MS = 30_000;
-
-function installTelegramIngressQueueRuntime(resolveStateDir: () => string): void {
-  setTelegramRuntime({
-    state: {
-      resolveStateDir,
-      openChannelIngressQueue: (
-        options?: Omit<Parameters<typeof createChannelIngressQueue>[0], "channelId">,
-      ) => createChannelIngressQueue({ ...options, channelId: "telegram" }),
-    },
-  } as TelegramRuntime);
+type SessionOptions = ConstructorParameters<typeof TelegramPollingSession>[0];
+const noop: AsyncVoidFn = async () => undefined;
+const mockNoop = () => vi.fn(noop);
+function makeWorker(
+  task: AsyncVoidFn = noop,
+  stop: AsyncVoidFn = noop,
+): {
+  task: Mock<AsyncVoidFn>;
+  stop: Mock<AsyncVoidFn>;
+  onMessage?: WorkerMessageListener;
+} {
+  return {
+    task: vi.fn(task),
+    stop: vi.fn(stop),
+  };
 }
-
-function mockObjectArg(
-  source: MockCallSource,
-  label: string,
-  callIndex = 0,
-  argIndex = 0,
-): Record<string, unknown> {
-  const call = source.mock.calls[callIndex];
-  if (!call) {
-    throw new Error(`Expected ${label} call ${callIndex} to exist`);
-  }
-  const value = call[argIndex];
-  if (!value || typeof value !== "object") {
-    throw new Error(`Expected ${label} call ${callIndex} argument ${argIndex} to be an object`);
-  }
-  return value as Record<string, unknown>;
+function makeReportingWorker(run: (emit: WorkerMessageListener) => Promise<void>, stop = noop) {
+  const worker = makeWorker(noop, stop);
+  worker.task.mockImplementation(() => run((message) => worker.onMessage?.(message)));
+  return worker;
 }
 
 function logContains(source: MockCallSource, text: string): boolean {
@@ -250,123 +179,28 @@ function statusPatches(source: MockCallSource): Record<string, unknown>[] {
   });
 }
 
-function expectPollingConnectedPatch(patch: Record<string, unknown> | undefined): void {
-  if (!patch) {
-    throw new Error("Expected polling connected patch");
-  }
-  expect(patch.connected).toBe(true);
-  expect(patch.mode).toBe("polling");
-}
-
-function makeBot() {
+function makeIsolatedBot(params?: {
+  deleteWebhook?: () => Promise<boolean>;
+  handleUpdate?: (update: { update_id?: number }) => Promise<unknown>;
+  init?: AsyncVoidFn;
+  stop?: AsyncVoidFn;
+}) {
   return {
     api: {
-      deleteWebhook: vi.fn(async () => true),
-      getUpdates: vi.fn(async () => []),
+      deleteWebhook: vi.fn(params?.deleteWebhook ?? (async () => true)),
       config: { use: vi.fn() },
     },
-    stop: vi.fn(async () => undefined),
+    init: vi.fn(params?.init ?? noop),
+    botInfo: {
+      id: 123,
+      is_bot: true,
+      first_name: "OpenClaw",
+      username: "openclaw_bot",
+      has_topics_enabled: false,
+    } as NonNullable<ConstructorParameters<typeof TelegramPollingSession>[0]["botInfo"]>,
+    handleUpdate: vi.fn(params?.handleUpdate ?? noop),
+    stop: vi.fn(params?.stop ?? noop),
   };
-}
-
-function installPollingStallWatchdogHarness(dateNowSequence: readonly number[] = [0, 0]) {
-  let watchdog: (() => void) | undefined;
-  let resolveWatchdog: ((fn: () => void) => void) | undefined;
-  const watchdogReady = new Promise<() => void>((resolve) => {
-    resolveWatchdog = resolve;
-  });
-  const realSetTimeout = globalThis.setTimeout;
-  const realClearTimeout = globalThis.clearTimeout;
-  const watchdogs: Array<() => void> = [];
-  const watchdogWaiters: Array<{
-    count: number;
-    resolve: (fn: () => void) => void;
-    reject: (err: Error) => void;
-    timeout: ReturnType<typeof realSetTimeout>;
-  }> = [];
-  const setIntervalSpy = vi.spyOn(globalThis, "setInterval").mockImplementation((fn, delay) => {
-    if (delay === POLLING_TEST_WATCHDOG_INTERVAL_MS) {
-      watchdog = fn as () => void;
-      watchdogs.push(watchdog);
-      resolveWatchdog?.(watchdog);
-      for (let index = watchdogWaiters.length - 1; index >= 0; index -= 1) {
-        const waiter = expectDefined(watchdogWaiters[index], `watchdog waiter ${index}`);
-        if (watchdogs.length < waiter.count) {
-          continue;
-        }
-        realClearTimeout(waiter.timeout);
-        watchdogWaiters.splice(index, 1);
-        waiter.resolve(
-          expectDefined(watchdogs[waiter.count - 1], `watchdog callback ${waiter.count}`),
-        );
-      }
-    }
-    return 1 as unknown as ReturnType<typeof setInterval>;
-  });
-  const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval").mockImplementation(() => {});
-  const setTimeoutSpy = vi
-    .spyOn(globalThis, "setTimeout")
-    .mockImplementation((fn) => realSetTimeout(fn as () => void, 0));
-  const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout").mockImplementation((timeoutId) => {
-    realClearTimeout(timeoutId);
-  });
-  const dateNowSpy = vi.spyOn(Date, "now");
-  for (const value of dateNowSequence) {
-    dateNowSpy.mockImplementationOnce(() => value);
-  }
-  dateNowSpy.mockImplementation(() => 0);
-
-  return {
-    async waitForWatchdog() {
-      if (watchdog) {
-        return watchdog;
-      }
-      return await new Promise<() => void>((resolve, reject) => {
-        const timeout = realSetTimeout(() => {
-          reject(new Error("Timed out waiting for polling watchdog interval registration"));
-        }, 5_000);
-        watchdogReady.then(
-          (fn) => {
-            realClearTimeout(timeout);
-            resolve(fn);
-          },
-          (error: unknown) => {
-            realClearTimeout(timeout);
-            reject(toLintErrorObject(error, "Non-Error rejection"));
-          },
-        );
-      });
-    },
-    async waitForWatchdogRegistration(count: number) {
-      const registered = watchdogs[count - 1];
-      if (registered) {
-        return registered;
-      }
-      return await new Promise<() => void>((resolve, reject) => {
-        const timeout = realSetTimeout(() => {
-          reject(new Error(`Timed out waiting for polling watchdog registration ${count}`));
-        }, 5_000);
-        watchdogWaiters.push({ count, resolve, reject, timeout });
-      });
-    },
-    setNow(now: number) {
-      dateNowSpy.mockReset();
-      dateNowSpy.mockImplementation(() => now);
-    },
-    restore() {
-      setIntervalSpy.mockRestore();
-      clearIntervalSpy.mockRestore();
-      setTimeoutSpy.mockRestore();
-      clearTimeoutSpy.mockRestore();
-      dateNowSpy.mockRestore();
-    },
-  };
-}
-
-function expectTelegramBotTransportSequence(firstTransport: unknown, secondTransport: unknown) {
-  expect(createTelegramBotMock).toHaveBeenCalledTimes(2);
-  expect(createTelegramBotMock.mock.calls.at(0)?.[0]?.telegramTransport).toBe(firstTransport);
-  expect(createTelegramBotMock.mock.calls.at(1)?.[0]?.telegramTransport).toBe(secondTransport);
 }
 
 function expectDrainPendingDeliveriesCall(index = 0): DrainPendingDeliveriesCall {
@@ -381,148 +215,25 @@ function makeTelegramTransport() {
   return {
     fetch: globalThis.fetch,
     sourceFetch: globalThis.fetch,
-    close: vi.fn(async () => undefined),
+    close: mockNoop(),
   };
 }
 
-function mockRestartAfterPollingError(error: unknown, abort: AbortController) {
-  let firstCycle = true;
-  runMock.mockImplementation(() => {
-    if (firstCycle) {
-      firstCycle = false;
-      return {
-        task: async () => {
-          throw error;
-        },
-        stop: vi.fn(async () => undefined),
-        isRunning: () => false,
-      };
-    }
-    return {
-      task: async () => {
-        abort.abort();
-      },
-      stop: vi.fn(async () => undefined),
-      isRunning: () => false,
-    };
-  });
-}
-
-function createPollingSessionWithTransportRestart(params: {
-  abortSignal: AbortSignal;
-  telegramTransport: ReturnType<typeof makeTelegramTransport>;
-  createTelegramTransport: () => ReturnType<typeof makeTelegramTransport>;
-}) {
-  return createPollingSession(params);
-}
-
-function createPollingSession(params: {
-  abortSignal: AbortSignal;
-  log?: (message: string) => void;
-  telegramTransport?: ReturnType<typeof makeTelegramTransport>;
-  createTelegramTransport?: () => ReturnType<typeof makeTelegramTransport>;
-  getLastUpdateId?: () => number | null;
-  stallThresholdMs?: number;
-  setStatus?: (patch: Omit<ChannelAccountSnapshot, "accountId">) => void;
-  isolatedIngress?: ConstructorParameters<typeof TelegramPollingSession>[0]["isolatedIngress"];
-}) {
+function createPollingSession(
+  params: Pick<SessionOptions, "abortSignal" | "ingress"> & Partial<SessionOptions>,
+) {
   return new TelegramPollingSession({
+    buildContext: buildChannelInboundEventContext,
     token: "tok",
     config: {},
     accountId: "default",
     runtime: undefined,
     proxyFetch: undefined,
-    abortSignal: params.abortSignal,
-    runnerOptions: {},
-    getLastUpdateId: params.getLastUpdateId ?? (() => null),
-    persistUpdateId: async () => undefined,
+    ...params,
+    getCommittedUpdateId: params.getCommittedUpdateId ?? (() => null),
+    persistUpdateId: params.persistUpdateId ?? (async () => undefined),
     log: params.log ?? (() => undefined),
-    telegramTransport: params.telegramTransport,
-    stallThresholdMs: params.stallThresholdMs,
-    setStatus: params.setStatus,
-    isolatedIngress: params.isolatedIngress,
-    ...(params.createTelegramTransport
-      ? { createTelegramTransport: params.createTelegramTransport }
-      : {}),
   });
-}
-
-function mockBotCapturingApiMiddleware(botStop: AsyncVoidFn) {
-  let apiMiddleware: TelegramApiMiddleware | undefined;
-  createTelegramBotMock.mockReturnValueOnce({
-    api: {
-      deleteWebhook: vi.fn(async () => true),
-      getUpdates: vi.fn(async () => []),
-      config: {
-        use: vi.fn((fn: TelegramApiMiddleware) => {
-          apiMiddleware = fn;
-        }),
-      },
-    },
-    stop: botStop,
-  });
-  return () => apiMiddleware;
-}
-
-function mockLongRunningPollingCycle(runnerStop: AsyncVoidFn) {
-  let firstTaskResolve: (() => void) | undefined;
-  runMock.mockReturnValue({
-    task: () =>
-      new Promise<void>((resolve) => {
-        firstTaskResolve = resolve;
-      }),
-    stop: async () => {
-      await runnerStop();
-      firstTaskResolve?.();
-    },
-    isRunning: () => true,
-  });
-  return () => firstTaskResolve?.();
-}
-
-async function waitForApiMiddleware(
-  getApiMiddleware: () => TelegramApiMiddleware | undefined,
-): Promise<TelegramApiMiddleware> {
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    const apiMiddleware = getApiMiddleware();
-    if (apiMiddleware) {
-      return apiMiddleware;
-    }
-    await Promise.resolve();
-  }
-  throw new Error("Telegram API middleware was not installed");
-}
-
-type TestTelegramUpdate = {
-  update_id: number;
-  message: {
-    text: string;
-    chat: { id: number; type: "private" | "supergroup" };
-    message_thread_id?: number;
-    is_topic_message?: boolean;
-  };
-};
-
-function topicUpdate(updateId: number, threadId: number, text: string): TestTelegramUpdate {
-  return {
-    update_id: updateId,
-    message: {
-      text,
-      message_thread_id: threadId,
-      is_topic_message: true,
-      chat: { id: -100, type: "supergroup" },
-    },
-  };
-}
-
-function directUpdate(updateId: number, chatId: number, text: string): TestTelegramUpdate {
-  return {
-    update_id: updateId,
-    message: {
-      text,
-      chat: { id: chatId, type: "private" },
-    },
-  };
 }
 
 async function waitForAbortSignal(signal: AbortSignal): Promise<void> {
@@ -535,887 +246,757 @@ async function waitForAbortSignal(signal: AbortSignal): Promise<void> {
 }
 
 async function writeSpooledTestUpdates(
-  spoolDir: string,
+  stateDir: string,
   updates: readonly TestTelegramUpdate[],
-  options?: { now?: number },
 ): Promise<void> {
   for (const update of updates) {
-    await writeTelegramSpooledUpdate({ spoolDir, update, now: options?.now });
+    await writeTelegramSpooledUpdate({ stateDir, update });
   }
 }
 
-async function pendingUpdateIds(spoolDir: string, limit: number | "all" = 100): Promise<number[]> {
-  return (await listTelegramSpooledUpdates({ spoolDir, limit })).map((update) => update.updateId);
+async function pendingUpdateIds(stateDir: string, limit: number | "all" = 100): Promise<number[]> {
+  return (await listTelegramSpooledUpdates({ stateDir, limit })).map((update) => update.updateId);
 }
 
-async function claimedAtForUpdate(spoolDir: string, updateId: number): Promise<number> {
-  const claim = (await listTelegramSpooledUpdateClaims({ spoolDir })).find(
-    (entry) => entry.updateId === updateId,
-  );
-  if (!claim?.claim) {
-    throw new Error(`Expected claimed spooled update ${updateId}`);
-  }
-  return claim.claim.claimedAt;
-}
-
-function installSpooledClaimRefreshHarness(): {
-  restore: () => void;
-  triggerRefresh: () => void;
-} {
-  let refresh: (() => void) | undefined;
-  const realSetInterval = globalThis.setInterval.bind(globalThis);
-  const setIntervalSpy = vi.spyOn(globalThis, "setInterval").mockImplementation(((
-    handler: Parameters<typeof setInterval>[0],
-    timeout?: number,
-  ) => {
-    if (timeout === pollingSessionTesting.spooledClaimRefreshIntervalMs) {
-      refresh = () => {
-        if (typeof handler === "function") {
-          handler();
-        }
-      };
-      const timer = realSetInterval(() => undefined, 2_147_483_647);
-      timer.unref?.();
-      return timer;
-    }
-    return realSetInterval(handler, timeout);
-  }) as typeof setInterval);
-  return {
-    restore: () => setIntervalSpy.mockRestore(),
-    triggerRefresh: () => {
-      if (!refresh) {
-        throw new Error("Expected spooled claim refresh interval to be registered");
-      }
-      refresh();
-    },
-  };
-}
-
-function normalizeTelegramTestAccountId(spoolDir: string): string {
-  const trimmed = path.basename(spoolDir).trim();
-  return trimmed ? trimmed.replace(/[^a-z0-9._-]+/gi, "_") : "default";
-}
-
-function telegramTestQueueName(spoolDir: string): string {
-  return JSON.stringify(["telegram", normalizeTelegramTestAccountId(spoolDir)]);
-}
-
-function openTelegramSpoolTestKysely(spoolDir: string) {
-  const database = openOpenClawStateDatabase({
-    env: { ...process.env, OPENCLAW_STATE_DIR: spoolDir },
-  });
-  return {
-    database,
-    kysely: getNodeSqliteKysely<TelegramPollingTestDatabase>(database.db),
-  };
-}
-
-async function failedUpdateIds(spoolDir: string): Promise<number[]> {
-  const { database, kysely } = openTelegramSpoolTestKysely(spoolDir);
-  const rows = executeSqliteQuerySync(
+function storedUpdateIds(stateDir: string): number[] {
+  const { database, kysely } = openTelegramSpoolTestKysely(stateDir);
+  return executeSqliteQuerySync(
     database.db,
-    kysely
-      .selectFrom("channel_ingress_events")
-      .select("event_id")
-      .where("queue_name", "=", telegramTestQueueName(spoolDir))
-      .where("status", "=", "failed")
-      .orderBy("event_id", "asc"),
-  ).rows;
-  return rows.map((row) => Number(row.event_id));
+    kysely.selectFrom("channel_ingress_events").select("event_id").orderBy("event_id"),
+  ).rows.map((row) => Number(row.event_id));
 }
 
-async function failedUpdateReasons(
-  spoolDir: string,
-): Promise<Array<{ id: number; reason: string }>> {
-  const { database, kysely } = openTelegramSpoolTestKysely(spoolDir);
-  const rows = executeSqliteQuerySync(
-    database.db,
-    kysely
-      .selectFrom("channel_ingress_events")
-      .select(["event_id", "failed_reason"])
-      .where("queue_name", "=", telegramTestQueueName(spoolDir))
-      .where("status", "=", "failed")
-      .orderBy("event_id", "asc"),
-  ).rows;
-  return rows.map((row) => ({ id: Number(row.event_id), reason: String(row.failed_reason) }));
-}
-
-async function adoptClaimOwner(params: {
-  spoolDir: string;
-  updateId: number;
-  ownerId: string;
-  claimedAt: number;
-}): Promise<void> {
-  const { database, kysely } = openTelegramSpoolTestKysely(params.spoolDir);
-  executeSqliteQuerySync(
-    database.db,
-    kysely
-      .updateTable("channel_ingress_events")
-      .set({
-        claim_owner: params.ownerId,
-        claimed_at: params.claimedAt,
-        updated_at: params.claimedAt,
-      })
-      .where("queue_name", "=", telegramTestQueueName(params.spoolDir))
-      .where("event_id", "=", String(params.updateId).padStart(16, "0"))
-      .where("status", "=", "claimed"),
-  );
-}
-
-async function withTempSpool<T>(fn: (spoolDir: string) => Promise<T>): Promise<T> {
-  const spoolDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
+async function withTempSpool<T>(fn: (stateDir: string) => Promise<T>): Promise<T> {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
   try {
-    return await fn(spoolDir);
+    return await fn(stateDir);
   } finally {
+    await closeOpenClawStateDatabaseAsync();
     closeOpenClawStateDatabaseForTest();
-    await fs.rm(spoolDir, { recursive: true, force: true });
+    await fs.rm(stateDir, { recursive: true, force: true });
   }
+}
+
+async function listen(server: Server) {
+  const port = await listenOnLoopback(server);
+  return `http://127.0.0.1:${port}`;
+}
+
+async function closeServer(server: Server) {
+  server.closeAllConnections();
+  await new Promise<void>((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+  });
+}
+
+function startRuntimeWorker(
+  workerData: TelegramIngressWorkerOptions,
+  failure: { reject: (error: Error) => void },
+) {
+  const workerUrl = resolveRuntimeWorkerUrl({
+    currentModuleUrl: import.meta.url,
+    sourceWorkerName: "telegram-ingress-worker.runtime",
+    distWorkerPath: "telegram-ingress-worker.runtime.js",
+  });
+  const worker = new Worker(workerUrl, {
+    execArgv: resolveRuntimeWorkerThreadExecArgv(workerUrl),
+    workerData: { ...workerData, runtime: TELEGRAM_INGRESS_WORKER_RUNTIME_MARKER },
+  });
+  const task = new Promise<void>((resolve, reject) => {
+    const fail = (error: Error) => {
+      failure.reject(error);
+      reject(error);
+    };
+    worker.once("error", (cause) => fail(toErrorObject(cause, "Telegram test worker failed")));
+    worker.once("exit", (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        fail(new Error(`Telegram test worker exited with code ${code}`));
+      }
+    });
+  });
+  return { worker, task };
 }
 
 function createIdleIngressWorker() {
-  let stopWorker: (() => void) | undefined;
-  const workerDone = new Promise<void>((resolve) => {
-    stopWorker = resolve;
+  const workerDone = createDeferred<void>();
+  const workerStop = vi.fn(async () => {
+    workerDone.resolve();
   });
-  const createWorker = vi.fn(() => ({
-    onMessage: vi.fn(() => () => undefined),
-    stop: vi.fn(async () => {
-      stopWorker?.();
-    }),
-    task: vi.fn(async () => {
-      await workerDone;
-    }),
-  }));
+  const createWorker = vi.fn(() =>
+    makeWorker(async () => {
+      await workerDone.promise;
+    }, workerStop),
+  );
   return {
     createWorker,
-    stop: () => stopWorker?.(),
+    stop: () => workerDone.resolve(),
+    workerStop,
   };
+}
+
+function createListeningIngressWorker() {
+  let listener: WorkerMessageListener | undefined;
+  const listening = createDeferred<void>();
+  const firstAck = createDeferred<void>();
+  const idle = createIdleIngressWorker();
+  const ackSpooledUpdate = vi.fn(() => firstAck.resolve());
+  const createWorker = vi.fn(() => {
+    const worker = idle.createWorker();
+    return {
+      ...worker,
+      ackSpooledUpdate,
+      set onMessage(nextListener: WorkerMessageListener | undefined) {
+        listener = nextListener;
+        listening.resolve();
+      },
+    };
+  });
+  return {
+    ackSpooledUpdate,
+    firstAck: firstAck.promise,
+    createWorker,
+    emit: (message: TestWorkerMessage) => listener?.(message as TelegramIngressWorkerMessage),
+    hasListener: () => listener !== undefined,
+    listening: listening.promise,
+    stop: idle.stop,
+    workerStop: idle.workerStop,
+  };
+}
+
+async function expectIntakeAck(
+  lifetime: ReturnType<typeof createTestLifetime>,
+  worker: ReturnType<typeof createListeningIngressWorker>,
+  requestId: string,
+  update: unknown,
+  expected: Extract<TelegramIngressWorkerCommand, { type: "spool-ack" }>["result"],
+) {
+  await lifetime.wait(worker.listening);
+  worker.emit({ type: "updates", requestId, updates: [update], queued: 1 });
+  await lifetime.wait(worker.firstAck);
+  expect(worker.ackSpooledUpdate).toHaveBeenCalledWith(requestId, expected);
 }
 
 function startIsolatedIngressSession(params: {
   abort: AbortController;
-  spoolDir: string;
+  stateDir?: string;
   handleUpdate: (update: { update_id?: number }) => Promise<void>;
+  createWorker?: IsolatedIngressOptions["createWorker"];
   drainIntervalMs?: number;
+  getCommittedUpdateId?: () => number | null;
+  init?: AsyncVoidFn;
   log?: (message: string) => void;
+  persistUpdateId?: ConstructorParameters<typeof TelegramPollingSession>[0]["persistUpdateId"];
   stop?: () => Promise<void>;
   spooledUpdateHandlerTimeoutMs?: number;
-  spooledUpdateHandlerAbortGraceMs?: number;
+  stallThresholdMs?: number;
+  setStatus?: (patch: Omit<ChannelAccountSnapshot, "accountId">) => void;
 }) {
-  const worker = createIdleIngressWorker();
-  const bot = {
-    api: {
-      deleteWebhook: vi.fn(async () => true),
-      config: { use: vi.fn() },
-    },
-    init: vi.fn(async () => undefined),
-    handleUpdate: vi.fn(params.handleUpdate),
-    stop: vi.fn(params.stop ?? (async () => undefined)),
-  };
+  const idleWorker = createIdleIngressWorker();
+  const createWorker = params.createWorker ?? idleWorker.createWorker;
+  const bot = makeIsolatedBot({
+    handleUpdate: params.handleUpdate,
+    init: params.init,
+    stop: params.stop,
+  });
   createTelegramBotMock.mockReturnValueOnce(bot);
   const session = createPollingSession({
     abortSignal: params.abort.signal,
+    getCommittedUpdateId: params.getCommittedUpdateId,
     log: params.log,
-    isolatedIngress: {
-      enabled: true,
-      spoolDir: params.spoolDir,
-      createWorker: worker.createWorker,
+    persistUpdateId: params.persistUpdateId,
+    stallThresholdMs: params.stallThresholdMs,
+    setStatus: params.setStatus,
+    ingress: {
+      createWorker,
       drainIntervalMs: params.drainIntervalMs ?? 10,
+      ...(params.stateDir ? { stateDir: params.stateDir } : {}),
       ...(params.spooledUpdateHandlerTimeoutMs !== undefined
         ? { spooledUpdateHandlerTimeoutMs: params.spooledUpdateHandlerTimeoutMs }
-        : {}),
-      ...(params.spooledUpdateHandlerAbortGraceMs !== undefined
-        ? { spooledUpdateHandlerAbortGraceMs: params.spooledUpdateHandlerAbortGraceMs }
         : {}),
     },
   });
   return {
-    bot,
-    createWorker: worker.createWorker,
+    createWorker,
     runPromise: session.runUntilAbort(),
-    stopWorker: worker.stop,
+    stopWorker: idleWorker.stop,
   };
+}
+
+function startIntake(
+  context: Parameters<typeof createTestLifetime>[0],
+  params: Omit<
+    Parameters<typeof startIsolatedIngressSession>[0],
+    "abort" | "createWorker" | "handleUpdate"
+  > & {
+    handleUpdate?: Parameters<typeof startIsolatedIngressSession>[0]["handleUpdate"];
+  },
+  beforeClose: AsyncVoidFn = noop,
+  afterClose: AsyncVoidFn = noop,
+) {
+  const abort = new AbortController();
+  const worker = createListeningIngressWorker();
+  const { runPromise } = startIsolatedIngressSession({
+    handleUpdate: noop,
+    ...params,
+    abort,
+    createWorker: worker.createWorker,
+  });
+  const lifetime = createTestLifetime(context, async () => {
+    await beforeClose();
+    abort.abort();
+    await runPromise;
+    await afterClose();
+  });
+  return { worker, lifetime };
+}
+
+async function withListeningWatchdog(
+  run: (fixture: {
+    worker: ReturnType<typeof createListeningIngressWorker>;
+    harness: ReturnType<typeof installPollingStallWatchdogHarness>;
+    watchdog: Awaited<
+      ReturnType<ReturnType<typeof installPollingStallWatchdogHarness>["waitForWatchdog"]>
+    >;
+    log: ReturnType<typeof vi.fn>;
+  }) => Promise<void>,
+  options: Pick<
+    Parameters<typeof startIsolatedIngressSession>[0],
+    "stallThresholdMs" | "drainIntervalMs"
+  > = {},
+) {
+  const abort = new AbortController();
+  const worker = createListeningIngressWorker();
+  const harness = installPollingStallWatchdogHarness();
+  const log = vi.fn();
+  const { runPromise } = startIsolatedIngressSession({
+    abort,
+    handleUpdate: noop,
+    createWorker: worker.createWorker,
+    log,
+    ...options,
+  });
+  try {
+    await run({ worker, harness, watchdog: await harness.waitForWatchdog(), log });
+  } finally {
+    harness.restore();
+    abort.abort();
+    await runPromise;
+  }
 }
 
 describe("TelegramPollingSession", () => {
   beforeAll(async () => {
     ({ TelegramPollingSession } = await import("./polling-session.js"));
-    ({ writeTelegramSpooledUpdate } = await import("./telegram-ingress-spool.js"));
     ({
-      claimNextTelegramSpooledUpdate,
+      createHeldTelegramReplay,
       listTelegramSpooledUpdateClaims,
       listTelegramSpooledUpdates,
-      recoverStaleTelegramSpooledUpdateClaims,
+      writeTelegramSpooledUpdate,
     } = await import("./telegram-ingress-spool.test-support.js"));
-    ({ createTelegramSpooledReplayDeferredParticipant } =
+    ({ createTelegramSpooledReplayDeferredParticipant, getTelegramSpooledReplayLifecycle } =
       await import("./bot-processing-outcome.js"));
   });
 
   beforeEach(() => {
-    runMock.mockReset();
     createTelegramBotMock.mockReset();
     isRecoverableTelegramNetworkErrorMock.mockReset().mockReturnValue(true);
     computeBackoffMock.mockReset().mockReturnValue(0);
     sleepWithAbortMock.mockReset().mockResolvedValue(undefined);
     drainPendingDeliveriesMock.mockReset().mockResolvedValue(undefined);
-    resetTelegramReplyFenceForTests();
     installTelegramIngressQueueRuntime(() =>
       path.join(os.tmpdir(), "openclaw-telegram-test-state"),
     );
   });
 
-  afterEach(() => {
-    pollingSessionTesting.resetActiveSpooledUpdateHandlersForTests();
+  afterEach(async () => {
     clearTelegramRuntime();
+    await closeOpenClawStateDatabaseAsync();
     closeOpenClawStateDatabaseForTest();
   });
 
-  it("uses backoff helpers for recoverable polling retries", async () => {
-    const abort = new AbortController();
-    const recoverableError = new Error("recoverable polling error");
-    const botStop = vi.fn(async () => undefined);
-    const runnerStop = vi.fn(async () => undefined);
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        getUpdates: vi.fn(async () => []),
-        config: { use: vi.fn() },
-      },
-      stop: botStop,
-    };
-    createTelegramBotMock.mockReturnValue(bot);
-
-    let firstCycle = true;
-    runMock.mockImplementation(() => {
-      if (firstCycle) {
-        firstCycle = false;
-        return {
-          task: async () => {
-            throw recoverableError;
-          },
-          stop: runnerStop,
-          isRunning: () => false,
-        };
-      }
-      return {
-        task: async () => {
-          abort.abort();
-        },
-        stop: runnerStop,
-        isRunning: () => false,
-      };
-    });
-
-    const session = new TelegramPollingSession({
-      token: "tok",
-      config: {},
-      accountId: "default",
-      runtime: undefined,
-      proxyFetch: undefined,
-      abortSignal: abort.signal,
-      runnerOptions: {},
-      getLastUpdateId: () => null,
-      persistUpdateId: async () => undefined,
-      log: () => undefined,
-      telegramTransport: undefined,
-    });
-
-    await session.runUntilAbort();
-
-    expect(runMock).toHaveBeenCalledTimes(2);
-    expect(
-      mockObjectArg(createTelegramBotMock, "createTelegramBot").minimumClientTimeoutSeconds,
-    ).toBe(45);
-    expect(computeBackoffMock).toHaveBeenCalledTimes(1);
-    expect(computeBackoffMock).toHaveBeenCalledWith(
-      {
-        initialMs: 30_000,
-        maxMs: 600_000,
-        factor: 2,
-        jitter: 0.2,
-      },
-      1,
-    );
-    expect(sleepWithAbortMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("resets restart backoff after a healthy polling cycle", () => {
-    const state = pollingSessionTesting.createTelegramRestartBackoffState();
-    pollingSessionTesting.resolveTelegramRestartDelayMs(state, { stopTimedOut: true });
-    pollingSessionTesting.resolveTelegramRestartDelayMs(state, { stopTimedOut: true });
-    pollingSessionTesting.resetTelegramRestartBackoffState(state);
-    pollingSessionTesting.resolveTelegramRestartDelayMs(state);
-
-    expect(computeBackoffMock.mock.calls.map((call) => call[1])).toEqual([1, 2, 1, 1]);
-    expect(
-      computeBackoffMock.mock.calls.map((call) => (call[0] as { initialMs: number }).initialMs),
-    ).toEqual([30_000, 30_000, 120_000, 30_000]);
-  });
-
-  it("backs off every retryable spooled handler failure with an error marker", () => {
-    expect(
-      pollingSessionTesting.resolveSpooledUpdateRetryDelayMs(
-        {
-          receivedAt: 0,
-          attempts: 1,
-          lastAttemptAt: 1_000,
-          lastError: "plain TypeError from handler",
-        },
-        1_999,
-      ),
-    ).toBe(1);
-    expect(
-      pollingSessionTesting.resolveSpooledUpdateRetryDelayMs(
-        {
-          receivedAt: 0,
-          attempts: 1,
-          lastAttemptAt: 1_000,
-        },
-        1_999,
-      ),
-    ).toBe(0);
-    expect(
-      pollingSessionTesting.resolveSpooledUpdateRetryDelayMs(
-        {
-          receivedAt: 0,
-          attempts: pollingSessionTesting.spooledRetryMaxAttempts,
-          lastAttemptAt: 1_000,
-          lastError: "state store outage",
-        },
-        1_999,
-      ),
-    ).toBeGreaterThan(0);
-  });
-
-  it("keeps generic retryable failures pending until they are old enough to dead-letter", () => {
-    const update = {
-      updateId: 42,
-      path: "/tmp/42.json",
-      update: { update_id: 42 },
-      receivedAt: 1_000,
-      attempts: pollingSessionTesting.spooledRetryMaxAttempts - 1,
-      lastAttemptAt: 2_000,
-      lastError: "state store outage",
-    };
-
-    expect(
-      pollingSessionTesting.shouldDeadLetterRetryableSpooledUpdate(
-        update,
-        pollingSessionTesting.spooledRetryMaxAttempts,
-        1_000 + pollingSessionTesting.spooledRetryDeadLetterMinAgeMs - 1,
-      ),
-    ).toBe(false);
-    expect(
-      pollingSessionTesting.shouldDeadLetterRetryableSpooledUpdate(
-        update,
-        pollingSessionTesting.spooledRetryMaxAttempts,
-        1_000 + pollingSessionTesting.spooledRetryDeadLetterMinAgeMs,
-      ),
-    ).toBe(true);
-  });
-
-  it("does not call getUpdates for offset confirmation (avoiding 409 conflicts)", async () => {
-    const abort = new AbortController();
-    const bot = makeBot();
-    createTelegramBotMock.mockReturnValueOnce(bot);
-    runMock.mockReturnValueOnce({
-      task: async () => {
-        abort.abort();
-      },
-      stop: vi.fn(async () => undefined),
-      isRunning: () => false,
-    });
-
-    const session = new TelegramPollingSession({
-      token: "tok",
-      config: {},
-      accountId: "default",
-      runtime: undefined,
-      proxyFetch: undefined,
-      abortSignal: abort.signal,
-      runnerOptions: {},
-      getLastUpdateId: () => 41,
-      persistUpdateId: async () => undefined,
-      log: () => undefined,
-      telegramTransport: undefined,
-    });
-
-    await session.runUntilAbort();
-
-    // Offset confirmation was removed because it could self-conflict with the runner.
-    // OpenClaw middleware still skips duplicates using the persisted update offset.
-    expect(bot.api.getUpdates).not.toHaveBeenCalled();
-  });
-
-  it("initializes the main-thread bot before draining isolated ingress spool", async () => {
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    const handleUpdate = vi.fn(async () => undefined);
-    const init = vi.fn(async () => undefined);
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init,
-      handleUpdate,
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValueOnce(bot);
-    await writeTelegramSpooledUpdate({
-      spoolDir: tempDir,
-      update: { update_id: 42, message: { text: "hello" } },
-    });
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn(() => () => undefined),
-      stop: vi.fn(async () => undefined),
-      task: vi.fn(async () => {
-        await waitForAbortSignal(abort.signal);
-      }),
-    }));
-
-    try {
-      const session = createPollingSession({
-        abortSignal: abort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 10,
-        },
-      });
-
-      const runPromise = session.runUntilAbort();
-      await waitForTelegramTestState(() => expect(handleUpdate).toHaveBeenCalledTimes(1));
-      await waitForTelegramTestState(async () =>
-        expect(await pendingUpdateIds(tempDir, "all")).toEqual([]),
-      );
-      await waitForTelegramTestState(async () =>
-        expect(
-          await listTelegramSpooledUpdateClaims({
-            spoolDir: tempDir,
-          }),
-        ).toEqual([]),
-      );
-      abort.abort();
-      await runPromise;
-
-      expect(createWorker).toHaveBeenCalledWith(
-        expect.objectContaining({
-          initialUpdateId: null,
-          spoolDir: tempDir,
-          token: "tok",
-        }),
-      );
-      expect(mockObjectArg(createTelegramBotMock, "createTelegramBot").updateOffset).toEqual({
-        lastUpdateId: null,
-        persistenceFloorUpdateId: null,
-        onUpdateId: expect.any(Function),
-      });
-      expect(init).toHaveBeenCalledBefore(handleUpdate);
-      expect(handleUpdate).toHaveBeenCalledWith({ update_id: 42, message: { text: "hello" } });
-    } finally {
-      abort.abort();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("writes isolated worker updates through the main runtime queue", async () => {
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    const handleUpdate = vi.fn(async () => undefined);
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate,
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValueOnce(bot);
-    let onMessage: WorkerMessageListener | undefined;
-    let stopWorker: (() => void) | undefined;
-    const workerDone = new Promise<void>((resolve) => {
-      stopWorker = resolve;
-    });
-    const ackSpooledUpdate = vi.fn();
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn((listener: WorkerMessageListener) => {
-        onMessage = listener;
-        return () => undefined;
-      }),
-      ackSpooledUpdate,
-      stop: vi.fn(async () => {
-        stopWorker?.();
-      }),
-      task: vi.fn(async () => {
-        await workerDone;
-      }),
-    }));
-
-    try {
-      const session = createPollingSession({
-        abortSignal: abort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 10,
-        },
-      });
-
-      const runPromise = session.runUntilAbort();
-      await waitForTelegramTestState(() => expect(onMessage).toBeDefined());
-      onMessage?.({
-        type: "update",
-        requestId: "write-1",
-        update: { update_id: 42, message: { text: "hello" } },
-        queued: 1,
-      });
-
-      await waitForTelegramTestState(() =>
-        expect(ackSpooledUpdate).toHaveBeenCalledWith("write-1", { ok: true, updateId: 42 }),
-      );
-      await waitForTelegramTestState(() =>
-        expect(handleUpdate).toHaveBeenCalledWith({ update_id: 42, message: { text: "hello" } }),
-      );
-      await waitForTelegramTestState(async () =>
-        expect(await pendingUpdateIds(tempDir, "all")).toEqual([]),
-      );
-      abort.abort();
-      await runPromise;
-    } finally {
-      abort.abort();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("drains worker-spooled updates without waiting for the next drain interval", async () => {
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    const handleUpdate = vi.fn(async () => {
-      abort.abort();
-    });
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate,
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValueOnce(bot);
-    let onMessage: WorkerMessageListener | undefined;
-    let stopWorker: (() => void) | undefined;
-    const workerDone = new Promise<void>((resolve) => {
-      stopWorker = resolve;
-    });
-    const ackSpooledUpdate = vi.fn();
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn((listener: WorkerMessageListener) => {
-        onMessage = listener;
-        return () => undefined;
-      }),
-      ackSpooledUpdate,
-      stop: vi.fn(async () => {
-        stopWorker?.();
-      }),
-      task: vi.fn(async () => {
-        await workerDone;
-      }),
-    }));
-
-    try {
-      const session = createPollingSession({
-        abortSignal: abort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 60_000,
-        },
-      });
-
-      const runPromise = session.runUntilAbort();
-      await waitForTelegramTestState(() => expect(onMessage).toBeDefined());
-      onMessage?.({
-        type: "update",
-        requestId: "write-1",
-        update: { update_id: 42, message: { text: "hello" } },
-        queued: 1,
-      });
-
-      await waitForTelegramTestState(() =>
-        expect(ackSpooledUpdate).toHaveBeenCalledWith("write-1", { ok: true, updateId: 42 }),
-      );
-      onMessage?.({ type: "spooled", updateId: 42, queued: 1 });
-      await waitForTelegramTestState(() =>
-        expect(handleUpdate).toHaveBeenCalledWith({ update_id: 42, message: { text: "hello" } }),
-      );
-      await waitForTelegramTestState(async () =>
-        expect(await pendingUpdateIds(tempDir, "all")).toEqual([]),
-      );
-      abort.abort();
-      stopWorker?.();
-      await runPromise;
-    } finally {
-      abort.abort();
-      stopWorker?.();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("drains worker-spooled updates that arrive during an active drain", async () => {
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    let releaseFirstClaim: (() => void) | undefined;
-    let firstClaimStarted: (() => void) | undefined;
-    const firstClaimGate = new Promise<void>((resolve) => {
-      releaseFirstClaim = resolve;
-    });
-    const firstClaimStartedPromise = new Promise<void>((resolve) => {
-      firstClaimStarted = resolve;
-    });
-    let blockedFirstClaim = false;
-    setTelegramRuntime({
-      state: {
-        resolveStateDir: () => tempDir,
-        openChannelIngressQueue: (
-          options?: Omit<Parameters<typeof createChannelIngressQueue>[0], "channelId">,
-        ) => {
-          const queue = createChannelIngressQueue({ ...options, channelId: "telegram" });
-          return {
-            ...queue,
-            claimNext: async (...args: Parameters<typeof queue.claimNext>) => {
-              if (!blockedFirstClaim) {
-                blockedFirstClaim = true;
-                firstClaimStarted?.();
-                await firstClaimGate;
+  it.each(["worker exit", "bot creation", "bot initialization"] as const)(
+    "publishes disconnected before retry backoff after %s",
+    async (phase) => {
+      await withTempSpool(async (stateDir) => {
+        const abort = new AbortController();
+        const backoff = createDeferred<void>();
+        const setStatus = vi.fn();
+        using now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+        sleepWithAbortMock.mockImplementationOnce(() => backoff.promise);
+        createTelegramBotMock.mockImplementation(() => {
+          if (phase === "bot creation") {
+            throw new TypeError("fetch failed");
+          }
+          return makeIsolatedBot({
+            init: async () => {
+              if (phase === "bot initialization") {
+                throw new TypeError("fetch failed");
               }
-              return queue.claimNext(...args);
             },
-          };
-        },
-      },
-    } as TelegramRuntime);
+          });
+        });
+        const createWorker = vi.fn(() =>
+          makeReportingWorker(async (emit) => {
+            emit({ type: "poll-success", offset: null, count: 0, finishedAt: Date.now() });
+          }),
+        );
+        const session = createPollingSession({
+          abortSignal: abort.signal,
+          setStatus,
+          ingress: { stateDir, createWorker },
+        });
+        const runPromise = session.runUntilAbort();
+        try {
+          await waitForTelegramTestState(() => expect(sleepWithAbortMock).toHaveBeenCalledOnce());
+          expect(statusPatches(setStatus).at(-1)).toEqual({
+            mode: "polling",
+            connected: false,
+            lifecycle: "recovering",
+            lastDisconnect: { at: now() },
+          });
+          expect(createWorker).toHaveBeenCalledTimes(phase === "worker exit" ? 1 : 0);
+        } finally {
+          abort.abort();
+          backoff.resolve();
+          await runPromise;
+        }
+      });
+    },
+  );
 
-    await writeTelegramSpooledUpdate({
-      spoolDir: tempDir,
-      update: { update_id: 1, message: { text: "pre-seeded" } },
-    });
+  it("does not start an isolated ingress worker when durable queue acquisition fails", async () => {
+    await withTempSpool(async (stateDir) => {
+      const abort = new AbortController();
+      const queueOpenError = new Error("Telegram ingress queue could not be opened");
+      const transport = makeTelegramTransport();
+      const bot = makeIsolatedBot();
+      createTelegramBotMock.mockReturnValueOnce(bot);
+      installTelegramIngressQueueRuntime(() => stateDir, queueOpenError);
 
-    const handleUpdate = vi.fn(async () => undefined);
-
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate,
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValueOnce(bot);
-    let onMessage: WorkerMessageListener | undefined;
-    let stopWorker: (() => void) | undefined;
-    const workerDone = new Promise<void>((resolve) => {
-      stopWorker = resolve;
-    });
-    const ackSpooledUpdate = vi.fn();
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn((listener: WorkerMessageListener) => {
-        onMessage = listener;
-        return () => undefined;
-      }),
-      ackSpooledUpdate,
-      stop: vi.fn(async () => {
-        stopWorker?.();
-      }),
-      task: vi.fn(async () => {
-        await workerDone;
-      }),
-    }));
-
-    try {
+      const { createWorker } = createIdleIngressWorker();
       const session = createPollingSession({
         abortSignal: abort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
+        telegramTransport: transport,
+        ingress: {
+          stateDir,
           createWorker,
-          drainIntervalMs: 60_000,
         },
       });
 
-      const runPromise = session.runUntilAbort();
-      await waitForTelegramTestState(() => expect(onMessage).toBeDefined());
-      await firstClaimStartedPromise;
-
-      onMessage?.({
-        type: "update",
-        requestId: "write-2",
-        update: { update_id: 2, message: { text: "during-drain" } },
-        queued: 1,
-      });
-
-      await waitForTelegramTestState(() =>
-        expect(ackSpooledUpdate).toHaveBeenCalledWith("write-2", { ok: true, updateId: 2 }),
-      );
-      onMessage?.({ type: "spooled", updateId: 2, queued: 1 });
-      releaseFirstClaim?.();
-      releaseFirstClaim = undefined;
-
-      await waitForTelegramTestState(() =>
-        expect(handleUpdate).toHaveBeenCalledWith({
-          update_id: 1,
-          message: { text: "pre-seeded" },
-        }),
-      );
-      await waitForTelegramTestState(() =>
-        expect(handleUpdate).toHaveBeenCalledWith({
-          update_id: 2,
-          message: { text: "during-drain" },
-        }),
-      );
-      await waitForTelegramTestState(async () =>
-        expect(await pendingUpdateIds(tempDir, "all")).toEqual([]),
-      );
-      abort.abort();
-      stopWorker?.();
-      await runPromise;
-    } finally {
-      releaseFirstClaim?.();
-      abort.abort();
-      stopWorker?.();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+      try {
+        await expect(session.runUntilAbort()).rejects.toBe(queueOpenError);
+        expect(bot.api.deleteWebhook).toHaveBeenCalledTimes(1);
+        expect(transport.close).toHaveBeenCalledTimes(1);
+        expect(createWorker).not.toHaveBeenCalled();
+      } finally {
+        abort.abort();
+      }
+    });
   });
 
-  it("drains existing isolated ingress spool entries below the persisted offset", async () => {
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    const handleUpdate = vi.fn(async () => undefined);
-    createTelegramBotMock.mockReturnValueOnce({
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate,
-      stop: vi.fn(async () => undefined),
-    });
-    await writeTelegramSpooledUpdate({
-      spoolDir: tempDir,
-      update: { update_id: 42, message: { text: "pre-upgrade pending" } },
-    });
-    let stopWorker: (() => void) | undefined;
-    const workerDone = new Promise<void>((resolve) => {
-      stopWorker = resolve;
-    });
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn(() => () => undefined),
-      stop: vi.fn(async () => {
-        stopWorker?.();
-      }),
-      task: vi.fn(async () => {
-        await workerDone;
-      }),
-    }));
-
-    try {
+  it("shares the installed grammY bot capability snapshot: initializes an uncached bot with exactly one getMe request", async (context) => {
+    await withTempSpool(async (tempDir) => {
+      const abort = new AbortController();
+      const worker = createListeningIngressWorker();
+      const botInfo = {
+        id: 123,
+        is_bot: true,
+        first_name: "OpenClaw",
+        username: "openclaw_bot",
+        has_topics_enabled: true,
+      } as NonNullable<ConstructorParameters<typeof TelegramPollingSession>[0]["botInfo"]>;
+      const bot = new Bot("tok");
+      const getMe = vi.spyOn(bot.api, "getMe").mockResolvedValue(botInfo);
+      vi.spyOn(bot.api, "deleteWebhook").mockResolvedValue(true);
+      vi.spyOn(bot, "stop").mockResolvedValue(undefined);
+      const handlerStarted = createDeferred<void>();
+      const handlerCompleted = createDeferred<void>();
+      const handleUpdate = vi.spyOn(bot, "handleUpdate").mockImplementation(async () => {
+        handlerStarted.resolve();
+        await handlerCompleted.promise;
+      });
+      createTelegramBotMock.mockReturnValueOnce(bot);
       const session = createPollingSession({
         abortSignal: abort.signal,
-        getLastUpdateId: () => 42,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
+        ingress: {
+          stateDir: tempDir,
+          createWorker: worker.createWorker,
           drainIntervalMs: 10,
         },
       });
-
       const runPromise = session.runUntilAbort();
-      await waitForTelegramTestState(() => expect(handleUpdate).toHaveBeenCalledTimes(1));
-      await waitForTelegramTestState(async () =>
-        expect(await pendingUpdateIds(tempDir, "all")).toEqual([]),
-      );
-      await waitForTelegramTestState(async () =>
-        expect(
-          await listTelegramSpooledUpdateClaims({
-            spoolDir: tempDir,
-          }),
-        ).toEqual([]),
-      );
-      abort.abort();
-      await runPromise;
+      const lifetime = createTestLifetime(context, async () => {
+        handlerCompleted.resolve();
+        abort.abort();
+        await runPromise;
+      });
+      try {
+        await expectIntakeAck(
+          lifetime,
+          worker,
+          "topic-capability-1",
+          {
+            update_id: 143,
+            message: {
+              chat: { id: 1234, type: "private" },
+              message_thread_id: 42,
+              text: "installed bot capability snapshot",
+            },
+          },
+          {
+            ok: true,
+            updateId: 143,
+          },
+        );
+        await lifetime.wait(handlerStarted.promise);
+        expect(handleUpdate).toHaveBeenCalledOnce();
+        const { database, kysely } = openTelegramSpoolTestKysely(tempDir);
+        const rows = executeSqliteQuerySync(
+          database.db,
+          kysely
+            .selectFrom("channel_ingress_events")
+            .select(["lane_key", "status"])
+            .where("event_id", "=", String(143).padStart(16, "0")),
+        ).rows;
+        expect(rows).toMatchObject([{ lane_key: "telegram:1234:topic:42", status: "claimed" }]);
+        expect(getMe).toHaveBeenCalledTimes(1);
+        expect(bot.botInfo).toBe(botInfo);
+      } finally {
+        await lifetime.close();
+      }
+    });
+  });
 
-      expect(createWorker).toHaveBeenCalledWith(expect.objectContaining({ initialUpdateId: 42 }));
-      expect(mockObjectArg(createTelegramBotMock, "createTelegramBot").updateOffset).toEqual({
-        lastUpdateId: null,
-        persistenceFloorUpdateId: 42,
-        onUpdateId: expect.any(Function),
-      });
-      expect(handleUpdate).toHaveBeenCalledWith({
-        update_id: 42,
-        message: { text: "pre-upgrade pending" },
-      });
+  it("settles aborted grammY initialization during network retry backoff without starting ingress", async () => {
+    vi.useFakeTimers();
+    const abort = new AbortController();
+    const transport = makeTelegramTransport();
+    const fetch = vi.fn(async () => {
+      throw new TypeError("offline Telegram fixture");
+    });
+    const bot = new Bot("tok", {
+      client: {
+        fetch: asTelegramClientFetch(
+          createTelegramClientFetch({
+            fetchImpl: asTelegramClientFetch(fetch),
+            shutdownSignal: abort.signal,
+          }),
+        ),
+      },
+    });
+    vi.spyOn(bot.api, "deleteWebhook").mockResolvedValue(true);
+    createTelegramBotMock.mockReturnValueOnce(bot);
+    const createWorker = vi.fn(() => makeWorker());
+    const setStatus = vi.fn();
+    const session = createPollingSession({
+      abortSignal: abort.signal,
+      telegramTransport: transport,
+      setStatus,
+      ingress: { createWorker },
+    });
+    let settled = false;
+    const runPromise = session.runUntilAbort().then(() => {
+      settled = true;
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(settled).toBe(false);
+      expect(bot.isInited()).toBe(false);
+      expect(transport.close).not.toHaveBeenCalled();
+
+      abort.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(true);
+      expect(createWorker).not.toHaveBeenCalled();
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(transport.close).toHaveBeenCalledOnce();
+      expect(statusPatches(setStatus).at(-1)).toEqual({ mode: "polling", connected: false });
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
+      abort.abort();
+      vi.spyOn(bot.api, "getMe").mockRejectedValue(new Error("test cleanup"));
+      await vi.advanceTimersByTimeAsync(100);
+      await runPromise;
+      vi.useRealTimers();
     }
+  });
+
+  it("durably admits a getUpdates response before advancing its offset", async (context) => {
+    await withTempSpool(async (stateDir) => {
+      const updates = [
+        directUpdate(42, 123, "hello"),
+        directUpdate(42, 123, "hello"),
+        directUpdate(44, 123, "again"),
+      ];
+      const advancedOffset = createDeferred<number>();
+      const pollOffsets: Array<number | undefined> = [];
+      let durableIdsAtAdvance: number[] = [];
+      const server = createServer((request, response) => {
+        let body = "";
+        request.setEncoding("utf8");
+        request.on("data", (chunk: string) => {
+          body += chunk;
+        });
+        request.on("end", () => {
+          const { offset } = JSON.parse(body) as { offset?: number };
+          pollOffsets.push(offset);
+          if (pollOffsets.length === 1) {
+            response.writeHead(200, { "content-type": "application/json" });
+            response.end(JSON.stringify({ ok: true, result: updates }));
+            return;
+          }
+          durableIdsAtAdvance = storedUpdateIds(stateDir);
+          advancedOffset.resolve(offset ?? -1);
+        });
+      });
+      const apiRoot = await listen(server);
+      const createWorker: NonNullable<IsolatedIngressOptions["createWorker"]> = (options) => {
+        const { worker, task } = startRuntimeWorker({ ...options, apiRoot }, advancedOffset);
+        const handle: ReturnType<NonNullable<IsolatedIngressOptions["createWorker"]>> = {
+          ackSpooledUpdate(requestId, result) {
+            worker.postMessage({ type: "spool-ack", requestId, result }, []);
+          },
+          async stop() {
+            worker.postMessage({ type: "stop" }, []);
+            await task;
+          },
+          task: () => task,
+        };
+        worker.on("message", (message) => handle.onMessage?.(message));
+        return handle;
+      };
+      const abort = new AbortController();
+      const persistUpdateId = vi.fn(async () => undefined);
+      const handleUpdate = vi.fn(async (_update: { update_id?: number }) => undefined);
+      const { runPromise } = startIsolatedIngressSession({
+        abort,
+        stateDir,
+        createWorker,
+        handleUpdate,
+        persistUpdateId,
+        getCommittedUpdateId: () => 40,
+      });
+      const lifetime = createTestLifetime(context, async () => {
+        abort.abort();
+        try {
+          await runPromise;
+        } finally {
+          await closeServer(server);
+        }
+      });
+      try {
+        expect(await lifetime.wait(advancedOffset.promise)).toBe(45);
+        expect(pollOffsets).toEqual([41, 45]);
+        expect(durableIdsAtAdvance).toEqual([42, 44]);
+        expect(persistUpdateId).toHaveBeenLastCalledWith(44);
+        await waitForTelegramTestState(() => expect(handleUpdate).toHaveBeenCalledTimes(2));
+        expect(handleUpdate.mock.calls.map(([update]) => update.update_id)).toEqual([42, 44]);
+      } finally {
+        await lifetime.close();
+      }
+    });
+  });
+
+  it("acknowledges a durable update when offset persistence fails", async (context) => {
+    await withTempSpool(async (tempDir) => {
+      const log = vi.fn();
+      const { worker, lifetime } = startIntake(context, {
+        stateDir: tempDir,
+        log,
+        persistUpdateId: vi.fn(async () => {
+          throw new Error("offset store unavailable");
+        }),
+      });
+      try {
+        const update = directUpdate(43, 123, "hello");
+        await expectIntakeAck(lifetime, worker, "offset-failure", update, {
+          ok: true,
+          updateId: 43,
+        });
+        expectLogIncludes(log, "isolated polling offset persist failed updateId=43");
+      } finally {
+        await lifetime.close();
+      }
+    });
+  });
+
+  it("keeps isolated intake moving while the durable offset catches up", async (context) => {
+    await withTempSpool(async (tempDir) => {
+      const offsetWrite = createDeferred<void>();
+      let offsetPersisted = false;
+      const persistUpdateId = vi.fn(async () => {
+        await offsetWrite.promise;
+        offsetPersisted = true;
+      });
+      const handled = createDeferred<void>();
+      const handleUpdate = vi.fn(async () => handled.resolve());
+      const { worker, lifetime } = startIntake(
+        context,
+        {
+          stateDir: tempDir,
+          handleUpdate,
+          persistUpdateId,
+        },
+        async () => offsetWrite.resolve(),
+      );
+      try {
+        const update = directUpdate(44, 123, "hello");
+        await expectIntakeAck(lifetime, worker, "offset-catching-up", update, {
+          ok: true,
+          updateId: 44,
+        });
+        expect(persistUpdateId).toHaveBeenCalledWith(44);
+        expect(offsetPersisted).toBe(false);
+        await lifetime.wait(handled.promise);
+        expect(handleUpdate).toHaveBeenCalledOnce();
+        expect(offsetPersisted).toBe(false);
+      } finally {
+        await lifetime.close();
+      }
+    });
+  });
+
+  it("suppresses restart replay after checkpoint persistence fails", async (context) => {
+    await withTempSpool(async (tempDir) => {
+      let durableUpdateId = 40;
+      const writeUpdateId = vi
+        .fn(async (updateId: number) => {
+          durableUpdateId = updateId;
+        })
+        .mockRejectedValueOnce(new Error("offset store unavailable"));
+      const firstOffsetPersistence = createTelegramUpdateOffsetPersistence({
+        initialUpdateId: durableUpdateId,
+        writeUpdateId,
+        onInvalidUpdateId: vi.fn(),
+        onError: vi.fn(),
+      });
+      const handleUpdate = vi.fn(async () => undefined);
+      const { worker: firstWorker, lifetime: firstLifetime } = startIntake(
+        context,
+        {
+          stateDir: tempDir,
+          handleUpdate,
+          getCommittedUpdateId: firstOffsetPersistence.getCommittedUpdateId,
+          persistUpdateId: firstOffsetPersistence.persistUpdateId,
+        },
+        noop,
+        () => firstOffsetPersistence.stop(),
+      );
+      const update = directUpdate(42, 123, "hello");
+      try {
+        await expectIntakeAck(firstLifetime, firstWorker, "first-delivery", update, {
+          ok: true,
+          updateId: 42,
+        });
+        await waitForTelegramTestState(() => expect(handleUpdate).toHaveBeenCalledOnce());
+        await waitForTelegramTestState(async () =>
+          expect(await pendingUpdateIds(tempDir, "all")).toEqual([]),
+        );
+        expect(firstOffsetPersistence.getCommittedUpdateId()).toBe(40);
+      } finally {
+        await firstLifetime.close();
+      }
+
+      expect(writeUpdateId).toHaveBeenCalledTimes(1);
+      expect(durableUpdateId).toBe(40);
+
+      const restartWriteUpdateId = vi.fn(async () => undefined);
+      const restartedOffsetPersistence = createTelegramUpdateOffsetPersistence({
+        initialUpdateId: durableUpdateId,
+        writeUpdateId: restartWriteUpdateId,
+        onInvalidUpdateId: vi.fn(),
+        onError: vi.fn(),
+      });
+      const { worker: restartWorker, lifetime: restartedLifetime } = startIntake(
+        context,
+        {
+          stateDir: tempDir,
+          handleUpdate,
+          getCommittedUpdateId: restartedOffsetPersistence.getCommittedUpdateId,
+          persistUpdateId: restartedOffsetPersistence.persistUpdateId,
+        },
+        noop,
+        () => restartedOffsetPersistence.stop(),
+      );
+      try {
+        await expectIntakeAck(restartedLifetime, restartWorker, "restart-replay", update, {
+          ok: true,
+          updateId: 42,
+        });
+        expect(handleUpdate).toHaveBeenCalledOnce();
+        await waitForTelegramTestState(() =>
+          expect(restartWriteUpdateId).toHaveBeenCalledExactlyOnceWith(42),
+        );
+      } finally {
+        await restartedLifetime.close();
+      }
+    });
+  });
+
+  it("rejects a malformed response before admitting any updates or advancing the offset", async (context) => {
+    await withTempSpool(async (tempDir) => {
+      const persistUpdateId = vi.fn(async () => undefined);
+      const { worker, lifetime } = startIntake(context, {
+        stateDir: tempDir,
+        persistUpdateId,
+      });
+      try {
+        await lifetime.wait(worker.listening);
+        worker.emit({
+          type: "updates",
+          requestId: "spool-failure",
+          updates: [directUpdate(42, 123, "hello"), { message: { text: "missing update id" } }],
+          queued: 2,
+        });
+        await lifetime.wait(worker.firstAck);
+        expect(worker.ackSpooledUpdate).toHaveBeenCalledWith("spool-failure", {
+          ok: false,
+          message: "Telegram update missing numeric update_id.",
+        });
+        expect(persistUpdateId).not.toHaveBeenCalled();
+        expect(storedUpdateIds(tempDir)).toEqual([]);
+      } finally {
+        await lifetime.close();
+      }
+    });
   });
 
   it("drains Telegram delivery queue after isolated ingress reports poll success", async () => {
     const abort = new AbortController();
     const init = vi.fn(async () => undefined);
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init,
-      handleUpdate: vi.fn(async () => undefined),
-      stop: vi.fn(async () => undefined),
+    const status: Partial<ChannelAccountSnapshot> = {
+      connected: true,
+      lastConnectedAt: 1,
+      lastEventAt: 2,
+      lastTransportActivityAt: 3,
+      terminalDisconnect: true,
+      lastError: "stale failure",
     };
-    createTelegramBotMock.mockReturnValueOnce(bot);
-    let onMessage:
-      | ((
-          message:
-            | { type: "poll-success"; finishedAt: number; count: number }
-            | { type: "poll-error"; finishedAt: number; message: string },
-        ) => void)
-      | undefined;
-    let stopWorker: (() => void) | undefined;
-    const workerDone = new Promise<void>((resolve) => {
-      stopWorker = resolve;
-    });
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn((handler) => {
-        onMessage = handler;
-        return () => undefined;
-      }),
-      stop: vi.fn(async () => {
-        stopWorker?.();
-      }),
-      task: vi.fn(async () => {
-        await workerDone;
-      }),
-    }));
-
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-      isolatedIngress: {
-        enabled: true,
-        createWorker,
-        drainIntervalMs: 10,
-      },
+    const setStatus = vi.fn((patch: Partial<ChannelAccountSnapshot>) =>
+      Object.assign(status, patch),
+    );
+    const worker = createListeningIngressWorker();
+    const { runPromise } = startIsolatedIngressSession({
+      abort,
+      handleUpdate: async () => undefined,
+      init,
+      setStatus,
+      createWorker: worker.createWorker,
     });
 
-    const runPromise = session.runUntilAbort();
     await waitForTelegramTestState(() => expect(init).toHaveBeenCalledTimes(1));
-    onMessage?.({ type: "poll-success", finishedAt: 10_000, count: 0 });
-    onMessage?.({ type: "poll-success", finishedAt: 10_001, count: 0 });
+    expect(status).toMatchObject({
+      connected: false,
+      lastConnectedAt: null,
+      lastEventAt: null,
+      lastTransportActivityAt: null,
+    });
+    worker.emit({ type: "poll-success", finishedAt: 10_000, count: 0 });
+    worker.emit({ type: "poll-success", finishedAt: 10_001, count: 0 });
 
     await waitForTelegramTestState(() =>
       expect(drainPendingDeliveriesMock).toHaveBeenCalledTimes(1),
@@ -1423,36 +1004,55 @@ describe("TelegramPollingSession", () => {
     await new Promise<void>((resolve) => {
       setTimeout(resolve, 0);
     });
-    onMessage?.({ type: "poll-success", finishedAt: 15_000, count: 0 });
+    worker.emit({ type: "poll-success", finishedAt: 15_000, count: 0 });
     await waitForTelegramTestState(() =>
       expect(drainPendingDeliveriesMock).toHaveBeenCalledTimes(2),
     );
-    onMessage?.({ type: "poll-error", finishedAt: 15_001, message: "offline" });
+    worker.emit({ type: "poll-error", finishedAt: 15_001, message: "offline" });
     await new Promise<void>((resolve) => {
       setTimeout(resolve, 0);
     });
-    onMessage?.({ type: "poll-success", finishedAt: 15_002, count: 0 });
+    worker.emit({ type: "poll-success", finishedAt: 15_002, count: 0 });
     await waitForTelegramTestState(() =>
       expect(drainPendingDeliveriesMock).toHaveBeenCalledTimes(3),
     );
 
+    const connected = statusPatches(setStatus).find((patch) => patch.connected === true);
+    expect(connected).toMatchObject({
+      connected: true,
+      mode: "polling",
+      lastConnectedAt: 10_000,
+      lastEventAt: 10_000,
+      lastTransportActivityAt: 10_000,
+      lifecycle: "ready",
+      running: true,
+    });
+    expect(status).toMatchObject({
+      running: true,
+      connected: true,
+      terminalDisconnect: undefined,
+      lastError: null,
+      lastEventAt: 15_002,
+    });
+    const drain = expectDrainPendingDeliveriesCall();
+    expect(drain.drainKey).toBe("telegram:default");
+    expect(drain.selectEntry({ channel: "telegram", accountId: "default" }, Date.now())).toEqual({
+      match: true,
+      bypassBackoff: false,
+    });
+    expect(drain.selectEntry({ channel: "telegram", accountId: "alerts" }, Date.now()).match).toBe(
+      false,
+    );
+    expect(drain.selectEntry({ channel: "whatsapp" }, Date.now()).match).toBe(false);
     abort.abort();
     await runPromise;
+    expect(statusPatches(setStatus).at(-1)).toEqual({ mode: "polling", connected: false });
   });
 
   it("resets restart backoff after isolated ingress reports poll success", async () => {
     const abort = new AbortController();
     const init = vi.fn(async () => undefined);
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init,
-      handleUpdate: vi.fn(async () => undefined),
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValue(bot);
+    createTelegramBotMock.mockReturnValue(makeIsolatedBot({ init }));
     sleepWithAbortMock.mockImplementation(async () => {
       if (sleepWithAbortMock.mock.calls.length >= 2) {
         abort.abort();
@@ -1461,31 +1061,22 @@ describe("TelegramPollingSession", () => {
 
     let cycle = 0;
     const createWorker = vi.fn(() => {
-      let onMessage: WorkerPollSuccessListener | undefined;
       cycle += 1;
-      return {
-        onMessage: vi.fn((handler) => {
-          onMessage = handler;
-          return () => undefined;
-        }),
-        stop: vi.fn(async () => undefined),
-        task: vi.fn(async () => {
-          if (cycle === 2) {
-            onMessage?.({
-              type: "poll-success",
-              offset: null,
-              finishedAt: Date.now(),
-              count: 0,
-            });
-          }
-        }),
-      };
+      return makeReportingWorker(async (emit) => {
+        if (cycle === 2) {
+          emit({
+            type: "poll-success",
+            offset: null,
+            finishedAt: Date.now(),
+            count: 0,
+          });
+        }
+      });
     });
 
     const session = createPollingSession({
       abortSignal: abort.signal,
-      isolatedIngress: {
-        enabled: true,
+      ingress: {
         createWorker,
         drainIntervalMs: 10,
       },
@@ -1497,91 +1088,152 @@ describe("TelegramPollingSession", () => {
     expect(computeBackoffMock.mock.calls.map((call) => call[1])).toEqual([1, 1]);
   });
 
-  it("restarts isolated ingress when worker liveness stalls", async () => {
-    const abort = new AbortController();
-    const log = vi.fn();
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate: vi.fn(async () => undefined),
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValue(bot);
-
-    let firstWorkerDone: (() => void) | undefined;
-    const firstWorkerTask = new Promise<void>((resolve) => {
-      firstWorkerDone = resolve;
-    });
-    const firstWorkerStop = vi.fn(async () => {
-      firstWorkerDone?.();
-    });
-    let workerCycle = 0;
-    const createWorker = vi.fn(() => {
-      workerCycle += 1;
-      if (workerCycle === 1) {
-        return {
-          onMessage: vi.fn(() => () => undefined),
-          stop: firstWorkerStop,
-          task: vi.fn(async () => {
-            await firstWorkerTask;
+  it("keeps a real polling worker alive during Telegram's server-directed flood wait", async () => {
+    await withTempSpool(async (stateDir) => {
+      let requestCount = 0;
+      const server = createServer((_request, response) => {
+        requestCount += 1;
+        response.writeHead(429, { connection: "close", "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            ok: false,
+            error_code: 429,
+            description: "Too Many Requests: retry after 180",
+            parameters: { retry_after: 180 },
           }),
+        );
+      });
+      const apiRoot = await listen(server);
+
+      const abort = new AbortController();
+      const log = vi.fn();
+      const watchdogHarness = installPollingStallWatchdogHarness();
+      createTelegramBotMock.mockReturnValue(makeIsolatedBot());
+      let actualWorker: Worker | undefined;
+      const pollErrorReceived = createDeferred<TelegramIngressWorkerMessage>();
+      const workerStop = vi.fn(async () => {
+        if (actualWorker) {
+          Reflect.apply(
+            Reflect.get(actualWorker, "postMessage") as (message: unknown) => void,
+            actualWorker,
+            [{ type: "stop" }],
+          );
+          await actualWorker.terminate();
+        }
+      });
+      const createWorker = vi.fn(() => {
+        const { worker, task } = startRuntimeWorker(
+          {
+            token: "tok",
+            accountId: "default",
+            initialUpdateId: null,
+            apiRoot,
+            timeoutSeconds: 1,
+          },
+          pollErrorReceived,
+        );
+        actualWorker = worker;
+        const handle: ReturnType<NonNullable<IsolatedIngressOptions["createWorker"]>> = {
+          stop: workerStop,
+          task: () => task,
         };
-      }
-      return {
-        onMessage: vi.fn(() => () => undefined),
-        stop: vi.fn(async () => undefined),
-        task: vi.fn(async () => {
-          abort.abort();
-        }),
-      };
-    });
-    const watchdogHarness = installPollingStallWatchdogHarness([0]);
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-      log,
-      stallThresholdMs: 30_000,
-      isolatedIngress: {
-        enabled: true,
-        createWorker,
-        drainIntervalMs: 500,
-      },
-    });
-
-    try {
+        worker.on("message", (message: TelegramIngressWorkerMessage) => {
+          handle.onMessage?.(message);
+          if (message.type === "poll-error") {
+            pollErrorReceived.resolve(message);
+          }
+        });
+        return handle;
+      });
+      const session = createPollingSession({
+        abortSignal: abort.signal,
+        log,
+        ingress: {
+          createWorker,
+          stateDir,
+        },
+      });
       const runPromise = session.runUntilAbort();
-      const watchdog = await watchdogHarness.waitForWatchdog();
-      watchdogHarness.setNow(31_000);
-      watchdog?.();
 
-      await waitForTelegramTestState(() => expect(firstWorkerStop).toHaveBeenCalledTimes(1));
-      await waitForTelegramTestState(() => expect(createWorker).toHaveBeenCalledTimes(2));
-      await runPromise;
+      try {
+        const watchdog = await watchdogHarness.waitForWatchdog();
+        const pollError = await pollErrorReceived.promise;
+        expect(pollError).toMatchObject({ type: "poll-error", errorCode: 429 });
+        expect(requestCount).toBe(1);
 
-      expectLogIncludes(log, "Polling stall detected");
-      expectLogIncludes(log, "isolated polling ingress finished reason=polling stall detected");
-      expectLogExcludes(log, "Isolated polling ingress stop timed out");
-    } finally {
-      watchdogHarness.restore();
-      abort.abort();
-    }
+        for (const elapsedMs of [30_000, 60_000, 90_000, 120_000, 150_000]) {
+          watchdogHarness.setNow(elapsedMs);
+          watchdog();
+        }
+
+        expect(workerStop).not.toHaveBeenCalled();
+        expect(createWorker).toHaveBeenCalledTimes(1);
+        expect(pollError).toMatchObject({ retryAfterMs: 180_000 });
+        expectLogExcludes(log, "Polling stall detected");
+      } finally {
+        watchdogHarness.restore();
+        abort.abort();
+        await runPromise.catch(() => undefined);
+        await actualWorker?.terminate();
+        await closeServer(server);
+      }
+    });
+  });
+
+  it("caps an untrusted Telegram flood wait at the existing maximum polling threshold", async () => {
+    await withListeningWatchdog(async ({ worker, harness, watchdog }) => {
+      worker.emit({
+        type: "poll-error",
+        errorCode: 429,
+        message: "Too Many Requests",
+        finishedAt: 0,
+        retryAfterMs: Number.MAX_VALUE,
+      });
+
+      for (let elapsedMs = 30_000; elapsedMs <= 600_000; elapsedMs += 30_000) {
+        harness.setNow(elapsedMs);
+        watchdog();
+        expect(worker.workerStop).not.toHaveBeenCalled();
+      }
+
+      harness.setNow(630_000);
+      watchdog();
+      expect(worker.workerStop).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("restores hung-poll detection when a new request ends a Telegram flood wait", async () => {
+    await withListeningWatchdog(async ({ worker, harness, watchdog }) => {
+      worker.emit({
+        type: "poll-error",
+        errorCode: 429,
+        message: "Too Many Requests",
+        finishedAt: 0,
+        retryAfterMs: 180_000,
+      });
+
+      harness.setNow(150_000);
+      watchdog();
+      expect(worker.workerStop).not.toHaveBeenCalled();
+
+      worker.emit({ type: "poll-start", offset: null, startedAt: 150_000 });
+      harness.setNow(300_001);
+      watchdog();
+      expect(worker.workerStop).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  registerPollingStallRestartTests({
+    createPollingSession,
+    createTelegramBotMock,
+    makeIsolatedBot,
+    sleepWithAbortMock,
   });
 
   it("applies stop-timeout cooldown to isolated ingress forced restarts", async () => {
     const abort = new AbortController();
     const log = vi.fn();
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate: vi.fn(async () => undefined),
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValue(bot);
+    createTelegramBotMock.mockReturnValue(makeIsolatedBot());
     computeBackoffMock.mockImplementation((policy: { initialMs: number }, attempt: number) => {
       if (policy.initialMs === 120_000) {
         return attempt * 100_000;
@@ -1594,41 +1246,27 @@ describe("TelegramPollingSession", () => {
     const createWorker = vi.fn(() => {
       workerCycle += 1;
       if (workerCycle <= 2) {
-        let finishTask: (() => void) | undefined;
-        const task = new Promise<void>((resolve) => {
-          finishTask = resolve;
-        });
-        let finishStop: (() => void) | undefined;
-        const stop = new Promise<void>((resolve) => {
-          finishStop = resolve;
-        });
+        const task = createDeferred<void>();
+        const stop = createDeferred<void>();
         finishStoppedWorkers.push(() => {
-          finishStop?.();
-          finishTask?.();
+          stop.resolve();
+          task.resolve();
         });
-        return {
-          onMessage: vi.fn(() => () => undefined),
-          stop: vi.fn(() => stop),
-          task: vi.fn(async () => {
-            await task;
-          }),
-        };
+        return makeWorker(
+          async () => {
+            await task.promise;
+          },
+          () => stop.promise,
+        );
       }
-      return {
-        onMessage: vi.fn(() => () => undefined),
-        stop: vi.fn(async () => undefined),
-        task: vi.fn(async () => {
-          abort.abort();
-        }),
-      };
+      return makeWorker(async () => abort.abort());
     });
-    const watchdogHarness = installPollingStallWatchdogHarness([0]);
+    const watchdogHarness = installPollingStallWatchdogHarness();
     const session = createPollingSession({
       abortSignal: abort.signal,
       log,
       stallThresholdMs: 30_000,
-      isolatedIngress: {
-        enabled: true,
+      ingress: {
         createWorker,
         drainIntervalMs: 500,
       },
@@ -1665,2039 +1303,289 @@ describe("TelegramPollingSession", () => {
   });
 
   it("keeps isolated ingress alive when spooled messages show worker activity", async () => {
-    const abort = new AbortController();
-    const log = vi.fn();
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
+    await withListeningWatchdog(
+      async ({ worker, harness, watchdog, log }) => {
+        worker.emit({ type: "poll-start", offset: null, startedAt: 0 });
+        harness.setNow(31_000);
+        worker.emit({ type: "spooled", updateId: 42, queued: 1 });
+        harness.setNow(45_000);
+        watchdog?.();
+
+        expect(worker.workerStop).not.toHaveBeenCalled();
+        expectLogExcludes(log, "Polling stall detected");
+        expectLogExcludes(log, "isolated polling worker poll-start");
       },
-      init: vi.fn(async () => undefined),
-      handleUpdate: vi.fn(async () => undefined),
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValue(bot);
-
-    let onMessage: WorkerMessageListener | undefined;
-    let stopWorker: (() => void) | undefined;
-    const workerDone = new Promise<void>((resolve) => {
-      stopWorker = resolve;
-    });
-    const workerStop = vi.fn(async () => {
-      stopWorker?.();
-    });
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn((handler: WorkerMessageListener) => {
-        onMessage = handler;
-        return () => undefined;
-      }),
-      stop: workerStop,
-      task: vi.fn(async () => {
-        await workerDone;
-      }),
-    }));
-    const watchdogHarness = installPollingStallWatchdogHarness([0]);
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-      log,
-      stallThresholdMs: 30_000,
-      isolatedIngress: {
-        enabled: true,
-        createWorker,
-        drainIntervalMs: 500,
-      },
-    });
-
-    try {
-      const runPromise = session.runUntilAbort();
-      const watchdog = await watchdogHarness.waitForWatchdog();
-      onMessage?.({ type: "poll-start", offset: null, startedAt: 0 });
-      watchdogHarness.setNow(31_000);
-      onMessage?.({ type: "spooled", updateId: 42, queued: 1 });
-      watchdogHarness.setNow(45_000);
-      watchdog?.();
-
-      expect(workerStop).not.toHaveBeenCalled();
-      expectLogExcludes(log, "Polling stall detected");
-
-      abort.abort();
-      stopWorker?.();
-      await runPromise;
-    } finally {
-      watchdogHarness.restore();
-      abort.abort();
-    }
+      { stallThresholdMs: 30_000, drainIntervalMs: 500 },
+    );
   });
 
-  it("keeps failed lanes blocked for the rest of the drain pass", async () => {
+  it("lets isolated ingress control updates bypass an active spooled turn", async (context) => {
     await withTempSpool(async (tempDir) => {
       const abort = new AbortController();
-      const log = vi.fn();
       const events: string[] = [];
-      await writeSpooledTestUpdates(tempDir, [
-        topicUpdate(42, 10, "first topic 10 turn"),
-        topicUpdate(43, 11, "topic 11 turn"),
-        topicUpdate(44, 10, "second topic 10 turn"),
-      ]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
+      const regularTurnStarted = createDeferred<void>();
+      const regularTurnDone = createDeferred<void>();
+      const regularTurnFinished = createDeferred<void>();
+      const controlsHandled = createDeferred<void>();
+      const worker = createListeningIngressWorker();
+      await writeSpooledTestUpdates(tempDir, [forumUpdate(42, "summarize this")]);
+      const { runPromise } = startIsolatedIngressSession({
         abort,
-        spoolDir: tempDir,
-        log,
-        drainIntervalMs: 500,
+        stateDir: tempDir,
+        createWorker: worker.createWorker,
         handleUpdate: async (update) => {
           if (update.update_id === 42) {
-            events.push("topic10:first");
-            throw new Error("handler boom");
-          }
-          if (update.update_id === 43) {
-            events.push("topic11");
-            return;
-          }
-          if (update.update_id === 44) {
-            events.push("topic10:second");
+            events.push("regular:start");
+            regularTurnStarted.resolve();
+            await regularTurnDone.promise;
+            events.push("regular:end");
+            regularTurnFinished.resolve();
+          } else if (update.update_id === 43) {
+            events.push("status");
+          } else if (update.update_id === 44) {
+            events.push("stop");
+            controlsHandled.resolve();
           }
         },
       });
-
-      await waitForTelegramTestState(() => expect(events).toEqual(["topic10:first", "topic11"]));
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([42, 44]);
-      expectLogIncludes(log, "spooled update 42 failed; keeping for retry");
-      abort.abort();
-      stopWorker();
-      await runPromise;
-    });
-  });
-
-  it("does not re-dispatch refetched updates after spooled completion", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      await withTempSpool(async (tempDir) => {
-        const abort = new AbortController();
-        const events: number[] = [];
-        await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "first delivery")]);
-
-        const { runPromise, stopWorker } = startIsolatedIngressSession({
-          abort,
-          spoolDir: tempDir,
-          drainIntervalMs: 10,
-          handleUpdate: async (update) => {
-            events.push(Number(update.update_id));
-          },
-        });
-
-        await waitForTelegramTestState(() => expect(events).toEqual([42]));
-        expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-
-        await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "telegram refetch")]);
-        await vi.advanceTimersByTimeAsync(50);
-
-        expect(events).toEqual([42]);
-        expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-
+      const lifetime = createTestLifetime(context, async () => {
+        regularTurnDone.resolve();
         abort.abort();
-        stopWorker();
         await runPromise;
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("refreshes active spooled claims while the handler is still running", async () => {
-    const refreshHarness = installSpooledClaimRefreshHarness();
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const events: string[] = [];
-      let releaseHandler: (() => void) | undefined;
-      const handlerDone = new Promise<void>((resolve) => {
-        releaseHandler = resolve;
-      });
-      await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "long topic 10 turn")]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        handleUpdate: async (update) => {
-          events.push(`topic10:${update.update_id}`);
-          await handlerDone;
-        },
       });
 
       try {
-        await waitForTelegramTestState(() => expect(events).toEqual(["topic10:42"]));
-        const before = await claimedAtForUpdate(tempDir, 42);
-
-        await new Promise((resolve) => {
-          setTimeout(resolve, 2);
+        await lifetime.wait(Promise.all([regularTurnStarted.promise, worker.listening]));
+        worker.emit({
+          type: "updates",
+          requestId: "controls",
+          updates: [forumUpdate(43, "/status"), forumUpdate(44, "/stop@openclaw_bot")],
+          queued: 2,
         });
-        refreshHarness.triggerRefresh();
-        await waitForTelegramTestState(async () =>
-          expect(await claimedAtForUpdate(tempDir, 42)).toBeGreaterThan(before),
-        );
-
-        releaseHandler?.();
-        await waitForTelegramTestState(async () =>
-          expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]),
-        );
+        await lifetime.wait(worker.firstAck);
+        expect(worker.ackSpooledUpdate).toHaveBeenCalledExactlyOnceWith("controls", {
+          ok: true,
+          updateId: 44,
+        });
+        await lifetime.wait(controlsHandled.promise);
+        expect(events).toEqual(["regular:start", "status", "stop"]);
+        expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
+        regularTurnDone.resolve();
+        await lifetime.wait(regularTurnFinished.promise);
+        expect(events).toEqual(["regular:start", "status", "stop", "regular:end"]);
+        expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
       } finally {
-        releaseHandler?.();
-        abort.abort();
-        stopWorker();
-        refreshHarness.restore();
-        await runPromise;
+        await lifetime.close();
       }
     });
   });
 
-  it("holds buffered spooled claims until deferred processing settles without blocking same-lane buffering", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const participants: TelegramSpooledReplayDeferredParticipant[] = [];
-      const events: string[] = [];
-      await writeSpooledTestUpdates(tempDir, [
-        topicUpdate(42, 10, "first buffered topic 10 turn"),
-        topicUpdate(43, 10, "second buffered topic 10 turn"),
-      ]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        drainIntervalMs: 10,
-        handleUpdate: async (update) => {
-          events.push(`topic10:${update.update_id}`);
-          const participant = createTelegramSpooledReplayDeferredParticipant(
-            `test-buffer:${update.update_id}`,
-          );
-          if (!participant) {
-            throw new Error("expected spooled replay participant");
-          }
-          participants.push(participant);
-        },
-      });
-
-      // Core drain serializes same-lane claims: 43 stays pending until 42 settles.
-      await waitForTelegramTestState(() => expect(events).toEqual(["topic10:42"]));
-      await waitForTelegramTestState(async () =>
-        expect(
-          (await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).map(
-            (claim) => claim.updateId,
-          ),
-        ).toEqual([42]),
-      );
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([43]);
-
-      const completed: TelegramMessageProcessingResult = { kind: "completed" };
-      participants[0]?.settle(completed);
-      await waitForTelegramTestState(() => expect(events).toEqual(["topic10:42", "topic10:43"]));
-      await waitForTelegramTestState(() => expect(participants).toHaveLength(2));
-      participants[1]?.settle(completed);
-      await waitForTelegramTestState(async () =>
-        expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]),
-      );
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-      abort.abort();
-      stopWorker();
-      await runPromise;
-    });
-  });
-
-  it("refreshes deferred spooled claims after the active handler hands off", async () => {
-    const refreshHarness = installSpooledClaimRefreshHarness();
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const participants: TelegramSpooledReplayDeferredParticipant[] = [];
-      await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "buffered topic 10 turn")]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        handleUpdate: async (update) => {
-          const participant = createTelegramSpooledReplayDeferredParticipant(
-            `test-buffer:${update.update_id}`,
-          );
-          if (!participant) {
-            throw new Error("expected spooled replay participant");
-          }
-          participants.push(participant);
-        },
-      });
-
-      try {
-        await waitForTelegramTestState(() => expect(participants).toHaveLength(1));
-        const before = await claimedAtForUpdate(tempDir, 42);
-
-        await new Promise((resolve) => {
-          setTimeout(resolve, 2);
-        });
-        refreshHarness.triggerRefresh();
-        await waitForTelegramTestState(async () =>
-          expect(await claimedAtForUpdate(tempDir, 42)).toBeGreaterThan(before),
-        );
-
-        participants[0]?.settle({ kind: "completed" });
-        await waitForTelegramTestState(async () =>
-          expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]),
-        );
-      } finally {
-        participants[0]?.settle({ kind: "completed" });
-        abort.abort();
-        stopWorker();
-        refreshHarness.restore();
-        await runPromise;
-      }
-    });
-  });
-
-  it("releases buffered spooled claims for retry when deferred processing fails", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const participants: TelegramSpooledReplayDeferredParticipant[] = [];
-      await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "buffered failure")]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        drainIntervalMs: 10,
-        handleUpdate: async (update) => {
-          const participant = createTelegramSpooledReplayDeferredParticipant(
-            `test-buffer:${update.update_id}`,
-          );
-          if (!participant) {
-            throw new Error("expected spooled replay participant");
-          }
-          participants.push(participant);
-        },
-      });
-
-      await waitForTelegramTestState(() => expect(participants).toHaveLength(1));
-      await waitForTelegramTestState(async () =>
-        expect(
-          (await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).map(
-            (claim) => claim.updateId,
-          ),
-        ).toEqual([42]),
-      );
-
-      abort.abort();
-      participants[0]?.settle({
-        kind: "failed-retryable",
-        error: new Error("buffered dispatch failed"),
-      });
-      stopWorker();
-      await runPromise;
-      // Shutdown may dispose before the retry result is persisted. The held
-      // claim is still at-least-once state and is recovered by the next owner.
-      await recoverStaleTelegramSpooledUpdateClaims({ spoolDir: tempDir, staleMs: 0 });
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([42]);
-      expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]);
-    });
-  });
-
-  it("dead-letters buffered spooled claims when dispatch dedupe rollback fails", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const log = vi.fn();
-      const participants: TelegramSpooledReplayDeferredParticipant[] = [];
-      const events: string[] = [];
-      let attempts = 0;
-      await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "buffered rollback failure")]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        log,
-        drainIntervalMs: 10,
-        handleUpdate: async (update) => {
-          attempts += 1;
-          if (attempts === 1) {
-            events.push(`dispatch:${update.update_id}`);
-            const participant = createTelegramSpooledReplayDeferredParticipant(
-              `test-buffer:${update.update_id}`,
-            );
-            if (!participant) {
-              throw new Error("expected spooled replay participant");
-            }
-            participants.push(participant);
-            return;
-          }
-          events.push(`duplicate-skip:${update.update_id}`);
-        },
-      });
-
-      await waitForTelegramTestState(() => expect(participants).toHaveLength(1));
-      participants[0]?.settle({
-        kind: "failed-retryable",
-        error: await createTelegramMessageDispatchReplayForgetError(),
-      });
-
-      await waitForTelegramTestState(async () =>
-        expect(await failedUpdateIds(tempDir)).toEqual([42]),
-      );
-      expect(events).toEqual(["dispatch:42"]);
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-      expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]);
-      expectLogIncludes(log, "non-retryable dispatch-dedupe-rollback-failed");
-      expectLogExcludes(log, "spooled update 42 failed; keeping for retry");
-
-      abort.abort();
-      stopWorker();
-      await runPromise;
-    });
-  });
-
-  it("fails buffered spooled claims instead of requeueing when deferred processing times out", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const log = vi.fn();
-      const participants: TelegramSpooledReplayDeferredParticipant[] = [];
-      await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "buffered timeout")]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        log,
-        drainIntervalMs: 10,
-        spooledUpdateHandlerTimeoutMs: 20,
-        handleUpdate: async (update) => {
-          const participant = createTelegramSpooledReplayDeferredParticipant(
-            `test-buffer:${update.update_id}`,
-          );
-          if (!participant) {
-            throw new Error("expected spooled replay participant");
-          }
-          participants.push(participant);
-        },
-      });
-
-      await waitForTelegramTestState(() => expect(participants).toHaveLength(1));
-      await waitForTelegramTestState(async () =>
-        expect(await failedUpdateIds(tempDir)).toEqual([42]),
-      );
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-      expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]);
-      // Core drain watchdog log (display-id stripped of zero padding).
-      expectLogIncludes(log, "claim→adoption stalled for event");
-      expectLogIncludes(log, "handler-timeout");
-      expectLogExcludes(log, "spooled update 42 failed; keeping for retry");
-      expect(await failedUpdateReasons(tempDir)).toEqual([{ id: 42, reason: "handler-timeout" }]);
-      abort.abort();
-      stopWorker();
-      await runPromise;
-    });
-  });
-
-  it("completes spooled row at adoption while a long turn is still settling (healthy long turn)", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const log = vi.fn();
-      const participants: TelegramSpooledReplayDeferredParticipant[] = [];
-      await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "healthy long turn")]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        log,
-        drainIntervalMs: 10,
-        spooledUpdateHandlerTimeoutMs: 80,
-        handleUpdate: async (update) => {
-          const participant = createTelegramSpooledReplayDeferredParticipant(
-            `test-adopt:${update.update_id}`,
-          );
-          if (!participant) {
-            throw new Error("expected spooled replay participant");
-          }
-          participants.push(participant);
-          // Return immediately (deferred registered). Adoption settles the
-          // spool row; the agent turn would continue under run lifecycle.
-          queueMicrotask(() => {
-            participant.settle({ kind: "completed" });
-          });
-        },
-      });
-
-      await waitForTelegramTestState(() => expect(participants).toHaveLength(1));
-      await waitForTelegramTestState(async () =>
-        expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]),
-      );
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-      expect(await failedUpdateIds(tempDir)).toEqual([]);
-
-      // Past the handler/adoption timeout after adoption: no dead-letter.
-      await new Promise((resolve) => {
-        setTimeout(resolve, 150);
-      });
-      expect(await failedUpdateIds(tempDir)).toEqual([]);
-      expectLogExcludes(log, "timed out");
-      expectLogExcludes(log, "handler-timeout");
-
-      abort.abort();
-      stopWorker();
-      await runPromise;
-    });
-  });
-
-  it("replays claimed spooled updates after a crash before adoption", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      await withTempSpool(async (tempDir) => {
-        const abort = new AbortController();
-        const participants: TelegramSpooledReplayDeferredParticipant[] = [];
-        await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "pre-adoption crash")]);
-
-        const { runPromise, stopWorker } = startIsolatedIngressSession({
-          abort,
-          spoolDir: tempDir,
-          drainIntervalMs: 10,
-          handleUpdate: async (update) => {
-            const participant = createTelegramSpooledReplayDeferredParticipant(
-              `test-pre-crash:${update.update_id}`,
-            );
-            if (!participant) {
-              throw new Error("expected spooled replay participant");
-            }
-            participants.push(participant);
-            // Never adopt: process dies with claim held.
-          },
-        });
-
-        await waitForTelegramTestState(() => expect(participants).toHaveLength(1));
-        await waitForTelegramTestState(async () =>
-          expect(
-            (await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).map((c) => c.updateId),
-          ).toEqual([42]),
-        );
-
-        abort.abort();
-        stopWorker();
-        // Establish the same post-stop boundary as production without burning
-        // the real 15-second graceful-stop ceiling on the abandoned handler.
-        await vi.advanceTimersByTimeAsync(15_000);
-        await runPromise;
-
-        // Stale-claim recovery after crash: row is still claimed → replayable.
-        await recoverStaleTelegramSpooledUpdateClaims({
-          spoolDir: tempDir,
-          staleMs: 0,
-        });
-        expect(await pendingUpdateIds(tempDir, "all")).toEqual([42]);
-        expect(await failedUpdateIds(tempDir)).toEqual([]);
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("does not replay spooled updates after crash post-adoption (row already tombstoned)", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const participants: TelegramSpooledReplayDeferredParticipant[] = [];
-      await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "post-adoption crash")]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        drainIntervalMs: 10,
-        handleUpdate: async (update) => {
-          const participant = createTelegramSpooledReplayDeferredParticipant(
-            `test-post-crash:${update.update_id}`,
-          );
-          if (!participant) {
-            throw new Error("expected spooled replay participant");
-          }
-          participants.push(participant);
-          participant.settle({ kind: "completed" });
-          // Turn would continue under run lifecycle; process crash after this is fine.
-        },
-      });
-
-      await waitForTelegramTestState(() => expect(participants).toHaveLength(1));
-      await waitForTelegramTestState(async () =>
-        expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]),
-      );
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-
-      abort.abort();
-      stopWorker();
-      await runPromise;
-
-      const recovered = await recoverStaleTelegramSpooledUpdateClaims({
-        spoolDir: tempDir,
-        staleMs: 0,
-      });
-      expect(recovered).toBe(0);
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-      expect(await failedUpdateIds(tempDir)).toEqual([]);
-    });
-  });
-
-  it("records failed-retryable when dispatch throws before adoption", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const log = vi.fn();
-      const events: string[] = [];
-      await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "pre-adoption failure")]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        log,
-        drainIntervalMs: 500,
-        handleUpdate: async (update) => {
-          events.push(`throw:${update.update_id}`);
-          throw new Error("session resolve failed before adoption");
-        },
-      });
-
-      await waitForTelegramTestState(() => expect(events).toEqual(["throw:42"]));
-      await waitForTelegramTestState(async () =>
-        expect(await pendingUpdateIds(tempDir, "all")).toEqual([42]),
-      );
-      expect(await failedUpdateIds(tempDir)).toEqual([]);
-      expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]);
-      expectLogIncludes(log, "spooled update 42 failed; keeping for retry");
-      expectLogExcludes(log, "handler-timeout");
-
-      abort.abort();
-      stopWorker();
-      await runPromise;
-    });
-  });
-
-  it("drains a second same-lane update after the first turn is adopted", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const events: string[] = [];
-      const participants: TelegramSpooledReplayDeferredParticipant[] = [];
-      await writeSpooledTestUpdates(tempDir, [
-        topicUpdate(42, 10, "first long turn"),
-        topicUpdate(43, 10, "second turn same lane"),
-      ]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        drainIntervalMs: 10,
-        handleUpdate: async (update) => {
-          events.push(`dispatch:${update.update_id}`);
-          if (update.update_id === 42) {
-            const participant = createTelegramSpooledReplayDeferredParticipant(
-              `test-lane:${update.update_id}`,
-            );
-            if (!participant) {
-              throw new Error("expected spooled replay participant");
-            }
-            participants.push(participant);
-            // Adopt immediately so the lane frees while a long turn would
-            // continue under run lifecycle (not retested here).
-            participant.settle({ kind: "completed" });
-          }
-        },
-      });
-
-      await waitForTelegramTestState(() => expect(events).toContain("dispatch:42"));
-      await waitForTelegramTestState(async () =>
-        expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]),
-      );
-      // Lane free after adoption: second update reaches kernel dispatch.
-      await waitForTelegramTestState(() => expect(events).toEqual(["dispatch:42", "dispatch:43"]));
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-
-      abort.abort();
-      stopWorker();
-      await runPromise;
-    });
-  });
-
-  it("dead-letters missing harness failures so later same-lane updates can drain", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const log = vi.fn();
-      const events: string[] = [];
-      await writeSpooledTestUpdates(tempDir, [
-        topicUpdate(42, 10, "missing harness turn"),
-        topicUpdate(43, 11, "other topic turn"),
-        topicUpdate(44, 10, "same topic after missing harness"),
-      ]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        log,
-        drainIntervalMs: 10,
-        handleUpdate: async (update) => {
-          if (update.update_id === 42) {
-            events.push("topic10:first");
-            const err = new Error(
-              'Requested agent harness "missing-harness-85470" is not registered.',
-            );
-            err.name = "MissingAgentHarnessError";
-            throw err;
-          }
-          if (update.update_id === 43) {
-            events.push("topic11");
-            return;
-          }
-          if (update.update_id === 44) {
-            events.push("topic10:second");
-            abort.abort();
-          }
-        },
-      });
-
-      await waitForTelegramTestState(() =>
-        expect(events).toEqual(["topic10:first", "topic11", "topic10:second"]),
-      );
-      await waitForTelegramTestState(async () =>
-        expect(await pendingUpdateIds(tempDir, "all")).toEqual([]),
-      );
-      expect(await failedUpdateIds(tempDir)).toEqual([42]);
-      expectLogIncludes(log, "spooled update 42 failed with non-retryable missing-agent-harness");
-      expectLogIncludes(log, "dead-lettered");
-      expectLogExcludes(log, "spooled update 42 failed; keeping for retry");
-      stopWorker();
-      await runPromise;
-    });
-  });
-
-  it("dead-letters retryable poison updates after bounded retries so the lane can drain", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      await withTempSpool(async (tempDir) => {
-        const abort = new AbortController();
-        const log = vi.fn();
-        const events: string[] = [];
-        let poisonAttempts = 0;
-        await writeSpooledTestUpdates(
-          tempDir,
-          [topicUpdate(42, 10, "poison"), topicUpdate(44, 10, "after poison")],
-          {
-            now: Date.now() - pollingSessionTesting.spooledRetryDeadLetterMinAgeMs,
-          },
-        );
-
-        const { runPromise, stopWorker } = startIsolatedIngressSession({
-          abort,
-          spoolDir: tempDir,
-          log,
-          drainIntervalMs: 100,
-          handleUpdate: async (update) => {
-            if (update.update_id === 42) {
-              poisonAttempts += 1;
-              events.push(`poison:${poisonAttempts}`);
-              throw new Error("deterministic handler failure");
-            }
-            if (update.update_id === 44) {
-              events.push("after-poison");
-              abort.abort();
-            }
-          },
-        });
-
-        await waitForTelegramTestState(() => expect(poisonAttempts).toBe(1));
-        await vi.advanceTimersByTimeAsync(130_000);
-
-        await waitForTelegramTestState(() => expect(events.at(-1)).toBe("after-poison"));
-        expect(poisonAttempts).toBe(pollingSessionTesting.spooledRetryMaxAttempts);
-        expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-        expect(await failedUpdateReasons(tempDir)).toEqual([
-          { id: 42, reason: "retry-limit-exceeded" },
-        ]);
-        expectLogIncludes(log, "spooled update 42 on lane");
-        expectLogIncludes(log, "reached retry limit after 8 attempts; dead-lettered");
-
-        stopWorker();
-        await runPromise;
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  for (const scenario of [
-    {
-      name: "topic",
-      conflict: topicUpdate(42, 10, "retryable session init conflict"),
-      blocked: topicUpdate(43, 10, "same topic must wait behind retry backoff"),
-      other: topicUpdate(44, 11, "other topic can continue"),
-      conflictEvent: "topic10:conflict",
-      blockedEvent: "topic10:overtook",
-      otherEvent: "topic11",
-      error: "reply session initialization conflicted for agent:main:telegram:group:-100:topic:10",
-    },
-    {
-      name: "direct message",
-      conflict: directUpdate(42, 100, "retryable session init conflict"),
-      blocked: directUpdate(43, 100, "same DM must wait behind retry backoff"),
-      other: directUpdate(44, 101, "other DM can continue"),
-      conflictEvent: "dm100:conflict",
-      blockedEvent: "dm100:overtook",
-      otherEvent: "dm101",
-      error: "reply session initialization conflicted for agent:main:telegram:direct:100",
-    },
-  ]) {
-    it(`backs off retryable reply session init conflicts for ${scenario.name} lanes`, async () => {
+  it.each([
+    { admission: "buffered", operation: "commit" },
+    { admission: "inline", operation: "rollback" },
+  ] as const)(
+    "joins a held $admission replay $operation beyond polling stop grace",
+    async ({ admission, operation }) => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       try {
-        await withTempSpool(async (tempDir) => {
+        await withTempSpool(async (stateDir) => {
           const abort = new AbortController();
-          const log = vi.fn();
-          let attempts = 0;
-          const events: string[] = [];
-          await writeSpooledTestUpdates(tempDir, [
-            scenario.conflict,
-            scenario.blocked,
-            scenario.other,
-          ]);
-
+          const replay = createHeldTelegramReplay(operation);
+          const { operationStarted, releaseOperation, recorded } = replay;
+          const stopBot = vi.fn(async () => undefined);
+          const participants: TelegramSpooledReplayDeferredParticipant[] = [];
+          let settlement: Promise<void> | undefined;
+          await writeSpooledTestUpdates(stateDir, [directUpdate(42, 111, "held replay write")]);
           const { runPromise, stopWorker } = startIsolatedIngressSession({
             abort,
-            spoolDir: tempDir,
-            log,
-            drainIntervalMs: 100,
-            handleUpdate: async (update) => {
-              if (update.update_id === scenario.conflict.update_id) {
-                attempts += 1;
-                events.push(`${scenario.conflictEvent}:${attempts}`);
-                throw new Error(scenario.error);
-              }
-              if (update.update_id === scenario.blocked.update_id) {
-                events.push(scenario.blockedEvent);
-                return;
-              }
-              if (update.update_id === scenario.other.update_id) {
-                events.push(scenario.otherEvent);
+            stateDir,
+            stop: stopBot,
+            ...(admission === "buffered" && operation === "commit"
+              ? { spooledUpdateHandlerTimeoutMs: 100 }
+              : {}),
+            handleUpdate: async () => {
+              const participant = collectDeferredParticipant(participants, "held-replay-write");
+              settlement = replay.settle(participant);
+              if (admission === "inline") {
+                await settlement;
               }
             },
           });
-
-          await waitForTelegramTestState(() => expect(attempts).toBeGreaterThanOrEqual(1));
-          await waitForTelegramTestState(() => expect(events).toContain(scenario.otherEvent));
-          expect(events).not.toContain(scenario.blockedEvent);
-          expect(await pendingUpdateIds(tempDir, "all")).toEqual([
-            scenario.conflict.update_id,
-            scenario.blocked.update_id,
-          ]);
-          expect(await failedUpdateIds(tempDir)).toEqual([]);
-
-          await vi.advanceTimersByTimeAsync(1_200);
-          await waitForTelegramTestState(() => expect(attempts).toBeGreaterThanOrEqual(2));
-          expect(events).not.toContain(scenario.blockedEvent);
-          expectLogIncludes(
-            log,
-            `spooled update ${scenario.conflict.update_id} failed; keeping for retry`,
+          let accountStopped = false;
+          const accountRun = runPromise.then(() => {
+            accountStopped = true;
+          });
+          try {
+            await operationStarted.promise;
+            if (admission === "buffered" && operation === "commit") {
+              await vi.advanceTimersByTimeAsync(200);
+              expect(participants[0]?.abortSignal.aborted).toBe(false);
+              expect(
+                (await listTelegramSpooledUpdateClaims({ stateDir })).map(
+                  (claim) => claim.updateId,
+                ),
+              ).toEqual([42]);
+            }
+            abort.abort();
+            stopWorker();
+            await vi.advanceTimersByTimeAsync(16_000);
+            expect(accountStopped).toBe(false);
+            expect(stopBot).not.toHaveBeenCalled();
+          } finally {
+            releaseOperation.resolve();
+            await settlement;
+            abort.abort();
+            stopWorker();
+            await accountRun;
+            await waitForTelegramTestState(async () =>
+              expect(await listTelegramSpooledUpdateClaims({ stateDir })).toEqual([]),
+            );
+          }
+          expect(stopBot).toHaveBeenCalledOnce();
+          expect([...recorded]).toEqual(operation === "commit" ? ["first", "second"] : []);
+          expect(await pendingUpdateIds(stateDir, "all")).toEqual(
+            operation === "commit" ? [] : [42],
           );
-
-          abort.abort();
-          stopWorker();
-          await runPromise;
+          expect(await failedUpdateIds(stateDir)).toEqual([]);
         });
       } finally {
         vi.useRealTimers();
       }
-    });
-  }
+    },
+  );
 
-  it("dead-letters wrapped missing harness failures", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const log = vi.fn();
-      await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "wrapped missing harness")]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        log,
-        drainIntervalMs: 10,
-        handleUpdate: async () => {
-          const cause = new Error(
-            'Requested agent harness "missing-harness-85470" is not registered.',
-          );
-          const err = new Error("Agent turn failed", { cause });
-          throw err;
-        },
-      });
-
-      await waitForTelegramTestState(async () =>
-        expect(await failedUpdateIds(tempDir)).toEqual([42]),
-      );
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-      expectLogIncludes(log, "spooled update 42 failed with non-retryable missing-agent-harness");
-      expectLogExcludes(log, "spooled update 42 failed; keeping for retry");
-      abort.abort();
-      stopWorker();
-      await runPromise;
-    });
-  });
-
-  it("dead-letters grammY BotError-wrapped missing harness failures", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const log = vi.fn();
-      await writeSpooledTestUpdates(tempDir, [
-        topicUpdate(42, 10, "bot error wrapped missing harness"),
-      ]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        log,
-        drainIntervalMs: 10,
-        handleUpdate: async () => {
-          const cause = new Error(
-            'Requested agent harness "missing-harness-85470" is not registered.',
-          );
-          const middlewareError = new Error("Agent turn failed", { cause });
-          const botError = Object.assign(new Error("Error in middleware: Agent turn failed"), {
-            name: "BotError",
-            error: middlewareError,
+  it("keeps an adopted reply usable across an isolated worker crash until account shutdown", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await withTempSpool(async (stateDir) => {
+        const requests: Array<{ chat_id: number; text: string }> = [];
+        const server = createServer((request, response) => {
+          let body = "";
+          request.setEncoding("utf8");
+          request.on("data", (chunk: string) => {
+            body += chunk;
           });
-          throw botError;
-        },
-      });
+          request.on("end", () => {
+            const isReply = request.url?.endsWith("/sendMessage");
+            if (isReply) {
+              requests.push(JSON.parse(body));
+            }
+            response.writeHead(200, { connection: "close", "content-type": "application/json" });
+            response.end(
+              JSON.stringify({
+                ok: true,
+                result: isReply
+                  ? {
+                      message_id: 900,
+                      date: 0,
+                      chat: { id: -100, type: "supergroup", title: "Test group" },
+                      text: "reply after worker crash",
+                    }
+                  : true,
+              }),
+            );
+          });
+        });
+        const apiRoot = await listen(server);
 
-      await waitForTelegramTestState(async () =>
-        expect(await failedUpdateIds(tempDir)).toEqual([42]),
-      );
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-      expectLogIncludes(log, "spooled update 42 failed with non-retryable missing-agent-harness");
-      expectLogExcludes(log, "spooled update 42 failed; keeping for retry");
-      abort.abort();
-      stopWorker();
-      await runPromise;
-    });
-  });
+        const abort = new AbortController();
+        const adopted = createDeferred<void>();
+        const releaseReply = createDeferred<void>();
+        const delivery = createDeferred<{ messageId: number } | { error: unknown }>();
+        const transport = makeTelegramTransport();
+        const replacementBot = makeIsolatedBot();
+        let firstFetchSignal: AbortSignal | undefined;
+        let firstMediaSignal: AbortSignal | undefined;
+        createTelegramBotMock
+          .mockImplementationOnce((opts: TelegramBotOptions) => {
+            firstFetchSignal = opts.fetchAbortSignal;
+            firstMediaSignal = opts.mediaAbortSignal;
+            const botTransport = expectDefined(opts.telegramTransport, "polling transport");
+            const clientFetch = expectDefined(
+              createTelegramClientFetch({
+                fetchImpl: asTelegramClientFetch(botTransport.fetch),
+                shutdownSignal: opts.fetchAbortSignal,
+                transport: botTransport,
+              }),
+              "Bot API fetch",
+            );
+            const bot = new Bot("tok", {
+              botInfo: replacementBot.botInfo,
+              client: {
+                apiRoot,
+                fetch: asTelegramClientFetch(clientFetch),
+              },
+            });
+            vi.spyOn(bot, "stop").mockResolvedValue(undefined);
+            bot.on("message", async (ctx) => {
+              const lifecycle = expectDefined(
+                getTelegramSpooledReplayLifecycle(),
+                "replay lifecycle",
+              );
+              await lifecycle.onAdopted();
+              adopted.resolve();
+              await releaseReply.promise;
+              try {
+                const message = await ctx.reply("reply after worker crash");
+                delivery.resolve({ messageId: message.message_id });
+              } catch (error) {
+                delivery.resolve({ error });
+              }
+            });
+            return bot;
+          })
+          .mockReturnValue(replacementBot);
+        const idleWorker = createIdleIngressWorker();
+        const firstWorkerStop = vi.fn(async () => undefined);
+        const createWorker = vi.fn(idleWorker.createWorker).mockImplementationOnce(() =>
+          makeWorker(async () => {
+            await adopted.promise;
+            throw new Error("worker crashed after adoption");
+          }, firstWorkerStop),
+        );
+        let runPromise: Promise<void> | undefined;
+        try {
+          const update = topicUpdate(42, 10, "finish after worker crash");
+          await writeSpooledTestUpdates(stateDir, [update]);
+          const session = createPollingSession({
+            abortSignal: abort.signal,
+            telegramTransport: transport,
+            ingress: { stateDir, createWorker, drainIntervalMs: 100 },
+          });
+          runPromise = session.runUntilAbort();
+          await adopted.promise;
+          await waitForTelegramTestState(() => expect(firstWorkerStop).toHaveBeenCalledTimes(1));
+          expect(firstMediaSignal?.aborted).toBe(true);
+          expect(firstFetchSignal?.aborted).toBe(false);
+          expect(await listTelegramSpooledUpdateClaims({ stateDir })).toEqual([]);
+          await writeSpooledTestUpdates(stateDir, [update]);
+          expect(await pendingUpdateIds(stateDir, "all")).toEqual([]);
 
-  it("recovers restart processing claims before draining later same-lane updates", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const events: string[] = [];
-      await writeSpooledTestUpdates(tempDir, [
-        topicUpdate(42, 10, "interrupted topic 10 turn"),
-        topicUpdate(43, 10, "later topic 10 turn"),
-        topicUpdate(44, 11, "topic 11 turn"),
-      ]);
-      const interrupted = (await listTelegramSpooledUpdates({ spoolDir: tempDir })).find(
-        (update) => update.updateId === 42,
-      );
-      if (!interrupted) {
-        throw new Error("Expected interrupted update");
-      }
-      await claimSpooledUpdate(interrupted);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        handleUpdate: async (update) => {
-          events.push(`handled:${update.update_id}`);
-          if (update.update_id === 44) {
-            abort.abort();
-          }
-        },
-      });
-
-      await runPromise;
-      expect(events).toEqual(["handled:42", "handled:44"]);
-      expect(await pendingUpdateIds(tempDir)).toEqual([43]);
-      expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]);
-      stopWorker();
-    });
-  });
-
-  it("recovers unowned processing claims after the initial drain", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const events: string[] = [];
-      await writeSpooledTestUpdates(tempDir, [topicUpdate(40, 11, "warmup topic 11 turn")]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        handleUpdate: async (update) => {
-          events.push(`handled:${update.update_id}`);
-          if (update.update_id === 42) {
-            abort.abort();
-          }
-        },
-      });
-
-      await waitForTelegramTestState(() => expect(events).toEqual(["handled:40"]));
-      await waitForTelegramTestState(async () =>
-        expect(await pendingUpdateIds(tempDir)).toEqual([]),
-      );
-
-      await writeSpooledTestUpdates(tempDir, [
-        topicUpdate(42, 10, "interrupted topic 10 turn"),
-        topicUpdate(43, 10, "later topic 10 turn"),
-      ]);
-      const interrupted = (await listTelegramSpooledUpdates({ spoolDir: tempDir })).find(
-        (update) => update.updateId === 42,
-      );
-      if (!interrupted) {
-        throw new Error("Expected interrupted update");
-      }
-      await claimSpooledUpdate(interrupted);
-
-      await runPromise;
-      expect(events).toEqual(["handled:40", "handled:42"]);
-      expect(await pendingUpdateIds(tempDir)).toEqual([43]);
-      stopWorker();
-    });
-  });
-
-  it("keeps claims owned by another live process blocked", async () => {
-    await withTempSpool(async (tempDir) => {
-      const interruptedUpdate = topicUpdate(42, 10, "active topic 10 turn");
-      await writeSpooledTestUpdates(tempDir, [
-        interruptedUpdate,
-        topicUpdate(43, 10, "later topic 10 turn"),
-      ]);
-      const interrupted = (await listTelegramSpooledUpdates({ spoolDir: tempDir })).find(
-        (update) => update.updateId === 42,
-      );
-      if (!interrupted) {
-        throw new Error("Expected interrupted update");
-      }
-      const claimed = await claimSpooledUpdate(interrupted);
-      if (!claimed) {
-        throw new Error("Expected claimed update");
-      }
-      const liveOwnerPid = process.ppid > 0 ? process.ppid : 1;
-      await adoptClaimOwner({
-        spoolDir: tempDir,
-        updateId: 42,
-        // starttime matches the live owner so process identity proves ownership.
-        ownerId: `${liveOwnerPid}:5555:other-process`,
-        claimedAt: Date.now(),
-      });
-
-      const recovered = await recoverStaleTelegramSpooledUpdateClaims({
-        spoolDir: tempDir,
-        staleMs: 0,
-        shouldRecover: (claim) =>
-          !isTelegramSpooledUpdateClaimOwnedByOtherLiveProcess(claim, {
-            processExists: (pid: number) => pid === liveOwnerPid,
-            readProcessStartTime: (pid: number) => (pid === liveOwnerPid ? 5555 : null),
-          }),
-      });
-
-      expect(recovered).toBe(0);
-      expect(await pendingUpdateIds(tempDir)).toEqual([43]);
-      expect(
-        (await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).map(
-          (claim) => claim.updateId,
-        ),
-      ).toEqual([42]);
-    });
-  });
-
-  it("releases pid-reused claims before draining later same-lane updates", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const events: string[] = [];
-      await writeSpooledTestUpdates(tempDir, [
-        topicUpdate(42, 10, "wedged topic 10 turn"),
-        topicUpdate(43, 10, "later topic 10 turn"),
-      ]);
-      const interrupted = (await listTelegramSpooledUpdates({ spoolDir: tempDir })).find(
-        (update) => update.updateId === 42,
-      );
-      if (!interrupted) {
-        throw new Error("Expected interrupted update");
-      }
-      const claimed = await claimSpooledUpdate(interrupted);
-      if (!claimed) {
-        throw new Error("Expected claimed update");
-      }
-      await adoptClaimOwner({
-        spoolDir: tempDir,
-        updateId: 42,
-        ownerId: `${process.pid}:1:other-process`,
-        claimedAt: Date.now() - 101,
-      });
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        spooledUpdateHandlerTimeoutMs: 100,
-        handleUpdate: async (update) => {
-          events.push(`handled:${update.update_id}`);
+          await vi.advanceTimersByTimeAsync(20_000);
+          await waitForTelegramTestState(() => expect(createWorker).toHaveBeenCalledTimes(2));
+          expect(transport.close).not.toHaveBeenCalled();
+          expect(requests).toEqual([]);
+          releaseReply.resolve();
+          await expect(delivery.promise).resolves.toEqual({ messageId: 900 });
+          expect(requests).toEqual([
+            expect.objectContaining({ chat_id: -100, text: "reply after worker crash" }),
+          ]);
+          expect(replacementBot.handleUpdate).not.toHaveBeenCalled();
+          expect(transport.close).not.toHaveBeenCalled();
+        } finally {
+          releaseReply.resolve();
+          adopted.resolve();
           abort.abort();
-        },
-      });
-
-      await waitForTelegramTestState(() => expect(events).toEqual(["handled:42"]));
-      await runPromise;
-      expect(await failedUpdateReasons(tempDir)).toEqual([]);
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([43]);
-      expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]);
-      stopWorker();
-    });
-  });
-
-  it("recovers a fresh claim whose pid now belongs only to a thread of this process", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const events: string[] = [];
-      await writeSpooledTestUpdates(tempDir, [
-        topicUpdate(42, 10, "tid-reuse wedged turn"),
-        topicUpdate(43, 10, "later same-lane turn"),
-      ]);
-      const interrupted = (await listTelegramSpooledUpdates({ spoolDir: tempDir })).find(
-        (update) => update.updateId === 42,
-      );
-      if (!interrupted) {
-        throw new Error("Expected interrupted update");
-      }
-      const claimed = await claimSpooledUpdate(interrupted);
-      if (!claimed) {
-        throw new Error("Expected claimed update");
-      }
-      // Old owner PID 9 is gone; a thread of this process now occupies numeric id 9.
-      await adoptClaimOwner({
-        spoolDir: tempDir,
-        updateId: 42,
-        ownerId: "9:1000:dead-owner",
-        claimedAt: Date.now(),
-      });
-
-      const recovered = await recoverStaleTelegramSpooledUpdateClaims({
-        spoolDir: tempDir,
-        staleMs: 0,
-        shouldRecover: (claim) =>
-          !isTelegramSpooledUpdateClaimOwnedByOtherLiveProcess(claim, {
-            maxAgeMs: telegramSpooledUpdateClaimLeaseMs,
-            processExists: (pid: number) => pid === 9,
-            readProcessStartTime: (pid: number) => (pid === 9 ? 2000 : null),
-          }),
-      });
-      expect(recovered).toBe(1);
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([42, 43]);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        drainIntervalMs: 10,
-        handleUpdate: async (update) => {
-          events.push(`handled:${update.update_id}`);
-          if (events.length >= 2) {
-            // Abort after this dispatch returns so 43 can tombstone first.
-            queueMicrotask(() => abort.abort());
-          }
-        },
-      });
-
-      await waitForTelegramTestState(() => expect(events).toEqual(["handled:42", "handled:43"]));
-      await runPromise;
-      expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]);
-      stopWorker();
-    });
-  });
-
-  it("tombstones a post-adoption claim after restart without re-running the turn", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const events: string[] = [];
-      // Simulate the crash window: turn was durably adopted (dispatch dedupe
-      // committed / restart recovery will complete the run), but the ingress
-      // claim was not yet tombstoned. Restart recovery does not store update_id,
-      // so the claim is reclaimed and replayed; handleUpdate completes it with
-      // no model re-dispatch (dedupe / skip path).
-      await writeSpooledTestUpdates(tempDir, [
-        topicUpdate(42, 10, "adopted before crash"),
-        topicUpdate(43, 10, "later same-lane turn"),
-      ]);
-      const adopted = (await listTelegramSpooledUpdates({ spoolDir: tempDir })).find(
-        (update) => update.updateId === 42,
-      );
-      if (!adopted) {
-        throw new Error("Expected adopted update");
-      }
-      const claimed = await claimSpooledUpdate(adopted);
-      if (!claimed) {
-        throw new Error("Expected claimed update");
-      }
-      await adoptClaimOwner({
-        spoolDir: tempDir,
-        updateId: 42,
-        ownerId: "9:1000:dead-owner",
-        claimedAt: Date.now(),
-      });
-
-      const recovered = await recoverStaleTelegramSpooledUpdateClaims({
-        spoolDir: tempDir,
-        staleMs: 0,
-        shouldRecover: (claim) =>
-          !isTelegramSpooledUpdateClaimOwnedByOtherLiveProcess(claim, {
-            maxAgeMs: telegramSpooledUpdateClaimLeaseMs,
-            processExists: (pid: number) => pid === 9,
-            readProcessStartTime: (pid: number) => (pid === 9 ? 2000 : null),
-          }),
-      });
-      expect(recovered).toBe(1);
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        drainIntervalMs: 10,
-        handleUpdate: async (update) => {
-          // Replay of already-adopted update: no deferred participant / no model
-          // dispatch — spool drain completes the row as a tombstone.
-          events.push(`replay:${update.update_id}`);
-        },
-      });
-
-      await waitForTelegramTestState(() => expect(events).toEqual(["replay:42", "replay:43"]));
-      await waitForTelegramTestState(async () =>
-        expect(await listTelegramSpooledUpdateClaims({ spoolDir: tempDir })).toEqual([]),
-      );
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-      abort.abort();
-      stopWorker();
-      await runPromise;
-    });
-  });
-
-  it("reclaims an expired foreign claim so the lane can drain", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const events: number[] = [];
-      await writeSpooledTestUpdates(tempDir, [
-        topicUpdate(42, 10, "expired foreign claim"),
-        topicUpdate(43, 10, "later topic 10 turn"),
-      ]);
-      const interrupted = (await listTelegramSpooledUpdates({ spoolDir: tempDir })).find(
-        (update) => update.updateId === 42,
-      );
-      if (!interrupted) {
-        throw new Error("Expected interrupted update");
-      }
-      const claimed = await claimSpooledUpdate(interrupted);
-      if (!claimed) {
-        throw new Error("Expected claimed update");
-      }
-      await adoptClaimOwner({
-        spoolDir: tempDir,
-        updateId: 42,
-        ownerId: "1:other-process",
-        claimedAt: Date.now() - telegramSpooledUpdateClaimLeaseMs - 1,
-      });
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        spooledUpdateHandlerTimeoutMs: 100,
-        handleUpdate: async (update) => {
-          events.push(update.update_id ?? -1);
-          if (events.length === 2) {
-            abort.abort();
-          }
-        },
-      });
-
-      await waitForTelegramTestState(() => expect(events).toEqual([42, 43]));
-      stopWorker();
-      await runPromise;
-    });
-  });
-
-  it("scans past active-lane backlogs to start unrelated lanes", async () => {
-    await withTempSpool(async (tempDir) => {
-      const abort = new AbortController();
-      const events: string[] = [];
-      let releaseTopicTenTurn: (() => void) | undefined;
-      const topicTenTurnDone = new Promise<void>((resolve) => {
-        releaseTopicTenTurn = resolve;
-      });
-      await writeSpooledTestUpdates(tempDir, [topicUpdate(0, 10, "active topic 10 turn")]);
-      for (let updateId = 1; updateId <= 100; updateId += 1) {
-        await writeTelegramSpooledUpdate({
-          spoolDir: tempDir,
-          update: topicUpdate(updateId, 10, `blocked topic 10 turn ${updateId}`),
-        });
-      }
-      await writeTelegramSpooledUpdate({
-        spoolDir: tempDir,
-        update: topicUpdate(101, 11, "topic 11 turn"),
-      });
-
-      const { runPromise, stopWorker } = startIsolatedIngressSession({
-        abort,
-        spoolDir: tempDir,
-        handleUpdate: async (update) => {
-          if (update.update_id === 0) {
-            events.push("topic10:start");
-            await topicTenTurnDone;
-            events.push("topic10:end");
-            return;
-          }
-          if (update.update_id === 101) {
-            events.push("handled:101");
-            abort.abort();
-          }
-        },
-      });
-
-      await waitForTelegramTestState(() =>
-        expect(events).toEqual(["topic10:start", "handled:101"]),
-      );
-      releaseTopicTenTurn?.();
-      await runPromise;
-      expect(events).toEqual(["topic10:start", "handled:101", "topic10:end"]);
-      releaseTopicTenTurn?.();
-      stopWorker();
-    });
-  });
-
-  it("recovers a lone active spooled handler owned by a replaced session (#84158)", async () => {
-    // Core drain: a lone hanging claim is dead-lettered by the adoption-stall
-    // watchdog so a replacement session is not blocked forever on that lane.
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const firstAbort = new AbortController();
-    const secondAbort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    let releaseTurn: (() => void) | undefined;
-    const turnDone = new Promise<void>((resolve) => {
-      releaseTurn = resolve;
-    });
-    const handleUpdate = vi.fn(async () => {
-      await turnDone;
-    });
-    createTelegramBotMock.mockImplementation(() => ({
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate,
-      stop: vi.fn(async () => undefined),
-    }));
-    await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "lone active topic turn")]);
-    const createWorker = vi.fn(() => {
-      let stopWorker: (() => void) | undefined;
-      const workerDone = new Promise<void>((resolve) => {
-        stopWorker = resolve;
-      });
-      return {
-        onMessage: vi.fn(() => () => undefined),
-        stop: vi.fn(async () => {
-          stopWorker?.();
-        }),
-        task: vi.fn(async () => {
-          await workerDone;
-        }),
-      };
-    });
-
-    try {
-      const firstSession = createPollingSession({
-        abortSignal: firstAbort.signal,
-        log: vi.fn(),
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 100,
-          spooledUpdateHandlerTimeoutMs: 100,
-        },
-      });
-      const firstRunPromise = firstSession.runUntilAbort();
-      await waitForTelegramTestState(() => expect(handleUpdate).toHaveBeenCalledTimes(1));
-      // Watchdog dead-letters the hanging claim before the session is replaced.
-      await vi.advanceTimersByTimeAsync(1_000);
-      await waitForTelegramTestState(async () =>
-        expect(await failedUpdateIds(tempDir)).toEqual([42]),
-      );
-      firstAbort.abort();
-      await vi.advanceTimersByTimeAsync(16_000);
-      await firstRunPromise;
-
-      const secondSession = createPollingSession({
-        abortSignal: secondAbort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 100,
-          spooledUpdateHandlerTimeoutMs: 100,
-        },
-      });
-      const secondRunPromise = secondSession.runUntilAbort();
-      await vi.advanceTimersByTimeAsync(1_000);
-      // Tombstoned/failed claim is not re-dispatched; replacement is unblocked.
-      expect(handleUpdate).toHaveBeenCalledTimes(1);
-      expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
-
-      secondAbort.abort();
-      await vi.advanceTimersByTimeAsync(20_000);
-      await secondRunPromise;
-    } finally {
-      releaseTurn?.();
-      firstAbort.abort();
-      secondAbort.abort();
-      vi.useRealTimers();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("lets isolated ingress drain interleave different Telegram topic lanes", async () => {
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    const events: string[] = [];
-    let releaseTopicTenTurn: (() => void) | undefined;
-    const topicTenTurnDone = new Promise<void>((resolve) => {
-      releaseTopicTenTurn = resolve;
-    });
-    const handleUpdate = vi.fn(async (update: { update_id?: number }) => {
-      if (update.update_id === 42) {
-        events.push("topic10:start");
-        await topicTenTurnDone;
-        events.push("topic10:end");
-        return;
-      }
-      if (update.update_id === 43) {
-        events.push("topic11");
-        return;
-      }
-      if (update.update_id === 44) {
-        events.push("topic10:second");
-      }
-    });
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate,
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValueOnce(bot);
-    for (const { updateId, threadId, text } of [
-      { updateId: 42, threadId: 10, text: "long topic 10 turn" },
-      { updateId: 43, threadId: 11, text: "topic 11 turn" },
-      { updateId: 44, threadId: 10, text: "second topic 10 turn" },
-    ]) {
-      await writeTelegramSpooledUpdate({
-        spoolDir: tempDir,
-        update: {
-          update_id: updateId,
-          message: {
-            text,
-            message_thread_id: threadId,
-            is_topic_message: true,
-            chat: { id: -100, type: "supergroup" },
-          },
-        },
-      });
-    }
-    let stopWorker: (() => void) | undefined;
-    const workerDone = new Promise<void>((resolve) => {
-      stopWorker = resolve;
-    });
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn(() => () => undefined),
-      stop: vi.fn(async () => {
-        stopWorker?.();
-      }),
-      task: vi.fn(async () => {
-        await workerDone;
-      }),
-    }));
-
-    try {
-      const session = createPollingSession({
-        abortSignal: abort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 10,
-        },
-      });
-
-      const runPromise = session.runUntilAbort();
-      await waitForTelegramTestState(() => expect(events).toEqual(["topic10:start", "topic11"]));
-      expect(
-        (await listTelegramSpooledUpdates({ spoolDir: tempDir })).map((update) => update.updateId),
-      ).toEqual([44]);
-
-      releaseTopicTenTurn?.();
-      await waitForTelegramTestState(() =>
-        expect(events).toEqual(["topic10:start", "topic11", "topic10:end", "topic10:second"]),
-      );
-      await waitForTelegramTestState(async () =>
-        expect(
-          (await listTelegramSpooledUpdates({ spoolDir: tempDir })).map(
-            (update) => update.updateId,
-          ),
-        ).toEqual([]),
-      );
-      abort.abort();
-      await runPromise;
-    } finally {
-      releaseTopicTenTurn?.();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("lets isolated ingress drain interleave different Telegram chats", async () => {
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    const events: string[] = [];
-    let releaseFirstChatTurn: (() => void) | undefined;
-    const firstChatTurnDone = new Promise<void>((resolve) => {
-      releaseFirstChatTurn = resolve;
-    });
-    const handleUpdate = vi.fn(async (update: { update_id?: number }) => {
-      if (update.update_id === 42) {
-        events.push("chatA:start");
-        await firstChatTurnDone;
-        events.push("chatA:end");
-        return;
-      }
-      if (update.update_id === 43) {
-        events.push("chatB");
-        return;
-      }
-      if (update.update_id === 44) {
-        events.push("chatA:second");
-      }
-    });
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate,
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValueOnce(bot);
-    for (const { updateId, chatId, text } of [
-      { updateId: 42, chatId: -100, text: "long first chat turn" },
-      { updateId: 43, chatId: 854067528, text: "second chat turn" },
-      { updateId: 44, chatId: -100, text: "second first chat turn" },
-    ]) {
-      await writeTelegramSpooledUpdate({
-        spoolDir: tempDir,
-        update: {
-          update_id: updateId,
-          message: {
-            text,
-            chat: { id: chatId, type: chatId < 0 ? "supergroup" : "private" },
-          },
-        },
-      });
-    }
-    let stopWorker: (() => void) | undefined;
-    const workerDone = new Promise<void>((resolve) => {
-      stopWorker = resolve;
-    });
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn(() => () => undefined),
-      stop: vi.fn(async () => {
-        stopWorker?.();
-      }),
-      task: vi.fn(async () => {
-        await workerDone;
-      }),
-    }));
-
-    try {
-      const session = createPollingSession({
-        abortSignal: abort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 10,
-        },
-      });
-
-      const runPromise = session.runUntilAbort();
-      await waitForTelegramTestState(() => expect(events).toEqual(["chatA:start", "chatB"]));
-      expect(
-        (await listTelegramSpooledUpdates({ spoolDir: tempDir })).map((update) => update.updateId),
-      ).toEqual([44]);
-
-      releaseFirstChatTurn?.();
-      await waitForTelegramTestState(() =>
-        expect(events).toEqual(["chatA:start", "chatB", "chatA:end", "chatA:second"]),
-      );
-      await waitForTelegramTestState(async () =>
-        expect(
-          (await listTelegramSpooledUpdates({ spoolDir: tempDir })).map(
-            (update) => update.updateId,
-          ),
-        ).toEqual([]),
-      );
-      abort.abort();
-      await runPromise;
-    } finally {
-      releaseFirstChatTurn?.();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("lets isolated ingress control updates bypass an active spooled turn", async () => {
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    const events: string[] = [];
-    let releaseRegularTurn: (() => void) | undefined;
-    const regularTurnDone = new Promise<void>((resolve) => {
-      releaseRegularTurn = resolve;
-    });
-    const handleUpdate = vi.fn(async (update: { update_id?: number }) => {
-      if (update.update_id === 42) {
-        events.push("regular:start");
-        await regularTurnDone;
-        events.push("regular:end");
-        return;
-      }
-      if (update.update_id === 43) {
-        events.push("status");
-      }
-      if (update.update_id === 44) {
-        events.push("stop");
-      }
-    });
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate,
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValueOnce(bot);
-    await writeTelegramSpooledUpdate({
-      spoolDir: tempDir,
-      update: {
-        update_id: 42,
-        message: {
-          text: "summarize this",
-          chat: { id: -100, type: "supergroup", is_forum: true },
-          is_topic_message: true,
-          message_thread_id: 5907,
-        },
-      },
-    });
-    let stopWorker: (() => void) | undefined;
-    const workerDone = new Promise<void>((resolve) => {
-      stopWorker = resolve;
-    });
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn(() => () => undefined),
-      stop: vi.fn(async () => {
-        stopWorker?.();
-      }),
-      task: vi.fn(async () => {
-        await workerDone;
-      }),
-    }));
-
-    try {
-      const session = createPollingSession({
-        abortSignal: abort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 10,
-        },
-      });
-
-      const runPromise = session.runUntilAbort();
-      await waitForTelegramTestState(() => expect(events).toEqual(["regular:start"]));
-      await writeTelegramSpooledUpdate({
-        spoolDir: tempDir,
-        update: {
-          update_id: 43,
-          message: {
-            text: "/status",
-            chat: { id: -100, type: "supergroup", is_forum: true },
-            is_topic_message: true,
-            message_thread_id: 5907,
-          },
-        },
-      });
-      await writeTelegramSpooledUpdate({
-        spoolDir: tempDir,
-        update: {
-          update_id: 44,
-          message: {
-            text: "/stop@vacs_tars_bot",
-            chat: { id: -100, type: "supergroup", is_forum: true },
-            is_topic_message: true,
-            message_thread_id: 5907,
-          },
-        },
-      });
-
-      await waitForTelegramTestState(() =>
-        expect(events).toEqual(["regular:start", "status", "stop"]),
-      );
-      expect(
-        (await listTelegramSpooledUpdates({ spoolDir: tempDir })).map((update) => update.updateId),
-      ).toEqual([]);
-
-      releaseRegularTurn?.();
-      await waitForTelegramTestState(async () =>
-        expect(
-          (await listTelegramSpooledUpdates({ spoolDir: tempDir })).map(
-            (update) => update.updateId,
-          ),
-        ).toEqual([]),
-      );
-      abort.abort();
-      await runPromise;
-    } finally {
-      releaseRegularTurn?.();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("preserves spool order when a control update is already queued after a regular turn", async () => {
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    const events: string[] = [];
-    let releaseRegularTurn: (() => void) | undefined;
-    const regularTurnDone = new Promise<void>((resolve) => {
-      releaseRegularTurn = resolve;
-    });
-    const handleUpdate = vi.fn(async (update: { update_id?: number }) => {
-      if (update.update_id === 42) {
-        events.push("regular:start");
-        await regularTurnDone;
-        events.push("regular:end");
-        return;
-      }
-      if (update.update_id === 43) {
-        events.push("status");
-      }
-    });
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate,
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValueOnce(bot);
-    await writeTelegramSpooledUpdate({
-      spoolDir: tempDir,
-      update: {
-        update_id: 42,
-        message: { text: "summarize this", chat: { id: -100, type: "supergroup" } },
-      },
-    });
-    await writeTelegramSpooledUpdate({
-      spoolDir: tempDir,
-      update: {
-        update_id: 43,
-        message: { text: "/status", chat: { id: -100, type: "supergroup" } },
-      },
-    });
-    let stopWorker: (() => void) | undefined;
-    const workerDone = new Promise<void>((resolve) => {
-      stopWorker = resolve;
-    });
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn(() => () => undefined),
-      stop: vi.fn(async () => {
-        stopWorker?.();
-      }),
-      task: vi.fn(async () => {
-        await workerDone;
-      }),
-    }));
-
-    try {
-      const session = createPollingSession({
-        abortSignal: abort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 10,
-        },
-      });
-
-      const runPromise = session.runUntilAbort();
-      await waitForTelegramTestState(() => expect(events).toEqual(["regular:start", "status"]));
-
-      releaseRegularTurn?.();
-      await waitForTelegramTestState(async () =>
-        expect(
-          (await listTelegramSpooledUpdates({ spoolDir: tempDir })).map(
-            (update) => update.updateId,
-          ),
-        ).toEqual([]),
-      );
-      abort.abort();
-      await runPromise;
-    } finally {
-      releaseRegularTurn?.();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("waits for active spooled handlers before stopping the bot", async () => {
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    const events: string[] = [];
-    let releaseRegularTurn: (() => void) | undefined;
-    const regularTurnDone = new Promise<void>((resolve) => {
-      releaseRegularTurn = resolve;
-    });
-    const handleUpdate = vi.fn(async () => {
-      events.push("regular:start");
-      await regularTurnDone;
-      events.push("regular:end");
-    });
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate,
-      stop: vi.fn(async () => {
-        events.push("bot:stop");
-      }),
-    };
-    createTelegramBotMock.mockReturnValueOnce(bot);
-    await writeTelegramSpooledUpdate({
-      spoolDir: tempDir,
-      update: {
-        update_id: 42,
-        message: { text: "summarize this", chat: { id: -100, type: "supergroup" } },
-      },
-    });
-    let stopWorker: (() => void) | undefined;
-    const workerDone = new Promise<void>((resolve) => {
-      stopWorker = resolve;
-    });
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn(() => () => undefined),
-      stop: vi.fn(async () => {
-        stopWorker?.();
-      }),
-      task: vi.fn(async () => {
-        await workerDone;
-      }),
-    }));
-
-    try {
-      const session = createPollingSession({
-        abortSignal: abort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 10,
-        },
-      });
-
-      const runPromise = session.runUntilAbort();
-      await waitForTelegramTestState(() => expect(events).toEqual(["regular:start"]));
-      abort.abort();
-      releaseRegularTurn?.();
-      await runPromise;
-
-      expect(events).toEqual(["regular:start", "regular:end", "bot:stop"]);
-    } finally {
-      releaseRegularTurn?.();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("recovers orphaned spooled claims across isolated ingress restarts", async () => {
-    // Core drain dispose leaves the claim for recover; the next cycle re-dispatches.
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    let releaseRegularTurn: (() => void) | undefined;
-    const regularTurnDone = new Promise<void>((resolve) => {
-      releaseRegularTurn = resolve;
-    });
-    const handleUpdate = vi.fn(async () => {
-      await regularTurnDone;
-    });
-    createTelegramBotMock.mockImplementation(() => ({
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate,
-      stop: vi.fn(async () => undefined),
-    }));
-    await writeTelegramSpooledUpdate({
-      spoolDir: tempDir,
-      update: {
-        update_id: 42,
-        message: { text: "summarize this", chat: { id: -100, type: "supergroup" } },
-      },
-    });
-
-    let workerTaskCalls = 0;
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn(() => () => undefined),
-      stop: vi.fn(async () => undefined),
-      task: vi.fn(async () => {
-        workerTaskCalls += 1;
-        if (workerTaskCalls === 1) {
-          return;
+          idleWorker.stop();
+          await vi.advanceTimersByTimeAsync(20_000);
+          await runPromise;
+          await closeServer(server);
         }
-        await new Promise<void>((resolve) => {
-          abort.signal.addEventListener("abort", () => resolve(), { once: true });
-        });
-      }),
-    }));
-
-    try {
-      const session = createPollingSession({
-        abortSignal: abort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 100,
-        },
+        expect(firstFetchSignal?.aborted).toBe(true);
+        expect(transport.close).toHaveBeenCalledTimes(1);
       });
-
-      const runPromise = session.runUntilAbort();
-      await waitForTelegramTestState(() =>
-        expect(handleUpdate.mock.calls.length).toBeGreaterThanOrEqual(1),
-      );
-      await vi.advanceTimersByTimeAsync(16_000);
-      await waitForTelegramTestState(() => expect(createWorker).toHaveBeenCalledTimes(2));
-      // After cycle restart the orphaned claim is recovered (may already have
-      // been re-dispatched by the time createWorker hits 2).
-      await waitForTelegramTestState(() =>
-        expect(handleUpdate.mock.calls.length).toBeGreaterThanOrEqual(1),
-      );
-
-      releaseRegularTurn?.();
-      await vi.advanceTimersByTimeAsync(1_000);
-      await waitForTelegramTestState(async () =>
-        expect(
-          (await listTelegramSpooledUpdates({ spoolDir: tempDir })).map(
-            (update) => update.updateId,
-          ),
-        ).toEqual([]),
-      );
-      abort.abort();
-      await vi.advanceTimersByTimeAsync(20_000);
-      await runPromise;
-    } finally {
-      releaseRegularTurn?.();
-      vi.useRealTimers();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("restarts isolated ingress when the worker task rejects before shutdown", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    const log = vi.fn();
-    const setStatus = vi.fn();
-    createTelegramBotMock.mockImplementation(() => ({
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate: vi.fn(async () => undefined),
-      stop: vi.fn(async () => undefined),
-    }));
-
-    let workerTaskCalls = 0;
-    const createWorker = vi.fn(() => {
-      let stopWorker: (() => void) | undefined;
-      const workerDone = new Promise<void>((resolve) => {
-        stopWorker = resolve;
-      });
-      return {
-        onMessage: vi.fn(() => () => undefined),
-        stop: vi.fn(async () => {
-          stopWorker?.();
-        }),
-        task: vi.fn(async () => {
-          workerTaskCalls += 1;
-          if (workerTaskCalls === 1) {
-            throw new Error("worker crashed");
-          }
-          await workerDone;
-        }),
-      };
-    });
-
-    try {
-      const session = createPollingSession({
-        abortSignal: abort.signal,
-        log,
-        setStatus,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 100,
-        },
-      });
-
-      const runPromise = session.runUntilAbort();
-      await waitForTelegramTestState(() => expect(createWorker).toHaveBeenCalledTimes(2));
-      const firstFetchSignal = mockObjectArg(
-        createTelegramBotMock,
-        "first createTelegramBot",
-        0,
-      ).fetchAbortSignal;
-      const firstMediaSignal = mockObjectArg(
-        createTelegramBotMock,
-        "first createTelegramBot",
-        0,
-      ).mediaAbortSignal;
-      const secondFetchSignal = mockObjectArg(
-        createTelegramBotMock,
-        "second createTelegramBot",
-        1,
-      ).fetchAbortSignal;
-      const secondMediaSignal = mockObjectArg(
-        createTelegramBotMock,
-        "second createTelegramBot",
-        1,
-      ).mediaAbortSignal;
-      expect(firstFetchSignal).toBeInstanceOf(AbortSignal);
-      expect(firstMediaSignal).toBeInstanceOf(AbortSignal);
-      expect(secondFetchSignal).toBeInstanceOf(AbortSignal);
-      expect(secondMediaSignal).toBeInstanceOf(AbortSignal);
-      expect((firstFetchSignal as AbortSignal).aborted).toBe(false);
-      expect((firstMediaSignal as AbortSignal).aborted).toBe(true);
-      expect((secondFetchSignal as AbortSignal).aborted).toBe(false);
-      expect((secondMediaSignal as AbortSignal).aborted).toBe(false);
-      expectLogIncludes(log, "isolated polling ingress failed: worker crashed");
-      expect(
-        statusPatches(setStatus).some(
-          (patch) => patch.connected === false && patch.lastError === "worker crashed",
-        ),
-      ).toBe(true);
-
-      abort.abort();
-      await vi.advanceTimersByTimeAsync(20_000);
-      await runPromise;
-      expect((firstFetchSignal as AbortSignal).aborted).toBe(true);
-      expect((secondFetchSignal as AbortSignal).aborted).toBe(true);
-      expect((secondMediaSignal as AbortSignal).aborted).toBe(true);
     } finally {
       vi.useRealTimers();
-      await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
 
@@ -3705,22 +1593,43 @@ describe("TelegramPollingSession", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const abort = new AbortController();
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    let releaseBackoff: (() => void) | undefined;
-    const backoff = new Promise<void>((resolve) => {
-      releaseBackoff = resolve;
-    });
+    const completed = createDeferred<void>();
+    const pendingCompletions = new Set([42, 43]);
+    const state = getTelegramRuntime().state;
+    const openQueue = state.openChannelIngressQueue;
+    const queueFactory = vi
+      .spyOn(state, "openChannelIngressQueue")
+      .mockImplementation(
+        <TPayload, TMetadata = unknown, TCompletedMetadata = unknown>(
+          options?: Parameters<typeof openQueue>[0],
+        ) => {
+          const queue = openQueue<TPayload, TMetadata, TCompletedMetadata>(options);
+          return {
+            ...queue,
+            complete: async (...args: Parameters<typeof queue.complete>) => {
+              const committed = await queue.complete(...args);
+              if (committed) {
+                const id = typeof args[0] === "string" ? args[0] : args[0].id;
+                pendingCompletions.delete(Number(id));
+                if (pendingCompletions.size === 0) {
+                  completed.resolve();
+                }
+              }
+              return committed;
+            },
+          };
+        },
+      );
+    const backoff = createDeferred<void>();
     sleepWithAbortMock.mockImplementationOnce(async () => {
-      await backoff;
+      await backoff.promise;
       return undefined;
     });
 
     let firstMediaSignal: AbortSignal | undefined;
-    let rejectFirstWorker: ((err: Error) => void) | undefined;
-    const firstWorkerDone = new Promise<void>((_resolve, reject) => {
-      rejectFirstWorker = reject;
-    });
+    const firstWorkerDone = createDeferred<void>();
     const firstHandleUpdate = vi.fn(async () => {
-      rejectFirstWorker?.(new Error("worker crashed"));
+      firstWorkerDone.reject(new Error("worker crashed"));
       if (!firstMediaSignal) {
         throw new Error("Expected the first polling cycle signal");
       }
@@ -3729,10 +1638,7 @@ describe("TelegramPollingSession", () => {
     });
     const secondHandleUpdate = vi.fn(async () => undefined);
     const createBot = (handleUpdate: (update: { update_id?: number }) => Promise<unknown>) => ({
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
+      api: { deleteWebhook: vi.fn(async () => true), config: { use: vi.fn() } },
       init: vi.fn(async () => undefined),
       handleUpdate,
       stop: vi.fn(async () => undefined),
@@ -3745,34 +1651,23 @@ describe("TelegramPollingSession", () => {
       .mockReturnValueOnce(createBot(secondHandleUpdate));
 
     let workerIndex = 0;
-    let stopSecondWorker: (() => void) | undefined;
-    const secondWorkerDone = new Promise<void>((resolve) => {
-      stopSecondWorker = resolve;
-    });
+    const secondWorkerDone = createDeferred<void>();
     const createWorker = vi.fn(() => {
       workerIndex += 1;
       if (workerIndex === 1) {
-        return {
-          onMessage: vi.fn(() => () => undefined),
-          stop: vi.fn(async () => undefined),
-          task: vi.fn(async () => await firstWorkerDone),
-        };
+        return makeWorker(() => firstWorkerDone.promise);
       }
-      return {
-        onMessage: vi.fn(() => () => undefined),
-        stop: vi.fn(async () => {
-          stopSecondWorker?.();
-        }),
-        task: vi.fn(async () => await secondWorkerDone),
-      };
+      return makeWorker(
+        () => secondWorkerDone.promise,
+        async () => secondWorkerDone.resolve(),
+      );
     });
 
     try {
       const session = createPollingSession({
         abortSignal: abort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
+        ingress: {
+          stateDir: tempDir,
           createWorker,
           drainIntervalMs: 10,
         },
@@ -3785,22 +1680,19 @@ describe("TelegramPollingSession", () => {
         topicUpdate(43, 11, "wait for the fresh bot"),
       ]);
       await vi.advanceTimersByTimeAsync(50);
-      // Topic 42 starts on the first bot; topic 43 is a different lane and may
-      // also start before the worker crash fully stops the cycle.
       await waitForTelegramTestState(() =>
         expect(firstHandleUpdate.mock.calls.length).toBeGreaterThanOrEqual(1),
       );
       await waitForTelegramTestState(() => expect(sleepWithAbortMock).toHaveBeenCalledTimes(1));
-      // While restart backoff is held, the fresh bot must not process updates.
       await vi.advanceTimersByTimeAsync(5_000);
       expect(secondHandleUpdate).toHaveBeenCalledTimes(0);
 
-      releaseBackoff?.();
+      backoff.resolve();
       await vi.advanceTimersByTimeAsync(2_000);
-      // Fresh bot drains remaining work (both lanes if still pending).
       await waitForTelegramTestState(() =>
         expect(secondHandleUpdate.mock.calls.length).toBeGreaterThanOrEqual(1),
       );
+      await completed.promise;
       abort.abort();
       await vi.advanceTimersByTimeAsync(20_000);
       await runPromise;
@@ -3808,120 +1700,12 @@ describe("TelegramPollingSession", () => {
       expect(createWorker).toHaveBeenCalledTimes(2);
       expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
     } finally {
-      releaseBackoff?.();
+      backoff.resolve();
       abort.abort();
-      stopSecondWorker?.();
+      secondWorkerDone.resolve();
+      queueFactory.mockRestore();
       vi.useRealTimers();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps adopted-turn Bot API delivery alive when an isolated worker crashes", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const abort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    let releaseBackoff: (() => void) | undefined;
-    const backoff = new Promise<void>((resolve) => {
-      releaseBackoff = resolve;
-    });
-    sleepWithAbortMock.mockImplementationOnce(async () => {
-      await backoff;
-      return undefined;
-    });
-
-    let adopted: (() => void) | undefined;
-    const adoptedTurn = new Promise<void>((resolve) => {
-      adopted = resolve;
-    });
-    let deliveryResolve: (() => void) | undefined;
-    let deliveryReject: ((err: unknown) => void) | undefined;
-    const delivery = new Promise<void>((resolve, reject) => {
-      deliveryResolve = resolve;
-      deliveryReject = reject;
-    });
-    let firstFetchSignal: AbortSignal | undefined;
-    let firstMediaSignal: AbortSignal | undefined;
-    const sendMessage = vi.fn(async () => {
-      if (firstFetchSignal?.aborted) {
-        throw new Error("adopted-turn Bot API client was aborted");
-      }
-    });
-    createTelegramBotMock.mockImplementationOnce(
-      (opts: { fetchAbortSignal?: AbortSignal; mediaAbortSignal?: AbortSignal }) => {
-        firstFetchSignal = opts.fetchAbortSignal;
-        firstMediaSignal = opts.mediaAbortSignal;
-        const api = {
-          deleteWebhook: vi.fn(async () => true),
-          sendMessage,
-          config: { use: vi.fn() },
-        };
-        return {
-          api,
-          init: vi.fn(async () => undefined),
-          handleUpdate: vi.fn(async (update: { update_id?: number }) => {
-            const participant = createTelegramSpooledReplayDeferredParticipant(
-              `test-adopted-delivery:${update.update_id}`,
-            );
-            if (!participant || !firstMediaSignal) {
-              throw new Error("Expected a spooled participant and media signal");
-            }
-            participant.settle({ kind: "completed" });
-            adopted?.();
-            void (async () => {
-              try {
-                await waitForAbortSignal(firstMediaSignal);
-                // Streaming, edits, and native-quote fallbacks retain this adopted bot client.
-                await api.sendMessage();
-                deliveryResolve?.();
-              } catch (err) {
-                deliveryReject?.(err);
-              }
-            })();
-          }),
-          stop: vi.fn(async () => undefined),
-        };
-      },
-    );
-
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn(() => () => undefined),
-      stop: vi.fn(async () => undefined),
-      task: vi.fn(async () => {
-        await adoptedTurn;
-        throw new Error("worker crashed after turn adoption");
-      }),
-    }));
-
-    try {
-      await writeSpooledTestUpdates(tempDir, [topicUpdate(42, 10, "finish after worker crash")]);
-      const session = createPollingSession({
-        abortSignal: abort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 10,
-        },
-      });
-      const runPromise = session.runUntilAbort();
-
-      await delivery;
-      expect(sendMessage).toHaveBeenCalledTimes(1);
-      expect(firstMediaSignal?.aborted).toBe(true);
-      expect(firstFetchSignal?.aborted).toBe(false);
-      await waitForTelegramTestState(async () =>
-        expect(await pendingUpdateIds(tempDir, "all")).toEqual([]),
-      );
-
-      abort.abort();
-      releaseBackoff?.();
-      await vi.advanceTimersByTimeAsync(20_000);
-      await runPromise;
-      expect(firstFetchSignal?.aborted).toBe(true);
-    } finally {
-      releaseBackoff?.();
-      abort.abort();
-      vi.useRealTimers();
+      await closeOpenClawStateDatabaseAsync();
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
@@ -3931,37 +1715,22 @@ describe("TelegramPollingSession", () => {
     const abort = new AbortController();
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
     const log = vi.fn();
-    createTelegramBotMock.mockImplementation(() => ({
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate: vi.fn(async () => undefined),
-      stop: vi.fn(async () => undefined),
-    }));
+    createTelegramBotMock.mockImplementation(() => makeIsolatedBot());
 
-    let rejectWorker: ((err: Error) => void) | undefined;
-    const workerDone = new Promise<void>((_resolve, reject) => {
-      rejectWorker = reject;
-    });
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn(() => () => undefined),
-      stop: vi.fn(async () => {
-        rejectWorker?.(new Error("worker exited with code 1"));
-      }),
-      task: vi.fn(async () => {
-        await workerDone;
-      }),
-    }));
+    const workerDone = createDeferred<void>();
+    const createWorker = vi.fn(() =>
+      makeWorker(
+        () => workerDone.promise,
+        async () => workerDone.reject(new Error("worker exited with code 1")),
+      ),
+    );
 
     try {
       const session = createPollingSession({
         abortSignal: abort.signal,
         log,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
+        ingress: {
+          stateDir: tempDir,
           createWorker,
           drainIntervalMs: 100,
         },
@@ -3977,52 +1746,43 @@ describe("TelegramPollingSession", () => {
       expectLogExcludes(log, "isolated polling ingress failed");
     } finally {
       vi.useRealTimers();
+      await closeOpenClawStateDatabaseAsync();
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
 
-  it("propagates fatal isolated ingress polling errors", async () => {
+  it.each([401, 404])("propagates fatal isolated ingress polling error %s", async (errorCode) => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const abort = new AbortController();
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
     const log = vi.fn();
     const setStatus = vi.fn();
+    const transport = makeTelegramTransport();
+    transport.close.mockRejectedValueOnce(new Error("transport close failed"));
+    const workerStop = vi.fn(async () => undefined);
     isRecoverableTelegramNetworkErrorMock.mockReturnValue(false);
-    createTelegramBotMock.mockImplementation(() => ({
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate: vi.fn(async () => undefined),
-      stop: vi.fn(async () => undefined),
-    }));
+    createTelegramBotMock.mockImplementation(() => makeIsolatedBot());
 
-    let listener: WorkerPollErrorListener | undefined;
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn((next: WorkerPollErrorListener) => {
-        listener = next;
-        return () => undefined;
-      }),
-      stop: vi.fn(async () => undefined),
-      task: vi.fn(async () => {
-        listener?.({
+    const createWorker = vi.fn(() =>
+      makeReportingWorker(async (emit) => {
+        emit({
           type: "poll-error",
           message: "Unauthorized",
+          errorCode,
           finishedAt: Date.now(),
         });
         throw new Error("Telegram ingress worker exited with code 1");
-      }),
-    }));
+      }, workerStop),
+    );
 
     try {
       const session = createPollingSession({
         abortSignal: abort.signal,
         log,
         setStatus,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
+        telegramTransport: transport,
+        ingress: {
+          stateDir: tempDir,
           createWorker,
           drainIntervalMs: 100,
         },
@@ -4031,15 +1791,23 @@ describe("TelegramPollingSession", () => {
       await expect(session.runUntilAbort()).rejects.toThrow("Unauthorized");
 
       expect(createWorker).toHaveBeenCalledTimes(1);
+      expect(workerStop).toHaveBeenCalledOnce();
+      expect(transport.close).toHaveBeenCalledOnce();
+      expect(statusPatches(setStatus).at(-1)).toMatchObject({ connected: false });
       expectLogExcludes(log, "isolated polling ingress failed");
       expect(
         statusPatches(setStatus).some(
-          (patch) => patch.connected === false && patch.lastError === "Unauthorized",
+          (patch) =>
+            patch.connected === false &&
+            patch.lifecycle === "blocked" &&
+            patch.terminalDisconnect === true &&
+            patch.lastError === "Unauthorized",
         ),
       ).toBe(true);
     } finally {
       abort.abort();
       vi.useRealTimers();
+      await closeOpenClawStateDatabaseAsync();
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
@@ -4049,19 +1817,9 @@ describe("TelegramPollingSession", () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
     const log = vi.fn();
     const setStatus = vi.fn();
-    // 409 conflicts are not "recoverable network errors"; the conflict branch
-    // must restart the cycle before that classifier is consulted.
     isRecoverableTelegramNetworkErrorMock.mockReturnValue(false);
     const deleteWebhook = vi.fn(async () => true);
-    createTelegramBotMock.mockImplementation(() => ({
-      api: {
-        deleteWebhook,
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate: vi.fn(async () => undefined),
-      stop: vi.fn(async () => undefined),
-    }));
+    createTelegramBotMock.mockImplementation(() => makeIsolatedBot({ deleteWebhook }));
     const transport1 = makeTelegramTransport();
     const transport2 = makeTelegramTransport();
     const createTelegramTransport = vi
@@ -4069,17 +1827,11 @@ describe("TelegramPollingSession", () => {
       .mockReturnValueOnce(transport2);
 
     let workerCycle = 0;
-    let listener: WorkerPollErrorListener | undefined;
-    const createWorker = vi.fn(() => ({
-      onMessage: vi.fn((next: WorkerPollErrorListener) => {
-        listener = next;
-        return () => undefined;
-      }),
-      stop: vi.fn(async () => undefined),
-      task: vi.fn(async () => {
+    const createWorker = vi.fn(() =>
+      makeReportingWorker(async (emit) => {
         workerCycle += 1;
         if (workerCycle === 1) {
-          listener?.({
+          emit({
             type: "poll-error",
             message: "Conflict: terminated by other getUpdates request",
             errorCode: 409,
@@ -4089,7 +1841,7 @@ describe("TelegramPollingSession", () => {
         }
         abort.abort();
       }),
-    }));
+    );
 
     try {
       const session = createPollingSession({
@@ -4098,9 +1850,8 @@ describe("TelegramPollingSession", () => {
         setStatus,
         telegramTransport: transport1,
         createTelegramTransport,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
+        ingress: {
+          stateDir: tempDir,
           createWorker,
           drainIntervalMs: 100,
         },
@@ -4109,10 +1860,10 @@ describe("TelegramPollingSession", () => {
       await session.runUntilAbort();
 
       expect(createWorker).toHaveBeenCalledTimes(2);
-      // The conflict resets webhook cleanup so the next cycle re-runs deleteWebhook.
       expect(deleteWebhook).toHaveBeenCalledTimes(2);
-      // The conflict marks the transport dirty so the next cycle gets a fresh socket.
       expect(createTelegramTransport).toHaveBeenCalledTimes(1);
+      expect(transport1.close).toHaveBeenCalledOnce();
+      expect(transport2.close).toHaveBeenCalledOnce();
       expectLogIncludes(log, "Another OpenClaw gateway, script, or Telegram poller");
       expect(
         statusPatches(setStatus).some(
@@ -4123,110 +1874,12 @@ describe("TelegramPollingSession", () => {
       ).toBe(true);
     } finally {
       abort.abort();
+      await closeOpenClawStateDatabaseAsync();
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
 
-  it("recovers orphaned spooled claims across account restarts", async () => {
-    // Same as cycle restart: dispose leaves the claim; the new session recovers it.
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const firstAbort = new AbortController();
-    const secondAbort = new AbortController();
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
-    let releaseRegularTurn: (() => void) | undefined;
-    const regularTurnDone = new Promise<void>((resolve) => {
-      releaseRegularTurn = resolve;
-    });
-    const handleUpdate = vi.fn(async () => {
-      await regularTurnDone;
-    });
-    createTelegramBotMock.mockImplementation(() => ({
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        config: { use: vi.fn() },
-      },
-      init: vi.fn(async () => undefined),
-      handleUpdate,
-      stop: vi.fn(async () => undefined),
-    }));
-    await writeTelegramSpooledUpdate({
-      spoolDir: tempDir,
-      update: {
-        update_id: 42,
-        message: { text: "summarize this", chat: { id: -100, type: "supergroup" } },
-      },
-    });
-
-    const createWorker = vi.fn(() => {
-      let stopWorker: (() => void) | undefined;
-      const workerDone = new Promise<void>((resolve) => {
-        stopWorker = resolve;
-      });
-      return {
-        onMessage: vi.fn(() => () => undefined),
-        stop: vi.fn(async () => {
-          stopWorker?.();
-        }),
-        task: vi.fn(async () => {
-          await workerDone;
-        }),
-      };
-    });
-
-    try {
-      const firstSession = createPollingSession({
-        abortSignal: firstAbort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 100,
-        },
-      });
-
-      const firstRunPromise = firstSession.runUntilAbort();
-      await waitForTelegramTestState(() => expect(handleUpdate).toHaveBeenCalledTimes(1));
-      firstAbort.abort();
-      await vi.advanceTimersByTimeAsync(16_000);
-      await firstRunPromise;
-
-      const secondSession = createPollingSession({
-        abortSignal: secondAbort.signal,
-        isolatedIngress: {
-          enabled: true,
-          spoolDir: tempDir,
-          createWorker,
-          drainIntervalMs: 100,
-        },
-      });
-      const secondRunPromise = secondSession.runUntilAbort();
-      await waitForTelegramTestState(() => expect(createWorker).toHaveBeenCalledTimes(2));
-      await vi.advanceTimersByTimeAsync(1_000);
-      await waitForTelegramTestState(() => expect(handleUpdate).toHaveBeenCalledTimes(2));
-
-      releaseRegularTurn?.();
-      await vi.advanceTimersByTimeAsync(1_000);
-      await waitForTelegramTestState(async () =>
-        expect(
-          (await listTelegramSpooledUpdates({ spoolDir: tempDir })).map(
-            (update) => update.updateId,
-          ),
-        ).toEqual([]),
-      );
-      secondAbort.abort();
-      await vi.advanceTimersByTimeAsync(20_000);
-      await secondRunPromise;
-    } finally {
-      releaseRegularTurn?.();
-      vi.useRealTimers();
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("fails a timed-out spooled handler and drains later same-lane updates without restart", async () => {
-    // Core drain: adoption-stall dead-letters 42 and frees the lane for 43 on
-    // the same bot. Session restart on handler timeout is removed private-drain
-    // behavior; the user-visible outcome is 42 failed and 43 processed.
+  it("retries a timed-out spooled handler before later same-lane updates without restart", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const abort = new AbortController();
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-telegram-spool-"));
@@ -4240,11 +1893,12 @@ describe("TelegramPollingSession", () => {
       init: vi.fn(async () => undefined),
       handleUpdate: vi.fn(async (update: { update_id?: number }) => {
         events.push(`bot:${update.update_id}`);
-        if (update.update_id === 42) {
-          // Hang until the core watchdog aborts the drain lifecycle.
+        if (update.update_id === 42 && events.filter((event) => event === "bot:42").length === 1) {
           await new Promise<void>(() => {});
         }
-        abort.abort();
+        if (update.update_id === 43) {
+          abort.abort();
+        }
       }),
       stop: vi.fn(async () => undefined),
     };
@@ -4258,9 +1912,8 @@ describe("TelegramPollingSession", () => {
     const session = createPollingSession({
       abortSignal: abort.signal,
       log,
-      isolatedIngress: {
-        enabled: true,
-        spoolDir: tempDir,
+      ingress: {
+        stateDir: tempDir,
         createWorker: worker.createWorker,
         drainIntervalMs: 10,
         spooledUpdateHandlerTimeoutMs: 100,
@@ -4271,831 +1924,46 @@ describe("TelegramPollingSession", () => {
       const runPromise = session.runUntilAbort();
       await waitForTelegramTestState(() => expect(events).toEqual(["bot:42"]));
 
-      await vi.advanceTimersByTimeAsync(1_000);
-      await waitForTelegramTestState(async () =>
-        expect(await failedUpdateIds(tempDir)).toEqual([42]),
-      );
-      await waitForTelegramTestState(() => expect(events).toEqual(["bot:42", "bot:43"]));
+      await vi.advanceTimersByTimeAsync(2_000);
+      await waitForTelegramTestState(() => expect(events).toEqual(["bot:42", "bot:42", "bot:43"]));
       await vi.advanceTimersByTimeAsync(15_000);
       await runPromise;
 
-      // No private-drain session restart for handler timeout.
       expect(worker.createWorker).toHaveBeenCalledTimes(1);
       expect(createTelegramBotMock).toHaveBeenCalledTimes(1);
       expect(await pendingUpdateIds(tempDir, "all")).toEqual([]);
+      expect(await failedUpdateIds(tempDir)).toEqual([]);
       expectLogIncludes(log, "handler-timeout");
     } finally {
       abort.abort();
       worker.stop();
       vi.useRealTimers();
+      await closeOpenClawStateDatabaseAsync();
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
 
-  it("forces a restart when polling stalls without getUpdates activity", async () => {
+  it("starts the worker after recoverable webhook cleanup failure", async () => {
     const abort = new AbortController();
-    const botStop = vi.fn(async () => undefined);
-    const secondBotStop = vi.fn(async () => undefined);
-    const firstRunnerStop = vi.fn(async () => undefined);
-    const secondRunnerStop = vi.fn(async () => undefined);
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        getUpdates: vi.fn(async () => []),
-        config: { use: vi.fn() },
-      },
-      stop: botStop,
-    };
-    createTelegramBotMock.mockReturnValueOnce(bot).mockReturnValueOnce({
-      ...bot,
-      stop: secondBotStop,
+    const cleanup = vi.fn(async () => {
+      throw new Error("deleteWebhook timed out");
     });
-
-    let firstTaskResolve: (() => void) | undefined;
-    const firstTask = new Promise<void>((resolve) => {
-      firstTaskResolve = resolve;
-    });
-    let cycle = 0;
-    runMock.mockImplementation(() => {
-      cycle += 1;
-      if (cycle === 1) {
-        return {
-          task: () => firstTask,
-          stop: async () => {
-            await firstRunnerStop();
-            firstTaskResolve?.();
-          },
-          isRunning: () => true,
-        };
-      }
-      return {
-        task: async () => {
-          abort.abort();
-        },
-        stop: secondRunnerStop,
-        isRunning: () => false,
-      };
-    });
-
-    const watchdogHarness = installPollingStallWatchdogHarness([0, 0, 0, 0, 0]);
-
-    const log = vi.fn();
-    const session = new TelegramPollingSession({
-      token: "tok",
-      config: {},
-      accountId: "default",
-      runtime: undefined,
-      proxyFetch: undefined,
-      abortSignal: abort.signal,
-      runnerOptions: {},
-      getLastUpdateId: () => null,
-      persistUpdateId: async () => undefined,
-      log,
-      telegramTransport: undefined,
-    });
-
-    try {
-      const runPromise = session.runUntilAbort();
-      const watchdog = await watchdogHarness.waitForWatchdog();
-      watchdogHarness.setNow(150_001);
-      watchdog?.();
-      await runPromise;
-
-      expect(runMock).toHaveBeenCalledTimes(2);
-      expect(firstRunnerStop).toHaveBeenCalledTimes(1);
-      expect(botStop).toHaveBeenCalledTimes(1);
-      expectLogIncludes(log, "Polling stall detected");
-      expectLogIncludes(log, "polling stall detected");
-      expectLogExcludes(log, "Polling runner stop timed out");
-    } finally {
-      watchdogHarness.restore();
-    }
-  });
-
-  it("cools down repeated stop-timeout restart bursts", () => {
-    computeBackoffMock.mockImplementation((policy: { initialMs: number }, attempt: number) => {
-      if (policy.initialMs === 120_000) {
-        return attempt * 100_000;
-      }
-      return attempt * 1_000;
-    });
-
-    const state = pollingSessionTesting.createTelegramRestartBackoffState();
-    expect(
-      pollingSessionTesting.resolveTelegramRestartDelayMs(state, { stopTimedOut: true }),
-    ).toEqual({ delayMs: 1_000, stopTimeoutSuffix: "" });
-    expect(
-      pollingSessionTesting.resolveTelegramRestartDelayMs(state, { stopTimedOut: true }),
-    ).toEqual({
-      delayMs: 100_000,
-      stopTimeoutSuffix: " Stop timeout burst=2; applying cooldown.",
-    });
-    expect(
-      pollingSessionTesting.resolveTelegramRestartDelayMs(state, { stopTimedOut: true }),
-    ).toEqual({
-      delayMs: 200_000,
-      stopTimeoutSuffix: " Stop timeout burst=3; applying cooldown.",
-    });
-
-    const stopCooldownCalls = computeBackoffMock.mock.calls.filter(
-      ([policy]) => (policy as { initialMs: number }).initialMs === 120_000,
-    );
-    expect(stopCooldownCalls.map((call) => call[1])).toEqual([1, 2]);
-  });
-
-  it("forces a restart when the runner task is pending but reports not running", async () => {
-    const abort = new AbortController();
-    const firstRunnerStop = vi.fn(async () => undefined);
-    const secondRunnerStop = vi.fn(async () => undefined);
-    createTelegramBotMock.mockReturnValue(makeBot());
-
-    let firstTaskResolve: (() => void) | undefined;
-    const firstTask = new Promise<void>((resolve) => {
-      firstTaskResolve = resolve;
-    });
-    let cycle = 0;
-    runMock.mockImplementation(() => {
-      cycle += 1;
-      if (cycle === 1) {
-        return {
-          task: () => firstTask,
-          stop: async () => {
-            await firstRunnerStop();
-            firstTaskResolve?.();
-          },
-          isRunning: () => false,
-        };
-      }
-      return {
-        task: async () => {
-          abort.abort();
-        },
-        stop: secondRunnerStop,
-        isRunning: () => false,
-      };
-    });
-
-    const watchdogHarness = installPollingStallWatchdogHarness();
-
-    const log = vi.fn();
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-      log,
-    });
-
-    try {
-      const runPromise = session.runUntilAbort();
-      const watchdog = await watchdogHarness.waitForWatchdog();
-      watchdogHarness.setNow(150_001);
-      watchdog?.();
-      await runPromise;
-
-      expect(runMock).toHaveBeenCalledTimes(2);
-      expect(firstRunnerStop).toHaveBeenCalledTimes(1);
-      expectLogIncludes(log, "Polling stall detected");
-    } finally {
-      watchdogHarness.restore();
-    }
-  });
-
-  it("honors a custom polling stall threshold", async () => {
-    const abort = new AbortController();
-    const botStop = vi.fn(async () => undefined);
-    const runnerStop = vi.fn(async () => undefined);
-    mockBotCapturingApiMiddleware(botStop);
-    const resolveFirstTask = mockLongRunningPollingCycle(runnerStop);
-    const watchdogHarness = installPollingStallWatchdogHarness([0, 0]);
-
-    const log = vi.fn();
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-      log,
-      stallThresholdMs: 180_000,
-    });
-
-    try {
-      const runPromise = session.runUntilAbort();
-      const watchdog = await watchdogHarness.waitForWatchdog();
-      watchdog?.();
-
-      expect(runnerStop).not.toHaveBeenCalled();
-      expect(botStop).not.toHaveBeenCalled();
-      expectLogExcludes(log, "Polling stall detected");
-
-      abort.abort();
-      resolveFirstTask();
-      await runPromise;
-    } finally {
-      watchdogHarness.restore();
-    }
-  });
-
-  it("rebuilds the transport after a stalled polling cycle", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const abort = new AbortController();
-    const firstBot = makeBot();
-    const secondBot = makeBot();
-    createTelegramBotMock.mockReturnValueOnce(firstBot).mockReturnValueOnce(secondBot);
-
-    let firstTaskResolve: (() => void) | undefined;
-    const firstTask = new Promise<void>((resolve) => {
-      firstTaskResolve = resolve;
-    });
-    let cycle = 0;
-    runMock.mockImplementation(() => {
-      cycle += 1;
-      if (cycle === 1) {
-        return {
-          task: () => firstTask,
-          stop: async () => {
-            firstTaskResolve?.();
-          },
-          isRunning: () => true,
-        };
-      }
-      return {
-        task: async () => {
-          abort.abort();
-        },
-        stop: vi.fn(async () => undefined),
-        isRunning: () => false,
-      };
-    });
-
-    const watchdogHarness = installPollingStallWatchdogHarness();
-
-    const transport1 = {
-      fetch: globalThis.fetch,
-      sourceFetch: globalThis.fetch,
-      close: vi.fn(async () => undefined),
-    };
-    const transport2 = {
-      fetch: globalThis.fetch,
-      sourceFetch: globalThis.fetch,
-      close: vi.fn(async () => undefined),
-    };
-    const createTelegramTransport = vi.fn(() => transport2);
-
-    try {
-      const session = new TelegramPollingSession({
-        token: "tok",
-        config: {},
-        accountId: "default",
-        runtime: undefined,
-        proxyFetch: undefined,
-        abortSignal: abort.signal,
-        runnerOptions: {},
-        getLastUpdateId: () => null,
-        persistUpdateId: async () => undefined,
-        log: () => undefined,
-        telegramTransport: transport1,
-        createTelegramTransport,
-      });
-
-      const runPromise = session.runUntilAbort();
-      const watchdog = await watchdogHarness.waitForWatchdog();
-      watchdogHarness.setNow(150_001);
-      watchdog?.();
-      await runPromise;
-
-      expectTelegramBotTransportSequence(transport1, transport2);
-      expect(createTelegramTransport).toHaveBeenCalledTimes(1);
-    } finally {
-      watchdogHarness.restore();
-      vi.useRealTimers();
-    }
-  });
-
-  it("rebuilds the transport after a recoverable polling error", async () => {
-    const abort = new AbortController();
-    const recoverableError = new Error("recoverable polling error");
-    const transport1 = makeTelegramTransport();
-    const transport2 = makeTelegramTransport();
-    const createTelegramTransport = vi.fn(() => transport2);
-    createTelegramBotMock.mockReturnValueOnce(makeBot()).mockReturnValueOnce(makeBot());
-    mockRestartAfterPollingError(recoverableError, abort);
-
-    const session = createPollingSessionWithTransportRestart({
-      abortSignal: abort.signal,
-      telegramTransport: transport1,
-      createTelegramTransport,
-    });
-
-    await session.runUntilAbort();
-
-    expectTelegramBotTransportSequence(transport1, transport2);
-    expect(createTelegramTransport).toHaveBeenCalledTimes(1);
-  });
-
-  it("starts polling when webhook cleanup times out during startup", async () => {
-    const abort = new AbortController();
-    const cleanupError = new Error("Telegram deleteWebhook timed out after 15000ms");
-    const bot = makeBot();
-    bot.api.deleteWebhook.mockRejectedValueOnce(cleanupError);
+    const bot = makeIsolatedBot({ deleteWebhook: cleanup });
     createTelegramBotMock.mockReturnValueOnce(bot);
-    runMock.mockReturnValueOnce({
+    const createWorker = vi.fn(() => ({
       task: async () => {
         abort.abort();
       },
-      stop: vi.fn(async () => undefined),
-      isRunning: () => false,
-    });
-
+      stop: async () => {},
+    }));
     const session = createPollingSession({
       abortSignal: abort.signal,
+      ingress: { createWorker },
     });
-
     await session.runUntilAbort();
-
-    expect(bot.api.deleteWebhook).toHaveBeenCalledTimes(1);
-    expect(runMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not trigger stall restart shortly after a getUpdates error", async () => {
-    const abort = new AbortController();
-    const botStop = vi.fn(async () => undefined);
-    const runnerStop = vi.fn(async () => undefined);
-    const getApiMiddleware = mockBotCapturingApiMiddleware(botStop);
-    const resolveFirstTask = mockLongRunningPollingCycle(runnerStop);
-
-    const watchdogHarness = installPollingStallWatchdogHarness([0, 0, 1, 30_000]);
-
-    const log = vi.fn();
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-      log,
-    });
-
-    try {
-      const runPromise = session.runUntilAbort();
-      const watchdog = await watchdogHarness.waitForWatchdog();
-
-      const apiMiddleware = getApiMiddleware();
-      if (apiMiddleware) {
-        const failedGetUpdates = vi.fn(async () => {
-          throw new Error("Network request for 'getUpdates' failed!");
-        });
-        await expect(apiMiddleware(failedGetUpdates, "getUpdates", { offset: 1 })).rejects.toThrow(
-          "Network request for 'getUpdates' failed!",
-        );
-      }
-
-      watchdog?.();
-
-      expect(runnerStop).not.toHaveBeenCalled();
-      expect(botStop).not.toHaveBeenCalled();
-      expectLogExcludes(log, "Polling stall detected");
-
-      abort.abort();
-      resolveFirstTask();
-      await runPromise;
-    } finally {
-      watchdogHarness.restore();
-    }
-  });
-
-  it("publishes polling liveness after getUpdates succeeds", async () => {
-    const abort = new AbortController();
-    const botStop = vi.fn(async () => undefined);
-    const runnerStop = vi.fn(async () => undefined);
-    const setStatus = vi.fn();
-    const getApiMiddleware = mockBotCapturingApiMiddleware(botStop);
-    const resolveFirstTask = mockLongRunningPollingCycle(runnerStop);
-
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-      setStatus,
-    });
-
-    const runPromise = session.runUntilAbort();
-
-    const apiMiddleware = await waitForApiMiddleware(getApiMiddleware);
-    const fakeGetUpdates = vi.fn(async () => []);
-    await apiMiddleware(fakeGetUpdates, "getUpdates", { offset: 1 });
-
-    expect(setStatus).toHaveBeenCalledWith({
-      mode: "polling",
-      connected: false,
-      lastConnectedAt: null,
-      lastEventAt: null,
-      lastTransportActivityAt: null,
-    });
-    const connectedPatch = statusPatches(setStatus).find((patch) => patch.connected === true);
-    expectPollingConnectedPatch(connectedPatch);
-    expect(connectedPatch?.lastConnectedAt).toBeTypeOf("number");
-    expect(connectedPatch?.lastEventAt).toBeTypeOf("number");
-    expect(connectedPatch?.lastTransportActivityAt).toBeTypeOf("number");
-    expect(connectedPatch?.lastError).toBeNull();
-    expect(connectedPatch?.lastConnectedAt).toBe(connectedPatch?.lastEventAt);
-    expect(connectedPatch?.lastTransportActivityAt).toBe(connectedPatch?.lastEventAt);
-
-    abort.abort();
-    resolveFirstTask();
-    await runPromise;
-
-    expect(setStatus).toHaveBeenLastCalledWith({
-      mode: "polling",
-      connected: false,
-    });
-  });
-
-  it("drains Telegram delivery queue after getUpdates confirms polling reconnect", async () => {
-    const abort = new AbortController();
-    const botStop = vi.fn(async () => undefined);
-    const runnerStop = vi.fn(async () => undefined);
-    const getApiMiddleware = mockBotCapturingApiMiddleware(botStop);
-    const resolveFirstTask = mockLongRunningPollingCycle(runnerStop);
-
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-    });
-
-    const runPromise = session.runUntilAbort();
-    const apiMiddleware = await waitForApiMiddleware(getApiMiddleware);
-    await apiMiddleware(
-      vi.fn(async () => []),
-      "getUpdates",
-      { offset: 1 },
-    );
-
-    await waitForTelegramTestState(() =>
-      expect(drainPendingDeliveriesMock).toHaveBeenCalledTimes(1),
-    );
-    const drain = expectDrainPendingDeliveriesCall();
-    expect(drain.drainKey).toBe("telegram:default");
-    expect(drain.logLabel).toBe("Telegram reconnect drain");
-    expect(drain.selectEntry({ channel: "telegram" }, Date.now())).toEqual({
-      match: true,
-      bypassBackoff: false,
-    });
-    expect(
-      drain.selectEntry(
-        {
-          channel: "telegram",
-          accountId: "default",
-          lastError: "Network request for 'sendMessage' failed!",
-        },
-        Date.now(),
-      ),
-    ).toEqual({
-      match: true,
-      bypassBackoff: false,
-    });
-    expect(drain.selectEntry({ channel: "telegram", accountId: "alerts" }, Date.now()).match).toBe(
-      false,
-    );
-    expect(drain.selectEntry({ channel: "whatsapp" }, Date.now()).match).toBe(false);
-
-    abort.abort();
-    resolveFirstTask();
-    await runPromise;
-  });
-
-  it("throttles healthy delivery drains and re-arms after polling errors", async () => {
-    const abort = new AbortController();
-    const botStop = vi.fn(async () => undefined);
-    const runnerStop = vi.fn(async () => undefined);
-    const getApiMiddleware = mockBotCapturingApiMiddleware(botStop);
-    const resolveFirstTask = mockLongRunningPollingCycle(runnerStop);
-
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-    });
-
-    const runPromise = session.runUntilAbort();
-    const apiMiddleware = await waitForApiMiddleware(getApiMiddleware);
-    await apiMiddleware(
-      vi.fn(async () => []),
-      "getUpdates",
-      { offset: 1 },
-    );
-    await apiMiddleware(
-      vi.fn(async () => []),
-      "getUpdates",
-      { offset: 2 },
-    );
-
-    await waitForTelegramTestState(() =>
-      expect(drainPendingDeliveriesMock).toHaveBeenCalledTimes(1),
-    );
-    await apiMiddleware(
-      vi.fn(async () => []),
-      "getUpdates",
-      { offset: 3 },
-    );
-    await waitForTelegramTestState(() =>
-      expect(drainPendingDeliveriesMock).toHaveBeenCalledTimes(1),
-    );
-    await expect(
-      apiMiddleware(
-        vi.fn(async () => {
-          throw new Error("offline");
-        }),
-        "getUpdates",
-        { offset: 4 },
-      ),
-    ).rejects.toThrow("offline");
-    await apiMiddleware(
-      vi.fn(async () => []),
-      "getUpdates",
-      { offset: 5 },
-    );
-    await waitForTelegramTestState(() =>
-      expect(drainPendingDeliveriesMock).toHaveBeenCalledTimes(2),
-    );
-
-    abort.abort();
-    resolveFirstTask();
-    await runPromise;
-  });
-
-  it("keeps polling marked connected across recoverable restart cycles", async () => {
-    const abort = new AbortController();
-    const recoverableError = new Error("recoverable polling error");
-    const setStatus = vi.fn();
-    let apiMiddleware: TelegramApiMiddleware | undefined;
-    const bot = {
-      api: {
-        deleteWebhook: vi.fn(async () => true),
-        getUpdates: vi.fn(async () => []),
-        config: {
-          use: vi.fn((fn: TelegramApiMiddleware) => {
-            apiMiddleware = fn;
-          }),
-        },
-      },
-      stop: vi.fn(async () => undefined),
-    };
-    createTelegramBotMock.mockReturnValue(bot);
-
-    let cycle = 0;
-    runMock.mockImplementation(() => {
-      cycle += 1;
-      if (cycle === 1) {
-        return {
-          task: async () => {
-            const middleware = apiMiddleware;
-            if (!middleware) {
-              throw new Error("Telegram API middleware was not installed");
-            }
-            await middleware(
-              vi.fn(async () => []),
-              "getUpdates",
-              { offset: 1 },
-            );
-            throw recoverableError;
-          },
-          stop: vi.fn(async () => undefined),
-          isRunning: () => false,
-        };
-      }
-      return {
-        task: async () => {
-          abort.abort();
-        },
-        stop: vi.fn(async () => undefined),
-        isRunning: () => false,
-      };
-    });
-
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-      setStatus,
-    });
-
-    await session.runUntilAbort();
-
-    expect(runMock).toHaveBeenCalledTimes(2);
-    expectPollingConnectedPatch(statusPatches(setStatus).find((patch) => patch.connected === true));
-    const disconnectedPatches = statusPatches(setStatus).filter(
-      (patch) => patch.connected === false,
-    );
-    expect(disconnectedPatches).toHaveLength(2);
-    expect(disconnectedPatches[0]?.mode).toBe("polling");
-    expect(disconnectedPatches[0]?.lastConnectedAt).toBeNull();
-    expect(disconnectedPatches[0]?.lastEventAt).toBeNull();
-    expect(disconnectedPatches[0]?.lastTransportActivityAt).toBeNull();
-    expect(disconnectedPatches[1]).toEqual({
-      mode: "polling",
-      connected: false,
-    });
-  });
-
-  it("triggers stall restart even after a non-getUpdates API call succeeds", async () => {
-    const abort = new AbortController();
-    const botStop = vi.fn(async () => undefined);
-    const runnerStop = vi.fn(async () => undefined);
-    const getApiMiddleware = mockBotCapturingApiMiddleware(botStop);
-    const resolveFirstTask = mockLongRunningPollingCycle(runnerStop);
-
-    const watchdogHarness = installPollingStallWatchdogHarness();
-
-    const log = vi.fn();
-    const setStatus = vi.fn();
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-      log,
-      setStatus,
-    });
-
-    try {
-      const runPromise = session.runUntilAbort();
-      const watchdog = await watchdogHarness.waitForWatchdog();
-
-      const apiMiddleware = getApiMiddleware();
-      if (apiMiddleware) {
-        watchdogHarness.setNow(0);
-        await apiMiddleware(
-          vi.fn(async () => []),
-          "getUpdates",
-          { offset: 1 },
-        );
-
-        watchdogHarness.setNow(150_001);
-        const fakePrev = vi.fn(async () => ({ ok: true }));
-        await apiMiddleware(fakePrev, "sendMessage", { chat_id: 123, text: "hello" });
-      }
-
-      watchdogHarness.setNow(150_001);
-      watchdog?.();
-      await Promise.resolve();
-
-      expect(runnerStop).toHaveBeenCalledTimes(1);
-      expect(botStop).toHaveBeenCalledTimes(1);
-      expectLogIncludes(log, "Polling stall detected");
-
-      abort.abort();
-      resolveFirstTask();
-      await runPromise;
-
-      // The stall must reach channel status, not just the gateway log.
-      expect(
-        statusPatches(setStatus).some(
-          (patch) =>
-            patch.connected === false && String(patch.lastError).includes("Polling stall detected"),
-        ),
-      ).toBe(true);
-    } finally {
-      watchdogHarness.restore();
-    }
-  });
-
-  it("rebuilds the transport after a getUpdates conflict to force a fresh TCP socket", async () => {
-    // Regression for #69787: Telegram-side session termination returns 409
-    // and the previous behavior retried on the same HTTP keep-alive socket,
-    // which Telegram repeatedly terminated as the "old" session — producing
-    // a sustained low-rate 409 loop. The polling session must now mark the
-    // transport dirty on 409 so the next cycle uses a fresh connection.
-    const abort = new AbortController();
-    const conflictError = Object.assign(
-      new Error("Conflict: terminated by other getUpdates request"),
-      {
-        error_code: 409,
-        method: "getUpdates",
-      },
-    );
-    const transport1 = makeTelegramTransport();
-    const transport2 = makeTelegramTransport();
-    const createTelegramTransport = vi
-      .fn<() => ReturnType<typeof makeTelegramTransport>>()
-      .mockReturnValueOnce(transport2);
-    createTelegramBotMock.mockReturnValueOnce(makeBot()).mockReturnValueOnce(makeBot());
-    isRecoverableTelegramNetworkErrorMock.mockReturnValue(false);
-    mockRestartAfterPollingError(conflictError, abort);
-
-    const session = createPollingSessionWithTransportRestart({
-      abortSignal: abort.signal,
-      telegramTransport: transport1,
-      createTelegramTransport,
-    });
-
-    await session.runUntilAbort();
-
-    expect(createTelegramTransport).toHaveBeenCalledTimes(1);
-    expectTelegramBotTransportSequence(transport1, transport2);
-    // The stale transport is closed by the dirty-rebuild; the new transport
-    // is closed when dispose() fires on session exit.
-    expect(transport1.close).toHaveBeenCalledTimes(1);
-    expect(transport2.close).toHaveBeenCalledTimes(1);
-  });
-
-  it("logs an actionable duplicate-poller hint for getUpdates conflicts", async () => {
-    const abort = new AbortController();
-    const log = vi.fn();
-    const setStatus = vi.fn();
-    const conflictError = Object.assign(
-      new Error("Conflict: terminated by other getUpdates request"),
-      {
-        error_code: 409,
-        method: "getUpdates",
-      },
-    );
-    createTelegramBotMock.mockReturnValueOnce(makeBot()).mockReturnValueOnce(makeBot());
-    isRecoverableTelegramNetworkErrorMock.mockReturnValue(false);
-    mockRestartAfterPollingError(conflictError, abort);
-
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-      log,
-      setStatus,
-    });
-
-    await session.runUntilAbort();
-
-    expectLogIncludes(log, "Another OpenClaw gateway, script, or Telegram poller");
-    // The hint must reach channel status, not just the gateway log.
-    expect(
-      statusPatches(setStatus).some(
-        (patch) =>
-          patch.connected === false && String(patch.lastError).includes("Another OpenClaw gateway"),
-      ),
-    ).toBe(true);
-  });
-
-  it("logs polling cycle start after a transport rebuild", async () => {
-    const abort = new AbortController();
-    const log = vi.fn();
-    const recoverableError = new Error("recoverable polling error");
-    const transport1 = makeTelegramTransport();
-    const transport2 = makeTelegramTransport();
-    const createTelegramTransport = vi
-      .fn<() => ReturnType<typeof makeTelegramTransport>>()
-      .mockReturnValueOnce(transport2);
-    createTelegramBotMock.mockReturnValueOnce(makeBot()).mockReturnValueOnce(makeBot());
-    mockRestartAfterPollingError(recoverableError, abort);
-
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-      log,
-      telegramTransport: transport1,
-      createTelegramTransport,
-    });
-
-    await session.runUntilAbort();
-
-    expectLogIncludes(log, "rebuilding transport for next polling cycle");
-    expectLogIncludes(log, "polling cycle started");
-  });
-
-  it("closes the transport once when runUntilAbort exits normally", async () => {
-    const abort = new AbortController();
-    const transport = makeTelegramTransport();
-    createTelegramBotMock.mockReturnValueOnce(makeBot());
-    runMock.mockReturnValueOnce({
-      task: async () => {
-        abort.abort();
-      },
-      stop: vi.fn(async () => undefined),
-      isRunning: () => false,
-    });
-
-    const session = createPollingSession({
-      abortSignal: abort.signal,
-      telegramTransport: transport,
-    });
-
-    await session.runUntilAbort();
-
-    expect(transport.close).toHaveBeenCalledTimes(1);
-  });
-
-  it("closes the stale transport when a rebuild replaces it", async () => {
-    const abort = new AbortController();
-    const recoverableError = new Error("recoverable polling error");
-    const transport1 = makeTelegramTransport();
-    const transport2 = makeTelegramTransport();
-    const createTelegramTransport = vi
-      .fn<() => ReturnType<typeof makeTelegramTransport>>()
-      .mockReturnValueOnce(transport2);
-    createTelegramBotMock.mockReturnValueOnce(makeBot()).mockReturnValueOnce(makeBot());
-    mockRestartAfterPollingError(recoverableError, abort);
-
-    const session = createPollingSessionWithTransportRestart({
-      abortSignal: abort.signal,
-      telegramTransport: transport1,
-      createTelegramTransport,
-    });
-
-    await session.runUntilAbort();
-
-    // Dirty-rebuild closes transport1 (fire-and-forget via #closeTransportAsync).
-    // dispose() closes transport2 since it becomes the held transport after the rebuild.
-    expect(transport1.close).toHaveBeenCalled();
-    expect(transport2.close).toHaveBeenCalled();
+    expect(cleanup).toHaveBeenCalledOnce();
+    expect(createWorker).toHaveBeenCalledOnce();
+    expect(cleanup).toHaveBeenCalledBefore(createWorker);
+    expect(bot.stop).toHaveBeenCalledOnce();
   });
 });
-
-function toLintErrorObject(value: unknown, fallbackMessage: string): Error {
-  if (value instanceof Error) {
-    return value;
-  }
-  if (typeof value === "string") {
-    return new Error(value);
-  }
-  const error = new Error(fallbackMessage, { cause: value });
-  if ((typeof value === "object" && value !== null) || typeof value === "function") {
-    Object.assign(error, value);
-  }
-  return error;
-}
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

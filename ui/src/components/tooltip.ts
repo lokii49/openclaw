@@ -1,419 +1,327 @@
-// Control UI adapter for Web Awesome tooltips. OpenClaw keeps its terse
-// wrapper API; Web Awesome owns popup positioning, rendering, and dismissal.
-import "@awesome.me/webawesome/dist/components/tooltip/tooltip.js";
-import type WaTooltip from "@awesome.me/webawesome/dist/components/tooltip/tooltip.js";
-import { css, html } from "lit";
-import { property, query } from "lit/decorators.js";
-import { OpenClawLitElement } from "../lit/openclaw-element.ts";
+import { listen } from "../lib/reactive/listener.ts";
+import { isTooltipTriggerElement } from "./tooltip-content.ts";
+import { observeTooltipContent } from "./tooltip-mutations.ts";
+import { TooltipOwner, consumeTooltipEscape, type TooltipPolicyProps } from "./tooltip-owner.ts";
 
-const HOVER_DELAY = 150;
-const TOUCH_DELAY = 450;
-const TOUCH_VISIBLE = 900;
+export { consumeTooltipEscape };
+
+export interface TooltipRuntime {
+  request(open: boolean): boolean;
+  update(): void;
+  retire(): void;
+  dispose(): void;
+}
+
 const SKIP_DELAY = 300;
-const MOVE_LIMIT = 10;
 
-let nextTooltipId = 0;
+class TooltipProvider extends HTMLElement {
+  delayed = true;
+  #focusInput: "keyboard" | "pointer" = "keyboard";
+  #skipDelayTimer: number | null = null;
+  #stopListeners: (() => void)[] = [];
 
-function createTooltipId() {
-  nextTooltipId += 1;
-  return `openclaw-tooltip-${nextTooltipId}`;
-}
-
-function normalizeTooltipText(text: string) {
-  return text.replace(/\s+/gu, " ").trim();
-}
-
-class TooltipProvider extends OpenClawLitElement {
-  @property({ type: Number }) delay = HOVER_DELAY;
-  @property({ type: Number }) skipDelay = SKIP_DELAY;
-  @property({ type: Number }) touchDelay = TOUCH_DELAY;
-
-  private activeTooltip: Tooltip | null = null;
-  private delayed = true;
-  private skipDelayTimer: number | null = null;
-
-  override connectedCallback() {
-    super.connectedCallback();
+  connectedCallback() {
     this.style.display = "contents";
+    this.#focusInput = "keyboard";
+    this.#stopListeners = [
+      listen(this.ownerDocument, "keydown", this.#handleDocumentKeyDown, true),
+      listen(this.ownerDocument, "pointerdown", this.#handleDocumentPointerDown, true),
+    ];
   }
 
-  override disconnectedCallback() {
-    const activeTooltip = this.activeTooltip;
-    this.activeTooltip = null;
-    activeTooltip?.closeFromProvider();
-    this.clearSkipDelayTimer();
+  disconnectedCallback() {
+    this.#stopListeners.splice(0).forEach((stop) => stop());
+    TooltipOwner.closeForProvider(this);
+    this.#clearSkipDelayTimer();
     this.delayed = true;
-    super.disconnectedCallback();
   }
 
-  openTooltip(tooltip: Tooltip) {
-    if (this.activeTooltip && this.activeTooltip !== tooltip) {
-      this.activeTooltip.closeFromProvider();
-    }
-    this.activeTooltip = tooltip;
+  focusOpensTooltip() {
+    return this.#focusInput === "keyboard";
+  }
+
+  openTooltip() {
     this.delayed = false;
-    this.clearSkipDelayTimer();
+    this.#clearSkipDelayTimer();
   }
 
-  closeTooltip(tooltip: Tooltip) {
-    if (this.activeTooltip !== tooltip) {
-      return;
-    }
-    this.activeTooltip = null;
-    this.clearSkipDelayTimer();
-    if (this.skipDelay <= 0) {
+  closeTooltip() {
+    this.#clearSkipDelayTimer();
+    this.#skipDelayTimer = window.setTimeout(() => {
+      this.#skipDelayTimer = null;
       this.delayed = true;
-      return;
-    }
-    this.skipDelayTimer = window.setTimeout(() => {
-      this.skipDelayTimer = null;
-      this.delayed = true;
-    }, this.skipDelay);
+    }, SKIP_DELAY);
   }
 
-  shouldDelayOpen() {
-    return this.delayed;
-  }
-
-  private clearSkipDelayTimer() {
-    if (this.skipDelayTimer !== null) {
-      window.clearTimeout(this.skipDelayTimer);
-      this.skipDelayTimer = null;
+  #clearSkipDelayTimer() {
+    if (this.#skipDelayTimer !== null) {
+      window.clearTimeout(this.#skipDelayTimer);
+      this.#skipDelayTimer = null;
     }
   }
 
-  override render() {
-    return html`<slot></slot>`;
-  }
+  readonly #handleDocumentKeyDown = (event: KeyboardEvent) => {
+    if (!["Alt", "Control", "Meta", "Shift"].includes(event.key)) {
+      this.#focusInput = "keyboard";
+    }
+  };
+
+  readonly #handleDocumentPointerDown = () => {
+    this.#focusInput = "pointer";
+  };
 }
 
-class Tooltip extends OpenClawLitElement {
-  @property() content = "";
+const defaults = {
+  content: "",
+  placement: undefined,
+  closeDelay: 100,
+  hoverDismissDelay: undefined,
+  delay: undefined,
+  describe: true,
+  descriptionTarget: undefined,
+  pointerThrough: false,
+  autoSize: false,
+  disabled: false,
+  openOnClick: false,
+  anchor: null,
+};
+const attributes = new Map([
+  ["content", "content"],
+  ["placement", "placement"],
+  ["closedelay", "closeDelay"],
+  ["hoverdismissdelay", "hoverDismissDelay"],
+  ["delay", "delay"],
+  ["describe", "describe"],
+  ["auto-size", "autoSize"],
+  ["disabled", "disabled"],
+  ["open-on-click", "openOnClick"],
+]);
+type MountTooltipView = typeof import("./solid/tooltip.tsx").mountTooltipView;
+let viewImport: Promise<MountTooltipView> | undefined;
 
-  @query("wa-tooltip") private webAwesomeTooltip?: WaTooltip;
+export class TooltipElement extends HTMLElement implements TooltipPolicyProps {
+  static observedAttributes = [...attributes.keys()];
+  declare content: string;
+  declare placement: TooltipPolicyProps["placement"];
+  declare closeDelay: number;
+  declare hoverDismissDelay: number | undefined;
+  declare delay: number | undefined;
+  declare describe: boolean;
+  declare descriptionTarget: TooltipPolicyProps["descriptionTarget"];
+  declare pointerThrough: boolean;
+  declare autoSize: boolean;
+  declare disabled: boolean;
+  declare openOnClick: boolean;
+  declare anchor: HTMLElement | SVGElement | null;
 
-  private triggerElement: HTMLElement | null = null;
-  private openTimer: number | null = null;
-  private touchTimer: number | null = null;
-  private touchCloseTimer: number | null = null;
-  private touchStart: { x: number; y: number } | null = null;
-  private suppressPointerFocus = false;
-  private describedBy: string | null = null;
-  private descriptionCaptured = false;
-  private descriptionElement: HTMLSpanElement | null = null;
-  private tooltipProvider: TooltipProvider | null = null;
-  private readonly tooltipId = createTooltipId();
-  private readonly descriptionId = `${this.tooltipId}-description`;
+  readonly #values = new Map<string, unknown>(Object.entries(defaults));
+  readonly #triggerSlot: HTMLSlotElement;
+  readonly #contentSlot: HTMLSlotElement;
+  readonly #surface: HTMLDivElement;
+  readonly #rich: HTMLSpanElement;
+  readonly #owner: TooltipOwner;
+  #stopChildren: (() => void) | undefined;
+  #stopListeners: (() => void)[] = [];
+  #runtime: TooltipRuntime | undefined;
+  #pendingUpdate: Promise<boolean> | undefined;
+  #loading: Promise<boolean> | undefined;
+  #wanted = false;
 
-  static override styles = css`
-    :host {
-      display: contents;
+  constructor() {
+    super();
+    for (const [key, value] of Object.entries(defaults)) {
+      const initial = Object.hasOwn(this, key) ? Reflect.get(this, key) : value;
+      this.#values.set(key, initial);
+      Object.defineProperty(this, key, {
+        configurable: true,
+        get: () => this.#values.get(key),
+        set: (next: unknown) => {
+          if (!Object.is(this.#values.get(key), next)) {
+            this.#values.set(key, next);
+            this.#scheduleUpdate();
+          }
+        },
+      });
     }
+    const root = this.attachShadow({ mode: "open" });
+    this.#triggerSlot = this.ownerDocument.createElement("slot");
+    this.#surface = this.ownerDocument.createElement("div");
+    this.#surface.className = "oc-overlay tooltip-surface";
+    this.#surface.setAttribute("popover", "manual");
+    this.#surface.setAttribute("role", "tooltip");
+    this.#surface.dataset.phase = "hidden";
+    this.#surface.inert = true;
+    this.#rich = this.ownerDocument.createElement("span");
+    this.#rich.className = "tooltip-rich-content";
+    this.#rich.setAttribute("inert", "");
+    this.#contentSlot = this.ownerDocument.createElement("slot");
+    this.#contentSlot.name = "content";
+    this.#rich.append(this.#contentSlot);
+    this.#surface.append(this.#rich);
+    root.append(this.#triggerSlot, this.#surface);
+    this.#owner = new TooltipOwner(this, {
+      props: () => this,
+      trigger: () =>
+        this.#triggerSlot.assignedElements({ flatten: true }).find(isTooltipTriggerElement) ?? null,
+      richContent: () => this.#contentSlot.assignedNodes({ flatten: true }),
+      richContainer: () => this.#rich,
+      surface: this.#surface,
+      preview: (anchor, content) => {
+        this.anchor = anchor;
+        this.content = content;
+      },
+      retire: () => this.#retire(),
+      requestOpen: (open) => this.#requestOpen(open),
+    });
+    this.#surface.id = this.#owner.id;
+  }
 
-    wa-tooltip {
-      --max-width: min(260px, calc(100vw - 16px));
-      font-family: var(--font-body);
-    }
+  get updateComplete(): Promise<boolean> {
+    return this.#pendingUpdate
+      ? this.#pendingUpdate.then(() => this.#loading ?? true)
+      : (this.#loading ?? Promise.resolve(true));
+  }
 
-    wa-tooltip::part(body) {
-      padding: 7px 9px;
-      border: 1px solid color-mix(in srgb, var(--border-strong) 84%, transparent);
-      border-radius: var(--radius-md);
-      background: color-mix(in srgb, var(--card) 94%, black 6%);
-      box-shadow: var(--shadow-md);
-      color: var(--text);
-      font-size: 12px;
-      font-weight: 500;
-      line-height: 1.35;
-      text-align: center;
-      overflow-wrap: anywhere;
-      white-space: pre-line;
-    }
-  `;
-
-  override connectedCallback() {
-    super.connectedCallback();
-    this.tooltipProvider = this.closest<TooltipProvider>("openclaw-tooltip-provider");
+  connectedCallback() {
     this.style.display = "contents";
-  }
-
-  protected override updated() {
-    this.attachTrigger();
-    this.syncWebAwesomeTooltip();
-  }
-
-  override disconnectedCallback() {
-    this.close();
-    this.tooltipProvider = null;
-    this.detachTrigger();
-    super.disconnectedCallback();
-  }
-
-  private get provider() {
-    return this.tooltipProvider ?? this.closest<TooltipProvider>("openclaw-tooltip-provider");
-  }
-
-  private get hoverDelay() {
-    return Math.max(0, this.provider?.delay ?? HOVER_DELAY);
-  }
-
-  private get touchDelay() {
-    return Math.max(0, this.provider?.touchDelay ?? TOUCH_DELAY);
-  }
-
-  private attachTrigger() {
-    const slot = this.renderRoot.querySelector("slot");
-    const trigger = slot
-      ?.assignedElements({ flatten: true })
-      .find((element): element is HTMLElement => element instanceof HTMLElement);
-    if (trigger === this.triggerElement) {
-      return;
-    }
-    this.close();
-    this.detachTrigger();
-    if (!trigger) {
-      return;
-    }
-    this.triggerElement = trigger;
-    trigger.addEventListener("pointerenter", this.handlePointerEnter);
-    trigger.addEventListener("pointerleave", this.handlePointerLeave);
-    trigger.addEventListener("pointerdown", this.handlePointerDown);
-    trigger.addEventListener("pointermove", this.handlePointerMove);
-    trigger.addEventListener("pointerup", this.handlePointerUp);
-    trigger.addEventListener("pointercancel", this.handlePointerCancel);
-    trigger.addEventListener("focusin", this.handleFocusIn);
-    trigger.addEventListener("focusout", this.handleFocusOut);
-    trigger.addEventListener("click", this.handleClick, true);
-    trigger.addEventListener("keydown", this.handleKeyDown);
-    this.syncDescription();
-    this.syncWebAwesomeTooltip();
-  }
-
-  private detachTrigger() {
-    const trigger = this.triggerElement;
-    if (!trigger) {
-      return;
-    }
-    trigger.removeEventListener("pointerenter", this.handlePointerEnter);
-    trigger.removeEventListener("pointerleave", this.handlePointerLeave);
-    trigger.removeEventListener("pointerdown", this.handlePointerDown);
-    trigger.removeEventListener("pointermove", this.handlePointerMove);
-    trigger.removeEventListener("pointerup", this.handlePointerUp);
-    trigger.removeEventListener("pointercancel", this.handlePointerCancel);
-    trigger.removeEventListener("focusin", this.handleFocusIn);
-    trigger.removeEventListener("focusout", this.handleFocusOut);
-    trigger.removeEventListener("click", this.handleClick, true);
-    trigger.removeEventListener("keydown", this.handleKeyDown);
-    document.removeEventListener("pointerup", this.handleDocumentPointerUp);
-    this.suppressPointerFocus = false;
-    this.restoreDescription();
-    this.triggerElement = null;
-  }
-
-  private syncWebAwesomeTooltip() {
-    const tooltip = this.webAwesomeTooltip;
-    if (!tooltip) {
-      return;
-    }
-    tooltip.anchor = this.triggerElement;
-    tooltip.showDelay = 0;
-    tooltip.hideDelay = 0;
-  }
-
-  private readonly handlePointerEnter = (event: PointerEvent) => {
-    if (event.pointerType !== "touch") {
-      this.scheduleOpen();
-    }
-  };
-
-  private readonly handlePointerLeave = () => this.close();
-
-  private readonly handlePointerDown = (event: PointerEvent) => {
-    if (event.pointerType !== "touch") {
-      this.suppressPointerFocus = true;
-      document.removeEventListener("pointerup", this.handleDocumentPointerUp);
-      document.addEventListener("pointerup", this.handleDocumentPointerUp, { once: true });
-      this.close();
-      return;
-    }
-    this.clearTimers();
-    this.touchStart = { x: event.clientX, y: event.clientY };
-    this.touchTimer = window.setTimeout(() => {
-      this.touchTimer = null;
-      this.show();
-    }, this.touchDelay);
-  };
-
-  private readonly handlePointerMove = (event: PointerEvent) => {
-    if (
-      event.pointerType === "touch" &&
-      this.touchStart &&
-      Math.hypot(event.clientX - this.touchStart.x, event.clientY - this.touchStart.y) > MOVE_LIMIT
-    ) {
-      this.close();
-    }
-  };
-
-  private readonly handlePointerUp = (event: PointerEvent) => {
-    if (event.pointerType !== "touch") {
-      this.handleDocumentPointerUp();
-      return;
-    }
-    this.clearTouchTimer();
-    this.touchStart = null;
-    if (this.webAwesomeTooltip?.open) {
-      this.touchCloseTimer = window.setTimeout(() => this.close(), TOUCH_VISIBLE);
-    }
-  };
-
-  private readonly handlePointerCancel = () => {
-    this.handleDocumentPointerUp();
-    this.close();
-  };
-  private readonly handleFocusIn = () => {
-    if (!this.suppressPointerFocus) {
-      this.show();
-    }
-  };
-  private readonly handleFocusOut = () => this.close();
-  private readonly handleClick = () => this.close();
-  private readonly handleDocumentPointerUp = () => {
-    document.removeEventListener("pointerup", this.handleDocumentPointerUp);
-    this.suppressPointerFocus = false;
-  };
-  private readonly handleKeyDown = (event: KeyboardEvent) => {
-    if (event.key === "Escape") {
-      this.close();
-    }
-  };
-
-  private scheduleOpen() {
-    if (this.webAwesomeTooltip?.open || this.openTimer !== null || this.isRedundant()) {
-      return;
-    }
-    const delay = this.provider?.shouldDelayOpen() === false ? 0 : this.hoverDelay;
-    this.openTimer = window.setTimeout(() => {
-      this.openTimer = null;
-      this.show();
-    }, delay);
-  }
-
-  private show() {
-    const tooltip = this.webAwesomeTooltip;
-    if (!tooltip || !this.triggerElement || !this.content || this.isRedundant()) {
-      return;
-    }
-    this.clearTimers();
-    this.provider?.openTooltip(this);
-    this.syncDescription();
-    tooltip.open = true;
-  }
-
-  private close() {
-    this.clearTimers();
-    this.touchStart = null;
-    if (this.webAwesomeTooltip?.open) {
-      this.webAwesomeTooltip.open = false;
-    }
-    this.provider?.closeTooltip(this);
-  }
-
-  closeFromProvider() {
-    this.clearTimers();
-    if (this.webAwesomeTooltip?.open) {
-      this.webAwesomeTooltip.open = false;
-    }
-  }
-
-  private isRedundant() {
-    const trigger = this.triggerElement;
-    if (!trigger) {
-      return false;
-    }
-    const content = normalizeTooltipText(this.content);
-    const triggerText = normalizeTooltipText(trigger.textContent ?? "");
-    const clipsContent = [trigger, ...trigger.querySelectorAll("*")].some(
-      (element) => element instanceof HTMLElement && element.scrollWidth > element.clientWidth,
+    this.#stopListeners = [
+      listen(this.#triggerSlot, "slotchange", () => this.#owner.refresh()),
+      listen(this.#contentSlot, "slotchange", () => this.#owner.contentChanged()),
+      listen(this.#surface, "pointerenter", (event) =>
+        this.#owner.handleContentPointerEnter(event),
+      ),
+      listen(this.#surface, "pointerleave", (event) =>
+        this.#owner.handleContentPointerLeave(event),
+      ),
+      listen(this.#rich, "focusin", () => this.#owner.handleFocusIn()),
+      listen(this.#rich, "focusout", (event) => this.#owner.handleFocusOut(event)),
+    ];
+    this.#stopChildren = observeTooltipContent(
+      this.ownerDocument,
+      [this],
+      () => this.#owner.refresh(),
+      { subtree: false },
     );
-    return Boolean(content && triggerText && triggerText.includes(content) && !clipsContent);
+    this.#owner.refresh();
   }
 
-  private syncDescription() {
-    const trigger = this.triggerElement;
-    if (!trigger) {
-      return;
-    }
-    const current = trigger.getAttribute("aria-describedby");
-    if (!this.descriptionCaptured) {
-      this.describedBy = current;
-      this.descriptionCaptured = true;
-    }
-    if (!this.descriptionElement) {
-      const description = document.createElement("span");
-      description.id = this.descriptionId;
-      description.hidden = true;
-      this.append(description);
-      this.descriptionElement = description;
-    }
-    this.descriptionElement.textContent = this.content;
-    const ids = new Set((current ?? "").split(/\s+/u).filter(Boolean));
-    ids.add(this.descriptionId);
-    trigger.setAttribute("aria-describedby", [...ids].join(" "));
+  connectedMoveCallback() {}
+
+  disconnectedCallback() {
+    this.#wanted = false;
+    this.#stopListeners.splice(0).forEach((stop) => stop());
+    this.#stopChildren?.();
+    this.#stopChildren = undefined;
+    this.#owner.dispose();
+    this.#runtime?.dispose();
+    this.#runtime = undefined;
   }
 
-  private restoreDescription() {
-    if (!this.triggerElement) {
-      return;
+  attributeChangedCallback(name: string, _old: string | null, value: string | null) {
+    const key = attributes.get(name);
+    if (key) {
+      const next = ["describe", "autoSize", "disabled", "openOnClick"].includes(key)
+        ? value !== null
+        : ["closeDelay", "hoverDismissDelay", "delay"].includes(key) && value !== null
+          ? Number(value)
+          : value;
+      Reflect.set(this, key, next);
     }
-    if (this.describedBy) {
-      this.triggerElement.setAttribute("aria-describedby", this.describedBy);
+  }
+
+  previewForAnchor(anchor: HTMLElement | SVGElement, content: string, input: "pointer" | "focus") {
+    this.#owner.previewForAnchor(anchor, content, input);
+  }
+
+  focusTriggerWithoutOpening(target: HTMLElement, options?: FocusOptions) {
+    this.#owner.focusTriggerWithoutOpening(target, options);
+  }
+
+  containsRichContent(target: Node): boolean {
+    return this.#contentSlot.assignedNodes({ flatten: true }).some((node) => node.contains(target));
+  }
+
+  #scheduleUpdate() {
+    this.#pendingUpdate ??= Promise.resolve().then(() => {
+      this.#pendingUpdate = undefined;
+      if (this.isConnected) {
+        this.#owner.refresh();
+        this.#runtime?.update();
+      }
+      return true;
+    });
+  }
+
+  #retire() {
+    this.#wanted = false;
+    if (this.#runtime) {
+      this.#runtime.retire();
     } else {
-      this.triggerElement.removeAttribute("aria-describedby");
-    }
-    this.descriptionElement?.remove();
-    this.descriptionElement = null;
-    this.describedBy = null;
-    this.descriptionCaptured = false;
-  }
-
-  private clearTouchTimer() {
-    if (this.touchTimer !== null) {
-      window.clearTimeout(this.touchTimer);
-      this.touchTimer = null;
+      this.#owner.acceptedOpen(false);
     }
   }
 
-  private clearTimers() {
-    if (this.openTimer !== null) {
-      window.clearTimeout(this.openTimer);
-      this.openTimer = null;
+  #requestOpen(open: boolean): boolean {
+    this.#wanted = open;
+    if (this.#runtime) {
+      return this.#runtime.request(open);
     }
-    this.clearTouchTimer();
-    if (this.touchCloseTimer !== null) {
-      window.clearTimeout(this.touchCloseTimer);
-      this.touchCloseTimer = null;
+    if (!open) {
+      this.#owner.acceptedOpen(false);
+      return true;
     }
-  }
-
-  override render() {
-    return html`
-      <slot @slotchange=${() => this.attachTrigger()}></slot>
-      <wa-tooltip id=${this.tooltipId} trigger="manual">${this.content}</wa-tooltip>
-    `;
+    this.#owner.pendingOpen();
+    viewImport ??= import("./solid/tooltip.tsx")
+      .then((module) => module.mountTooltipView)
+      .catch((error: unknown) => {
+        viewImport = undefined;
+        throw error;
+      });
+    this.#loading ??= viewImport
+      .then((mount) => {
+        if (this.isConnected && this.#wanted) {
+          this.#runtime ??= mount(this, this.#surface, this.#rich, this.#owner);
+          if (!this.#runtime.request(true)) {
+            this.#owner.acceptedOpen(false);
+          }
+        }
+        return true;
+      })
+      .catch((error: unknown) => {
+        this.#wanted = false;
+        this.#owner.acceptedOpen(false);
+        console.warn("OpenClaw tooltip could not load.", error);
+        return false;
+      })
+      .finally(() => {
+        this.#loading = undefined;
+      });
+    return true;
   }
 }
 
-if (!customElements.get("openclaw-tooltip-provider")) {
-  customElements.define("openclaw-tooltip-provider", TooltipProvider);
+export function focusWithoutTooltip(
+  target: HTMLElement | null | undefined,
+  options?: FocusOptions,
+) {
+  const tooltip = target?.closest<TooltipElement>("openclaw-tooltip");
+  if (tooltip && target) {
+    tooltip.focusTriggerWithoutOpening(target, options);
+  } else {
+    target?.focus(options);
+  }
 }
 
 if (!customElements.get("openclaw-tooltip")) {
-  customElements.define("openclaw-tooltip", Tooltip);
+  customElements.define("openclaw-tooltip", TooltipElement);
+}
+if (!customElements.get("openclaw-tooltip-provider")) {
+  customElements.define("openclaw-tooltip-provider", TooltipProvider);
 }
 
 declare global {
   interface HTMLElementTagNameMap {
     "openclaw-tooltip-provider": TooltipProvider;
-    "openclaw-tooltip": Tooltip;
+    "openclaw-tooltip": TooltipElement;
   }
 }

@@ -1,4 +1,3 @@
-// Memory Core tests cover metadata-only CLI host propagation.
 import { Command } from "commander";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { createTestPluginApi } from "openclaw/plugin-sdk/plugin-test-api";
@@ -13,15 +12,16 @@ vi.mock("./src/cli.js", () => ({
 import plugin from "./cli-metadata.js";
 
 describe("memory-core CLI metadata", () => {
-  it("passes the bound SQLite lease host to the lazy CLI registrar", async () => {
+  it("passes the SQLite state host to the standalone CLI", async () => {
     let registrar: Parameters<OpenClawPluginApi["registerCli"]>[0] | undefined;
-    const hostWithLease = vi.fn();
+    const keyedStore = {};
+    const openKeyedStore = vi.fn(() => keyedStore);
     const acquireLocalService = vi.fn(async () => undefined);
     plugin.register(
       createTestPluginApi({
         runtime: {
           llm: { acquireLocalService },
-          state: { withLease: hostWithLease },
+          state: { openKeyedStore },
         } as unknown as OpenClawPluginApi["runtime"],
         registerCli(nextRegistrar) {
           registrar = nextRegistrar;
@@ -37,15 +37,16 @@ describe("memory-core CLI metadata", () => {
 
     expect(registerMemoryCliMock).toHaveBeenCalledWith(program, {
       acquireLocalService,
-      withLease: expect.any(Function),
+      openKeyedStore: expect.any(Function),
     });
-    const withLease = registerMemoryCliMock.mock.calls[0]?.[1]?.withLease as
-      | ((...args: unknown[]) => unknown)
+    const boundOpenKeyedStore = registerMemoryCliMock.mock.calls[0]?.[1]?.openKeyedStore as
+      | ((options: unknown) => unknown)
       | undefined;
-    if (!withLease) {
-      throw new Error("bound lease hook missing");
+    if (!boundOpenKeyedStore) {
+      throw new Error("bound SQLite state hook missing");
     }
-    withLease("options", "callback");
-    expect(hostWithLease).toHaveBeenCalledWith("options", "callback");
+    const storeOptions = { namespace: "cli-status-regression", maxEntries: 1 };
+    expect(boundOpenKeyedStore(storeOptions)).toBe(keyedStore);
+    expect(openKeyedStore).toHaveBeenCalledWith(storeOptions);
   });
 });

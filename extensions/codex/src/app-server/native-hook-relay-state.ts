@@ -1,32 +1,60 @@
+import { addAbortListener } from "node:events";
+
 type PendingUnregister = {
-  timeout: ReturnType<typeof setTimeout>;
+  cancel: () => void;
   unregister: () => void;
 };
 
 const pending = new Set<PendingUnregister>();
+const closing = new Set<Promise<void>>();
 
-/** Owns delayed hook-relay cleanup across runtime scheduling and test teardown. */
 export const nativeHookRelayUnregisterQueue = {
-  add(entry: PendingUnregister): void {
+  schedule(
+    relay: { childRouteSignal: AbortSignal; unregister(): void; drain(): Promise<void> },
+    delayMs: number,
+  ): void {
+    if (relay.childRouteSignal.aborted) {
+      nativeHookRelayUnregisterQueue.track(relay.drain());
+      return;
+    }
+    const cancel = () => {
+      pending.delete(entry);
+      clearTimeout(timeout);
+      listener[Symbol.dispose]();
+    };
+    const unregister = () => {
+      cancel();
+      relay.unregister();
+      nativeHookRelayUnregisterQueue.track(relay.drain());
+    };
+    const entry = { cancel, unregister };
+    const timeout = setTimeout(unregister, delayMs);
+    const listener = addAbortListener(relay.childRouteSignal, () => {
+      cancel();
+      nativeHookRelayUnregisterQueue.track(relay.drain());
+    });
     pending.add(entry);
+    timeout.unref();
   },
-  delete(entry: PendingUnregister): boolean {
-    return pending.delete(entry);
+  track(operation: Promise<void>): void {
+    closing.add(operation);
+    void operation.then(
+      () => closing.delete(operation),
+      () => closing.delete(operation),
+    );
   },
-  flush(): void {
-    while (pending.size > 0) {
-      const entry = pending.values().next().value;
-      if (!entry) {
-        return;
-      }
-      clearTimeout(entry.timeout);
+  async flush(): Promise<void> {
+    for (const entry of pending) {
       entry.unregister();
     }
+    await nativeHookRelayUnregisterQueue.clear();
   },
-  clear(): void {
+  async clear(): Promise<void> {
     for (const entry of pending) {
-      clearTimeout(entry.timeout);
+      entry.cancel();
     }
-    pending.clear();
+    while (closing.size > 0) {
+      await Promise.allSettled(closing);
+    }
   },
 };

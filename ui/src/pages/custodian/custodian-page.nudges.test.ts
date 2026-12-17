@@ -1,416 +1,429 @@
 /* @vitest-environment jsdom */
 
+import type { SystemAgentChatResult } from "@openclaw/gateway-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { GatewayBrowserClient } from "../../api/gateway.ts";
+import { createDeferred } from "../../../../test/helpers/promise.js";
+import { GatewayRequestError } from "../../api/gateway-connect-errors.ts";
+import { waitForSolid } from "../../test-helpers/solid-settle.ts";
 import { waitForFast } from "../../test-helpers/wait-for.ts";
-import { createContext, mountPage } from "./custodian-page.test-harness.ts";
+import { createContext, mountPage, pageHooks } from "./custodian-page.test-harness.ts";
+
+type Reply = SystemAgentChatResult;
+function chatReply(reply: string, patch: Partial<Reply> = {}): Reply {
+  return { sessionId: "custodian-session", reply, action: "none", ...patch };
+}
+
+const stoppedChannel = {
+  configured: true,
+  enabled: true,
+  running: false,
+  healthState: "not-running",
+  restartPending: false,
+  reconnectAttempts: 0,
+};
+const closedQuestion = {
+  id: "access",
+  header: "Access",
+  question: "How should OpenClaw work?",
+  options: [{ label: "Full access" }, { label: "Ask first" }],
+  isOther: false,
+};
+const discordAuthFailure = {
+  channels: { discord: { configured: true, tokenStatus: "configured_unavailable" } },
+};
+const telegramAuthFailure = {
+  channelLabels: { telegram: "Telegram" },
+  channels: { telegram: { configured: true, tokenStatus: "configured_unavailable" } },
+};
+const questionReply = (isOther = false) =>
+  chatReply("Choose one.", { question: { ...closedQuestion, isOther } });
+const nudge = (page: HTMLElement) => page.querySelector(".custodian__nudge");
+const alert = (page: HTMLElement) => page.querySelector('[role="alert"]');
+const question = (page: HTMLElement) => page.querySelector("openclaw-option-card");
+function skipQuestion(page: HTMLElement) {
+  page.querySelector<HTMLButtonElement>(".option-card__skip")!.click();
+}
+async function startNudge(page: Page, request: Parameters<typeof createContext>[0]) {
+  nudgeAction(page).click();
+  await waitForFast(() => expect(request).toHaveBeenCalledTimes(2));
+}
+function nudgeAction(page: HTMLElement) {
+  return page.querySelector<HTMLButtonElement>(".custodian__nudge-action")!;
+}
+
+const createHealthyRequest = () =>
+  vi.fn().mockResolvedValueOnce(chatReply("Everything is healthy."));
+
+type Page = Awaited<ReturnType<typeof mountPage>>["page"];
+async function send(page: Page, text: string) {
+  const input = page.querySelector<HTMLTextAreaElement>(".agent-chat__composer-combobox textarea")!;
+  input.value = text;
+  input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  await page.updateComplete;
+  page.querySelector<HTMLButtonElement>(".chat-send-btn")!.click();
+}
+async function mountCaretaker(request = createHealthyRequest()) {
+  const harness = createContext(request);
+  const { page } = await mountPage(harness.context, { onboarding: false });
+  await waitForFast(() => expect(request).toHaveBeenCalledOnce());
+  return {
+    ...harness,
+    page,
+    request,
+    health: (payload: unknown) => harness.emitGatewayEvent({ event: "health", payload }),
+    emitHealth: async (payload: unknown) => {
+      harness.emitGatewayEvent({ event: "health", payload });
+      await page.updateComplete;
+    },
+  };
+}
+
+async function mountPendingNudge<T = Reply>(payload: unknown) {
+  const pending = createDeferred<T>();
+  const request = createHealthyRequest().mockImplementationOnce(() => pending.promise);
+  const harness = await mountCaretaker(request);
+  await harness.emitHealth(payload);
+  await startNudge(harness.page, request);
+  return { ...harness, pending };
+}
+
+function rejectAfterSend(
+  _method: unknown,
+  _params: unknown,
+  options?: { onSent?: () => void },
+): Promise<never> {
+  options?.onSent?.();
+  return Promise.reject(new Error("Request failed"));
+}
 
 describe("custodian page nudges", () => {
-  beforeEach(() => {
-    vi.spyOn(crypto, "randomUUID").mockReturnValue("00000000-0000-4000-8000-000000000001");
-  });
+  beforeEach(pageHooks.stubUuid);
+  afterEach(pageHooks.teardown);
 
-  afterEach(() => {
-    document.body.replaceChildren();
-    vi.restoreAllMocks();
+  it("keeps a focused question answer usable across unrelated Gateway events", async () => {
+    const initialReply = createDeferred<SystemAgentChatResult>();
+    const request = vi
+      .fn()
+      .mockReturnValueOnce(initialReply.promise)
+      .mockResolvedValue(chatReply("Continuing."));
+    const { context, emitGatewayEvent } = createContext(request);
+    const { page } = await mountPage(context, { onboarding: false });
+    initialReply.resolve(
+      chatReply("Choose the next step.", {
+        question: {
+          id: "focused-choice",
+          header: "Next step",
+          question: "What should happen next?",
+          options: [
+            { label: "Continue", reply: "continue", recommended: true },
+            { label: "Pause", reply: "pause" },
+          ],
+        },
+      }),
+    );
+    const answer = await waitForSolid(() => {
+      const button = page.querySelector<HTMLButtonElement>('[data-option-value="Pause"]');
+      expect(button).not.toBeNull();
+      return button!;
+    });
+    answer.focus();
+    expect(document.activeElement).toBe(answer);
+
+    emitGatewayEvent({ event: "health", payload: { channels: {} } });
+    await waitForSolid(() => expect(document.activeElement).toBe(answer));
+    answer.click();
+    await waitForSolid(() =>
+      expect(request.mock.calls.at(-1)?.[1]).toMatchObject({ message: "pause" }),
+    );
   });
 
   it("shows a channel-error nudge but ignores routine events", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "control-ui-onboarding-00000000-0000-4000-8000-000000000001",
-      reply: "Everything is healthy.",
-      action: "none",
-    });
-    const { context, emitGatewayEvent } = createContext(request);
-    const { page } = await mountPage(context, { onboarding: false });
-    await waitForFast(() => expect(request).toHaveBeenCalledOnce());
+    const { page, emitGatewayEvent, emitHealth } = await mountCaretaker();
 
     emitGatewayEvent({ event: "tick", payload: { ts: Date.now() } });
     await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")).toBeNull();
+    expect(nudge(page)).toBeNull();
 
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channels: {
-          telegram: {
-            enabled: false,
-            accounts: {
-              default: {
-                configured: true,
-                enabled: false,
-                running: true,
-                connected: false,
-              },
-            },
+    await emitHealth({
+      channelLabels: { telegram: "Telegram" },
+      channels: {
+        telegram: {
+          enabled: false,
+          accounts: {
+            default: { configured: true, enabled: false, connected: false },
+            work: { configured: true, enabled: true, running: true, connected: false },
           },
         },
       },
     });
-    await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")).toBeNull();
-
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channelLabels: { telegram: "Telegram" },
-        channels: {
-          telegram: {
-            enabled: false,
-            accounts: {
-              default: { configured: true, enabled: false, connected: false },
-              work: { configured: true, enabled: true, running: true, connected: false },
-            },
-          },
-        },
-      },
-    });
-    await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")?.textContent).toContain(
-      "Telegram just disconnected",
-    );
+    expect(nudge(page)?.textContent).toContain("Telegram disconnected. Ask what happened.");
   });
 
-  it("does not report an intentionally stopped channel as disconnected", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "control-ui-onboarding-00000000-0000-4000-8000-000000000001",
-      reply: "Everything is healthy.",
-      action: "none",
-    });
-    const { context, emitGatewayEvent } = createContext(request);
-    const { page } = await mountPage(context, { onboarding: false });
-    await waitForFast(() => expect(request).toHaveBeenCalledOnce());
-
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channels: {
-          telegram: {
-            configured: true,
-            enabled: true,
-            running: false,
-            connected: false,
-            healthState: "not-running",
-            restartPending: false,
-            reconnectAttempts: 0,
-            lastStopAt: 1_700_000_000_000,
-            lastError: "connection closed during the previous run",
-          },
-        },
+  it.each([
+    {
+      name: "clean stop",
+      patch: { connected: false, lastStopAt: 1_700_000_000_000, lastError: "old error" },
+      degraded: false,
+    },
+    {
+      name: "failed restart",
+      patch: {
+        lastStopAt: 1_700_000_000_000,
+        lastStartAt: 1_700_000_001_000,
+        lastError: "failed to initialize transport",
       },
-    });
-    await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")).toBeNull();
-  });
-
-  it("does not report a recovered channel with a retained error", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "control-ui-onboarding-00000000-0000-4000-8000-000000000001",
-      reply: "Everything is healthy.",
-      action: "none",
-    });
-    const { context, emitGatewayEvent } = createContext(request);
-    const { page } = await mountPage(context, { onboarding: false });
-    await waitForFast(() => expect(request).toHaveBeenCalledOnce());
-
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channels: {
-          telegram: {
-            configured: true,
-            enabled: true,
-            running: true,
-            healthState: "healthy",
-            lastError: "connection closed during the previous run",
-          },
-        },
+      degraded: true,
+    },
+    {
+      name: "failed probe after stopping",
+      patch: {
+        lastStopAt: 1_700_000_001_000,
+        lastStartAt: 1_700_000_000_000,
+        probe: { ok: false },
       },
+      degraded: true,
+    },
+  ])("classifies $name without reviving stale channel errors", async ({ patch, degraded }) => {
+    const { page, emitHealth } = await mountCaretaker();
+    await emitHealth({
+      channelLabels: { telegram: "Telegram" },
+      channels: { telegram: { ...stoppedChannel, ...patch } },
     });
-    await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")).toBeNull();
-  });
-
-  it("reports a channel that fails before its first start", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "control-ui-onboarding-00000000-0000-4000-8000-000000000001",
-      reply: "Everything is healthy.",
-      action: "none",
-    });
-    const { context, emitGatewayEvent } = createContext(request);
-    const { page } = await mountPage(context, { onboarding: false });
-    await waitForFast(() => expect(request).toHaveBeenCalledOnce());
-
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channelLabels: { telegram: "Telegram" },
-        channels: {
-          telegram: {
-            configured: true,
-            enabled: true,
-            running: false,
-            connected: false,
-            restartPending: false,
-            reconnectAttempts: 0,
-            healthState: "not-running",
-            lastError: "failed to initialize transport",
-          },
-        },
-      },
-    });
-    await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")?.textContent).toContain("Telegram is degraded");
-  });
-
-  it("reports a failed restart after an earlier clean stop", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "control-ui-onboarding-00000000-0000-4000-8000-000000000001",
-      reply: "Everything is healthy.",
-      action: "none",
-    });
-    const { context, emitGatewayEvent } = createContext(request);
-    const { page } = await mountPage(context, { onboarding: false });
-    await waitForFast(() => expect(request).toHaveBeenCalledOnce());
-
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channelLabels: { telegram: "Telegram" },
-        channels: {
-          telegram: {
-            configured: true,
-            enabled: true,
-            running: false,
-            restartPending: false,
-            reconnectAttempts: 0,
-            healthState: "not-running",
-            lastStopAt: 1_700_000_000_000,
-            lastStartAt: 1_700_000_001_000,
-            lastError: "failed to initialize transport",
-          },
-        },
-      },
-    });
-    await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")?.textContent).toContain("Telegram is degraded");
-  });
-
-  it("reports a current failed probe for an intentionally stopped channel", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "control-ui-onboarding-00000000-0000-4000-8000-000000000001",
-      reply: "Everything is healthy.",
-      action: "none",
-    });
-    const { context, emitGatewayEvent } = createContext(request);
-    const { page } = await mountPage(context, { onboarding: false });
-    await waitForFast(() => expect(request).toHaveBeenCalledOnce());
-
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channelLabels: { telegram: "Telegram" },
-        channels: {
-          telegram: {
-            configured: true,
-            enabled: true,
-            running: false,
-            restartPending: false,
-            reconnectAttempts: 0,
-            healthState: "not-running",
-            lastStopAt: 1_700_000_001_000,
-            lastStartAt: 1_700_000_000_000,
-            probe: { ok: false },
-          },
-        },
-      },
-    });
-    await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")?.textContent).toContain("Telegram is degraded");
-  });
-
-  it("shows a channel disconnect from the aggregate health row", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "control-ui-onboarding-00000000-0000-4000-8000-000000000001",
-      reply: "Everything is healthy.",
-      action: "none",
-    });
-    const { context, emitGatewayEvent } = createContext(request);
-    const { page } = await mountPage(context, { onboarding: false });
-    await waitForFast(() => expect(request).toHaveBeenCalledOnce());
-
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channelLabels: { telegram: "Telegram" },
-        channels: {
-          telegram: { configured: true, running: true, connected: false },
-        },
-      },
-    });
-    await page.updateComplete;
-
-    expect(page.querySelector(".custodian__nudge")?.textContent).toContain(
-      "Telegram just disconnected",
-    );
-  });
-
-  it("clears a pending event nudge when the gateway identity changes", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "control-ui-onboarding-00000000-0000-4000-8000-000000000001",
-      reply: "Everything is healthy.",
-      action: "none",
-    });
-    const { context, emitGatewayEvent, setGatewaySnapshot, setGatewayUrl } = createContext(request);
-    const { page } = await mountPage(context, { onboarding: false });
-    await waitForFast(() => expect(request).toHaveBeenCalledOnce());
-
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channels: { telegram: { configured: true, running: true, connected: false } },
-      },
-    });
-    await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")).not.toBeNull();
-
-    setGatewayUrl("ws://gateway-b.test/control");
-    setGatewaySnapshot({
-      client: { request } as unknown as GatewayBrowserClient,
-      connected: true,
-      reconnecting: false,
-    });
-    await waitForFast(() => expect(request).toHaveBeenCalledTimes(2));
-    await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")).toBeNull();
-
-    emitGatewayEvent({
-      event: "health",
-      payload: { configReload: { hotReloadStatus: "disabled" }, channels: {} },
-    });
-    await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")?.textContent).toContain(
-      "Configuration reload stopped",
-    );
+    const card = nudge(page);
+    if (degraded) {
+      expect(card?.textContent).toContain("There’s a problem with Telegram. Ask what happened.");
+    } else {
+      expect(card).toBeNull();
+    }
   });
 
   it("dismisses event nudges for the rest of the page visit", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "control-ui-onboarding-00000000-0000-4000-8000-000000000001",
-      reply: "Everything is healthy.",
-      action: "none",
-    });
-    const { context, emitGatewayEvent } = createContext(request);
-    const { page } = await mountPage(context, { onboarding: false });
-    await waitForFast(() => expect(request).toHaveBeenCalledOnce());
+    const { request, page, emitHealth } = await mountCaretaker();
 
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channels: { telegram: { configured: true, running: true, connected: false } },
-      },
-    });
-    await page.updateComplete;
+    await emitHealth({ configReload: { hotReloadStatus: "disabled" }, channels: {} });
+    expect(page.textContent).toContain("Automatic configuration reload is off. Ask what happened.");
     page.querySelector<HTMLButtonElement>(".custodian__nudge-dismiss")!.click();
     await page.updateComplete;
 
-    emitGatewayEvent({
-      event: "health",
-      payload: { configReload: { hotReloadStatus: "disabled" }, channels: {} },
-    });
-    await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")).toBeNull();
+    await emitHealth(discordAuthFailure);
+    expect(nudge(page)).toBeNull();
     expect(request).toHaveBeenCalledOnce();
   });
 
-  it("replaces a pending nudge only with a more severe event", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "control-ui-onboarding-00000000-0000-4000-8000-000000000001",
-      reply: "Everything is healthy.",
-      action: "none",
-    });
-    const { context, emitGatewayEvent } = createContext(request);
-    const { page } = await mountPage(context, { onboarding: false });
-    await waitForFast(() => expect(request).toHaveBeenCalledOnce());
-
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channelLabels: { telegram: "Telegram" },
-        channels: { telegram: { configured: true, healthState: "stale-socket" } },
-      },
-    });
+  it.each([
+    { name: "sensitive reply", patch: { sensitive: true } },
+    { name: "non-card wizard input", patch: { wizardInputPending: true } },
+  ])("blocks an event nudge during $name", async ({ patch }) => {
+    const request = vi.fn().mockResolvedValue(chatReply("Enter your token.", patch));
+    const { page, emitHealth } = await mountCaretaker(request);
+    await emitHealth(discordAuthFailure);
+    const action = nudgeAction(page);
+    expect(action.disabled).toBe(true);
+    action.click();
     await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")?.textContent).toContain("Telegram is degraded");
+    expect(request).toHaveBeenCalledOnce();
+    expect(nudge(page)).not.toBeNull();
+    expect(question(page)).toBeNull();
+  });
 
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channelLabels: { discord: "Discord" },
-        channels: { discord: { configured: true, healthState: "stale-socket" } },
-      },
-    });
+  it("keeps nudges blocked after an uncertain question reply and rejected retry", async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce(questionReply())
+      .mockImplementationOnce(rejectAfterSend)
+      .mockRejectedValueOnce(
+        new GatewayRequestError({ code: "INVALID_REQUEST", message: "Request failed" }),
+      );
+    const { page, emitHealth } = await mountCaretaker(request);
+
+    await emitHealth(discordAuthFailure);
+    skipQuestion(page);
+
+    await waitForFast(() => expect(request).toHaveBeenCalledTimes(2));
+    await waitForFast(() => expect(alert(page)).not.toBeNull());
+    expect(page.querySelector('[role="alert"] button')).toBeNull();
+    expect(question(page)).toBeNull();
+    const action = nudgeAction(page);
+    expect(action.disabled).toBe(true);
+    action.click();
     await page.updateComplete;
-    expect(page.querySelector(".custodian__nudge")?.textContent).toContain("Telegram is degraded");
 
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channelLabels: { discord: "Discord" },
-        channels: { discord: { configured: true, running: true, connected: false } },
-      },
+    expect(request).toHaveBeenCalledTimes(2);
+
+    await send(page, "Try again");
+
+    await waitForFast(() => expect(request).toHaveBeenCalledTimes(3));
+    await page.updateComplete;
+    expect(nudgeAction(page).disabled).toBe(true);
+  });
+
+  it("restores a closed question after its reply is explicitly rejected", async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce(questionReply())
+      .mockRejectedValueOnce(
+        new GatewayRequestError({ code: "INVALID_REQUEST", message: "Request failed" }),
+      );
+    const { page, emitHealth } = await mountCaretaker(request);
+
+    await emitHealth(discordAuthFailure);
+    skipQuestion(page);
+
+    await waitForFast(() => expect(alert(page)).not.toBeNull());
+    await page.updateComplete;
+    expect(question(page)).not.toBeNull();
+    expect(nudgeAction(page).disabled).toBe(true);
+  });
+
+  it("keeps event nudges blocked after a typed question reply has an uncertain failure", async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce(questionReply(true))
+      .mockImplementationOnce(rejectAfterSend);
+    const { page, emitHealth } = await mountCaretaker(request);
+
+    await emitHealth(discordAuthFailure);
+    await send(page, "**Something** else");
+
+    await waitForFast(() => expect(request).toHaveBeenCalledTimes(2));
+    await waitForFast(() => expect(page.querySelector('[role="alert"]')).not.toBeNull());
+    expect(page.querySelector(".chat-group.user strong")?.textContent).toBe("Something");
+    expect(page.querySelector<HTMLButtonElement>(".option-card__skip")?.disabled).toBe(true);
+    const action = nudgeAction(page);
+    expect(action.disabled).toBe(true);
+    action.click();
+    await page.updateComplete;
+
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores a stale question reply outcome after a same-owner reconnect", async () => {
+    const pendingQuestion = createDeferred<SystemAgentChatResult>();
+    let chatCalls = 0;
+    const request = vi.fn((_method: string, params: { message?: string; sessionId?: string }) => {
+      if (params.message !== undefined) {
+        return pendingQuestion.promise;
+      }
+      chatCalls += 1;
+      if (chatCalls === 1) {
+        return Promise.resolve(questionReply());
+      }
+      return Promise.resolve(chatReply("Welcome back.", { sessionId: params.sessionId }));
     });
+    const { page, setGatewaySnapshot, emitHealth } = await mountCaretaker(request);
+
+    await emitHealth(discordAuthFailure);
+    skipQuestion(page);
+    await waitForFast(() => expect(request).toHaveBeenCalledTimes(2));
+
+    setGatewaySnapshot({ phase: "reconnecting" });
+    await page.updateComplete;
+    setGatewaySnapshot({ phase: "connected" });
+    await waitForFast(() => expect(request).toHaveBeenCalledTimes(3));
+    pendingQuestion.resolve(chatReply("Moving on."));
+
+    await waitForFast(() => expect(page.textContent).toContain("Welcome back."));
+    expect(page.textContent).not.toContain("Moving on.");
+    const action = nudgeAction(page);
+    expect(action.disabled).toBe(false);
+  });
+
+  it("restores an event nudge after its request fails", async () => {
+    const request = createHealthyRequest().mockRejectedValueOnce(
+      new GatewayRequestError({ code: "INVALID_REQUEST", message: "Request failed" }),
+    );
+    const { page, emitHealth } = await mountCaretaker(request);
+
+    await emitHealth(telegramAuthFailure);
+    nudgeAction(page).click();
+
+    await waitForFast(() => expect(request).toHaveBeenCalledTimes(2));
+    await waitForFast(() => expect(page.querySelector('[role="alert"]')).not.toBeNull());
     await page.updateComplete;
     expect(page.querySelector(".custodian__nudge")?.textContent).toContain(
-      "Discord just disconnected",
+      "Telegram has an unavailable credential. Ask what happened.",
     );
   });
 
-  it("sends a real message when an event nudge is clicked", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "control-ui-onboarding-00000000-0000-4000-8000-000000000001",
-      reply: "Everything is healthy.",
-      action: "none",
-    });
-    const { context, emitGatewayEvent } = createContext(request);
-    const { page } = await mountPage(context, { onboarding: false });
-    await waitForFast(() => expect(request).toHaveBeenCalledOnce());
-
-    emitGatewayEvent({
-      event: "health",
-      payload: {
-        channels: {
-          telegram: { configured: true, tokenStatus: "configured_unavailable" },
-        },
-      },
-    });
+  it("consumes a delivered nudge whose reply becomes stale during reconnect", async () => {
+    const health = { channels: { telegram: { configured: true, healthState: "stale-socket" } } };
+    const { page, pending, emitHealth, setGatewaySnapshot } = await mountPendingNudge(health);
+    setGatewaySnapshot({ phase: "reconnecting" });
     await page.updateComplete;
-    page.querySelector<HTMLButtonElement>(".custodian__nudge-action")!.click();
+    setGatewaySnapshot({ phase: "connected" });
+    await page.updateComplete;
+    pending.resolve(chatReply("Telegram checked."));
+    await waitForFast(() => expect(nudge(page)).toBeNull());
+    await emitHealth(health);
+    expect(nudge(page)).toBeNull();
+  });
 
-    await waitForFast(() => expect(request).toHaveBeenCalledTimes(2));
-    expect(request.mock.calls[1]?.[1]).toMatchObject({
-      message: "what happened with telegram authentication?",
-    });
-    expect(page.textContent).toContain("what happened with telegram authentication?");
+  it("consumes a transmitted nudge when its delivery outcome is unknown", async () => {
+    const request = createHealthyRequest().mockImplementationOnce(rejectAfterSend);
+    const { page, emitGatewayEvent } = await mountCaretaker(request);
+    const degradedHealth = {
+      channels: { telegram: { configured: true, healthState: "stale-socket" } },
+    };
+
+    emitGatewayEvent({ event: "health", payload: degradedHealth });
+    await page.updateComplete;
+    nudgeAction(page).click();
+
+    await waitForFast(() => expect(page.querySelector('[role="alert"]')).not.toBeNull());
+    expect(page.querySelector(".custodian__nudge")).toBeNull();
+    emitGatewayEvent({ event: "health", payload: degradedHealth });
+    await page.updateComplete;
     expect(page.querySelector(".custodian__nudge")).toBeNull();
   });
 
-  it("never shows event nudges during onboarding", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "control-ui-onboarding-00000000-0000-4000-8000-000000000001",
-      reply: "Welcome.",
-      action: "none",
-    });
-    const { context, emitGatewayEvent } = createContext(request);
-    const { page } = await mountPage(context, { onboarding: true });
-    await waitForFast(() => expect(request).toHaveBeenCalledOnce());
+  it("keeps a newer lower-severity failure when an earlier nudge send succeeds", async () => {
+    const { page, health, pending: pendingNudge } = await mountPendingNudge(telegramAuthFailure);
 
-    emitGatewayEvent({
-      event: "health",
-      payload: { configReload: { hotReloadStatus: "disabled" }, channels: {} },
+    health({
+      channelLabels: { discord: "Discord" },
+      channels: { discord: { configured: true, healthState: "stale-socket" } },
     });
+    pendingNudge.resolve(chatReply("Telegram checked."));
+
+    await waitForFast(() => expect(page.textContent).toContain("Telegram checked."));
     await page.updateComplete;
+    expect(nudge(page)?.textContent).toContain(
+      "There’s a problem with Discord. Ask what happened.",
+    );
+  });
 
-    expect(page.querySelector(".custodian__nudge")).toBeNull();
+  it("consumes an in-flight incident that becomes current again before completion", async () => {
+    const telegramFailure = {
+      channelLabels: { telegram: "Telegram" },
+      channels: { telegram: { configured: true, running: true, connected: false } },
+    };
+
+    const { page, health, pending: pendingNudge } = await mountPendingNudge(telegramFailure);
+
+    health(discordAuthFailure);
+    health(telegramFailure);
+    pendingNudge.resolve(chatReply("Telegram checked."));
+
+    await waitForFast(() => expect(nudge(page)).toBeNull());
+    health(telegramFailure);
+    await page.updateComplete;
+    expect(nudge(page)).toBeNull();
+  });
+
+  it("does not restore a failed nudge after health recovers while sending", async () => {
+    const {
+      page,
+      health,
+      pending: pendingNudge,
+    } = await mountPendingNudge<never>({
+      channels: { telegram: { configured: true, running: true, connected: false } },
+    });
+
+    health({ channels: { telegram: { configured: true, running: true, connected: true } } });
+    pendingNudge.reject(new Error("Request failed"));
+
+    await waitForFast(() => expect(alert(page)).not.toBeNull());
+    await page.updateComplete;
+    expect(nudge(page)).toBeNull();
   });
 });

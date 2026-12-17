@@ -1,17 +1,18 @@
-// Filterable select list component supports filtered keyboard selection.
-import type { Component } from "@earendil-works/pi-tui";
 import {
+  type Component,
+  type Focusable,
   fuzzyFilter,
-  Input,
   matchesKey,
   type SelectItem,
   SelectList,
   type SelectListTheme,
+  truncateToWidth,
 } from "@earendil-works/pi-tui";
 import chalk from "chalk";
+import { sanitizeRenderableLine } from "../tui-formatters.js";
+import { SelectListInput } from "./select-list-input.js";
 
 export interface FilterableSelectItem extends SelectItem {
-  /** Additional searchable fields beyond label */
   searchText?: string;
 }
 
@@ -19,123 +20,91 @@ interface FilterableSelectListTheme extends SelectListTheme {
   filterLabel: (text: string) => string;
 }
 
-/**
- * Combines text input filtering with a select list.
- * User types to filter, arrows/j/k to navigate, Enter to select, Escape to clear/cancel.
- */
-export class FilterableSelectList implements Component {
-  private input: Input;
-  private selectList: SelectList;
-  private allItems: FilterableSelectItem[];
-  private maxVisible: number;
-  private theme: FilterableSelectListTheme;
-  private filterText = "";
+export class FilterableSelectList extends SelectListInput implements Component, Focusable {
+  private selectList?: SelectList;
+  private allItems: Array<{ item: FilterableSelectItem; searchText: string }> = [];
 
   onSelect?: (item: SelectItem) => void;
   onCancel?: () => void;
 
-  constructor(items: FilterableSelectItem[], maxVisible: number, theme: FilterableSelectListTheme) {
-    this.allItems = items;
-    this.maxVisible = maxVisible;
-    this.theme = theme;
-    this.input = new Input();
-    this.selectList = new SelectList(this.allItems, maxVisible, theme);
+  constructor(
+    private readonly maxVisible: number,
+    private readonly theme: FilterableSelectListTheme,
+  ) {
+    super();
+    this.input.onEscape = () => {
+      if (this.input.getValue()) {
+        this.input.setValue("");
+      } else {
+        this.onCancel?.();
+      }
+    };
   }
 
-  private applyFilter(): void {
-    if (!this.filterText.trim()) {
-      this.selectList = new SelectList(this.allItems, this.maxVisible, this.theme);
-      return;
-    }
-    const filtered = fuzzyFilter(this.allItems, this.filterText, (item) =>
-      [item.label, item.description, item.searchText].filter(Boolean).join(" "),
+  setItems(items: FilterableSelectItem[]): void {
+    this.allItems = items.map((item) => ({
+      searchText: [item.label, item.description, item.searchText]
+        .filter(Boolean)
+        .join(" ")
+        .normalize("NFC"),
+      item: {
+        ...item,
+        label:
+          sanitizeRenderableLine(item.label || item.value) ||
+          sanitizeRenderableLine(item.value) ||
+          "(unnamed)",
+        description: sanitizeRenderableLine(item.description ?? ""),
+      },
+    }));
+    this.updateFilter();
+  }
+
+  private updateFilter(): void {
+    const query = this.input.getValue().normalize("NFC");
+    const items = fuzzyFilter(this.allItems, query, (entry) => entry.searchText);
+    this.selectList = new SelectList(
+      items.map((entry) => entry.item),
+      this.maxVisible,
+      this.theme,
     );
-    this.selectList = new SelectList(filtered, this.maxVisible, this.theme);
   }
 
-  invalidate(): void {
-    this.input.invalidate();
-    this.selectList.invalidate();
+  override invalidate(): void {
+    super.invalidate();
+    this.selectList?.invalidate();
   }
 
   render(width: number): string[] {
-    const lines: string[] = [];
-
-    // Filter input row
-    const filterLabel = this.theme.filterLabel("Filter: ");
-    const inputLines = this.input.render(width - 8);
-    const inputText = inputLines[0] ?? "";
-    lines.push(filterLabel + inputText);
-
-    // Separator
-    lines.push(chalk.dim("─".repeat(Math.max(0, width))));
-
-    // Select list
-    const listLines = this.selectList.render(width);
-    lines.push(...listLines);
-
-    return lines;
+    const safeWidth = Math.max(0, width);
+    const rows = this.selectList?.render(safeWidth) ?? [this.theme.noMatch("Loading sessions...")];
+    return [
+      this.renderInput(safeWidth, this.theme.filterLabel("Filter: ")),
+      chalk.dim("─".repeat(safeWidth)),
+      ...rows.map((line) => truncateToWidth(line, safeWidth, "")),
+    ];
   }
 
   handleInput(keyData: string): void {
-    const allowVimNav = !this.filterText.trim();
-
-    // Navigation: arrows, vim j/k, or ctrl+p/ctrl+n
-    if (
-      matchesKey(keyData, "up") ||
-      matchesKey(keyData, "ctrl+p") ||
-      (allowVimNav && keyData === "k")
-    ) {
-      this.selectList.handleInput("\x1b[A");
+    if (matchesKey(keyData, "up") || matchesKey(keyData, "ctrl+p")) {
+      this.selectList?.handleInput("\x1b[A");
       return;
     }
 
-    if (
-      matchesKey(keyData, "down") ||
-      matchesKey(keyData, "ctrl+n") ||
-      (allowVimNav && keyData === "j")
-    ) {
-      this.selectList.handleInput("\x1b[B");
+    if (matchesKey(keyData, "down") || matchesKey(keyData, "ctrl+n")) {
+      this.selectList?.handleInput("\x1b[B");
       return;
     }
 
-    // Enter selects
     if (matchesKey(keyData, "enter")) {
-      const selected = this.selectList.getSelectedItem();
+      const selected = this.selectList?.getSelectedItem();
       if (selected) {
         this.onSelect?.(selected);
       }
       return;
     }
 
-    // Escape: clear filter or cancel
-    if (matchesKey(keyData, "escape") || keyData === "\u0003") {
-      if (this.filterText) {
-        this.filterText = "";
-        this.input.setValue("");
-        this.applyFilter();
-      } else {
-        this.onCancel?.();
-      }
-      return;
+    if (this.updateInput(keyData) && this.selectList) {
+      this.updateFilter();
     }
-
-    // All other input goes to filter
-    const prevValue = this.input.getValue();
-    this.input.handleInput(keyData);
-    const newValue = this.input.getValue();
-
-    if (newValue !== prevValue) {
-      this.filterText = newValue;
-      this.applyFilter();
-    }
-  }
-
-  getSelectedItem(): SelectItem | null {
-    return this.selectList.getSelectedItem();
-  }
-
-  getFilterText(): string {
-    return this.filterText;
   }
 }

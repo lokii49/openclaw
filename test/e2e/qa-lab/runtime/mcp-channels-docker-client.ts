@@ -1,6 +1,6 @@
-// MCP channels Docker client drives the QA-owned channel bridge smoke.
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { hasExpectedSeededMcpAttachment } from "../../../../scripts/e2e/lib/mcp-channels-attachment-contract.mjs";
 import {
   assert,
   assertGatewayScopes,
@@ -11,11 +11,11 @@ import {
   extractTextFromGatewayPayload,
   type ClaudeChannelNotification,
   type GatewayRpcClient,
-  maybeApprovePendingBridgePairing,
   waitFor,
 } from "./mcp-channels.fixture.ts";
 import {
   connectMcpClientWithPairingReconnect,
+  maybeApprovePendingBridgePairing,
   createMcpClientTempState,
 } from "./mcp-client-temp-state.fixture.ts";
 
@@ -103,7 +103,11 @@ async function main() {
   assert(gatewayUrl, "missing GW_URL");
   assert(gatewayToken, "missing GW_TOKEN");
 
-  const gateway = await connectGateway({ url: gatewayUrl, token: gatewayToken });
+  const gateway = await connectGateway({
+    url: gatewayUrl,
+    token: gatewayToken,
+    bindFreshDevice: true,
+  });
   assertGatewayScopes(gateway, {
     include: ["operator.admin", "operator.pairing", "operator.write"],
     label: "owner gateway",
@@ -137,7 +141,7 @@ async function main() {
     const connectedMcp = mcpHandle;
     const mcp = connectedMcp.client;
     const callTool = <T>(params: Parameters<typeof mcp.callTool>[0]) =>
-      mcp.callTool(params, undefined, { timeout: 240_000 }) as Promise<T>;
+      mcp.callTool(params, { timeout: 240_000 }) as Promise<T>;
 
     let lastMcpConversationList: unknown;
     const conversation = await waitFor(
@@ -229,18 +233,43 @@ async function main() {
       (attachments.structuredContent?.attachments?.length ?? 0) === 1,
       "expected one seeded attachment",
     );
+    assert(
+      hasExpectedSeededMcpAttachment(attachments.structuredContent?.attachments?.[0]),
+      `expected persisted media attachment: ${JSON.stringify(attachments.structuredContent)}`,
+    );
 
+    let waitCursor = 0;
+    let lastWaitEvent: Record<string, unknown> | undefined;
     const waitMessage = `wait event ${randomUUID()}`;
-    const [waited, waitRun] = await Promise.all([
-      callTool<{
-        structuredContent?: { event?: Record<string, unknown> };
-      }>({
-        name: "events_wait",
-        arguments: {
-          session_key: "agent:main:main",
-          after_cursor: 0,
-          timeout_ms: 10_000,
+    const [waitEvent, waitRun] = await Promise.all([
+      waitFor(
+        "correlated events_wait user event",
+        async () => {
+          const waited = await callTool<{
+            structuredContent?: { event?: Record<string, unknown> };
+          }>({
+            name: "events_wait",
+            arguments: {
+              session_key: "agent:main:main",
+              after_cursor: waitCursor,
+              timeout_ms: 15_000,
+            },
+          });
+          const event = waited.structuredContent?.event;
+          if (!event) {
+            return undefined;
+          }
+          assert(typeof event.cursor === "number", "expected events_wait cursor");
+          waitCursor = event.cursor;
+          lastWaitEvent = event;
+          return event.text === waitMessage ? event : undefined;
         },
+        120_000,
+      ).catch((error: unknown) => {
+        throw new Error(
+          `events_wait did not return the expected user event: ${JSON.stringify(lastWaitEvent)}`,
+          { cause: error },
+        );
       }),
       gateway.request<{ runId?: string; status?: string }>("chat.send", {
         sessionKey: "agent:main:main",
@@ -248,12 +277,9 @@ async function main() {
         idempotencyKey: randomUUID(),
       }),
     ]);
-    const waitEvent = waited.structuredContent?.event;
-    assert(waitEvent, "expected events_wait result");
     assert(waitEvent.type === "message", "expected message event");
     assert(waitEvent.role === "user", "expected user event role");
     assert(waitEvent.text === waitMessage, "expected wait event text");
-    const waitCursor = typeof waitEvent.cursor === "number" ? waitEvent.cursor : 0;
     assert(
       waitRun.status === "started" && typeof waitRun.runId === "string",
       `chat.send did not start: ${JSON.stringify(waitRun)}`,
@@ -280,11 +306,15 @@ async function main() {
     );
 
     const channelMessage = `hello from docker ${randomUUID()}`;
-    await gateway.request("chat.send", {
+    const channelRun = await gateway.request<{ runId?: string; status?: string }>("chat.send", {
       sessionKey: "agent:main:main",
       message: channelMessage,
       idempotencyKey: randomUUID(),
     });
+    assert(
+      channelRun.status === "started" && typeof channelRun.runId === "string",
+      `channel chat.send did not start: ${JSON.stringify(channelRun)}`,
+    );
     const rawGatewayUserMessage = await waitFor(
       "raw gateway user session.message",
       () =>
@@ -366,6 +396,15 @@ async function main() {
       );
     }
     assert(helpNotification.content === channelMessage, "expected Claude channel content");
+    const channelRunResult = await gateway.request<{ status?: string }>(
+      "agent.wait",
+      { runId: channelRun.runId, timeoutMs: 240_000 },
+      { timeoutMs: 245_000 },
+    );
+    assert(
+      channelRunResult.status === "ok",
+      `agent.wait failed for ${channelRun.runId}: ${JSON.stringify(channelRunResult)}`,
+    );
 
     await mcp.notification({
       method: "notifications/claude/channel/permission_request",
@@ -463,6 +502,7 @@ async function main() {
           nonOwnerReplyForwarded: true,
           nonOwnerPermissionBlocked: true,
           ownerPermissionAllowed: permission.behavior === "allow",
+          mediaAttachmentFound: true,
           rawNotifications: connectedMcp.rawMessages.filter(
             (entry) =>
               ClaudeChannelNotificationSchema.safeParse(entry).success ||
@@ -473,6 +513,26 @@ async function main() {
         2,
       ) + "\n",
     );
+  } catch (error) {
+    process.stderr.write(
+      `[mcp-channels] failure ${JSON.stringify({
+        error: formatUnknownError(error),
+        mcpConnected: Boolean(mcpHandle),
+        gatewayEvents: gateway.events.slice(-10).map((entry) => ({
+          event: entry.event,
+          sessionKey: entry.payload.sessionKey,
+        })),
+        channelNotifications: (mcpHandle?.rawMessages ?? [])
+          .map((entry) => ClaudeChannelNotificationSchema.safeParse(entry))
+          .flatMap((entry) => (entry.success ? [entry.data.params] : []))
+          .slice(-5),
+        permissionNotifications: (mcpHandle?.rawMessages ?? [])
+          .map((entry) => ClaudePermissionNotificationSchema.safeParse(entry))
+          .flatMap((entry) => (entry.success ? [entry.data.params] : []))
+          .slice(-5),
+      })}\n`,
+    );
+    throw error;
   } finally {
     const closeTasks: Array<Promise<unknown>> = [gateway.close()];
     if (nonOwnerGateway) {

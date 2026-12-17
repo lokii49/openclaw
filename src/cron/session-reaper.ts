@@ -1,33 +1,91 @@
-/** Prunes expired per-run cron sessions and archives unreferenced transcripts. */
+import path from "node:path";
+import {
+  buildPendingGeneratedMediaSessionKeySet,
+  hasPendingGeneratedMediaTaskForSessionKey,
+} from "../agents/media-generation-activity.js";
+import { assertSubagentReadContext } from "../agents/subagents/registry/subagent-registry-read-cache.js";
 import { parseDurationMs } from "../cli/parse-duration.js";
 import {
   applySessionEntryLifecycleMutation,
-  listSessionEntries,
   type SessionEntryLifecycleRemoval,
 } from "../config/sessions/session-accessor.js";
-import { resolveMaintenanceConfig } from "../config/sessions/store-maintenance-runtime.js";
+import { readExpiredCronRunEntriesInWorker } from "../config/sessions/session-entry-read-maintenance.js";
+import { readSessionEntriesFromStoreInWorker } from "../config/sessions/session-entry-read-runtime.js";
 import type { CronConfig } from "../config/types.cron.js";
 import { formatErrorMessage } from "../infra/errors.js";
+import { normalizeAgentId, parseAgentSessionKey } from "../routing/session-key.js";
+import { isCompetingSessionControllerWorkActive } from "../sessions/session-controller.lifecycle.js";
 import { isCronRunSessionKey } from "../sessions/session-key-utils.js";
-import { buildPendingGeneratedMediaSessionKeySet } from "../tasks/task-status-access.js";
+import {
+  sessionChanges,
+  sessionChangeScopeAffectsStoredRows,
+} from "../sessions/session-row-changes.js";
+import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import { readAgentDeletionJournalStatusInWorker } from "../state/agent-deletion-journal.read.js";
+import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
+import type { CronAgentAvailability } from "./agent-availability.js";
+import { prepareCronDescendantDeletion } from "./isolated-agent/run-subagent-registry.runtime.js";
+import { deleteCronSessionViaGateway } from "./isolated-agent/session-cleanup.js";
+import { resolveCronAgentSessionKey } from "./isolated-agent/session-key.js";
 import type { Logger } from "./service/state.js";
 
-const DEFAULT_RETENTION_MS = 24 * 3_600_000; // 24 hours
+const DEFAULT_RETENTION_MS = 24 * 3_600_000;
 
-/** Minimum interval between reaper sweeps (avoid running every timer tick). */
-const MIN_SWEEP_INTERVAL_MS = 5 * 60_000; // 5 minutes
+const MIN_SWEEP_INTERVAL_MS = 5 * 60_000;
 
-const lastSweepAtMsByStore = new Map<string, number>();
+type ReaperTarget = {
+  agentId: string;
+  retentionMs: number;
+  lastSweepAtMs: number;
+  nextSweepAtMs: number;
+};
 
-/** Resolves cron run-session retention; `false` disables pruning, bad strings fall back safely. */
+const reaper = resolveGlobalSingleton<{
+  targets: Map<string, ReaperTarget>;
+  unsubscribe?: () => void;
+}>(
+  Symbol.for("openclaw.cronSessionReaper"),
+  () => ({ targets: new Map() }),
+  (state) => {
+    state.unsubscribe?.();
+    state.unsubscribe = undefined;
+    state.targets.clear();
+  },
+);
+
+function ensureReaperSubscription(): void {
+  reaper.unsubscribe ??= sessionChanges.subscribeFacts((change) => {
+    if (!sessionChangeScopeAffectsStoredRows(change)) {
+      return;
+    }
+    if (!("all" in change) && !isCronRunSessionKey(change.sessionKey)) {
+      return;
+    }
+    const agentId = "all" in change ? undefined : parseAgentSessionKey(change.sessionKey)?.agentId;
+    for (const target of reaper.targets.values()) {
+      if (!agentId || target.agentId === normalizeAgentId(agentId)) {
+        target.nextSweepAtMs = 0;
+      }
+    }
+  });
+}
+
+function reaperTargetKey(agentId: string, storePath: string): string {
+  return `${normalizeAgentId(agentId)}\0${path.resolve(storePath)}`;
+}
+
 function resolveRetentionMs(cronConfig?: CronConfig): number | null {
   if (cronConfig?.sessionRetention === false) {
-    return null; // pruning disabled
+    return null;
   }
   const raw = cronConfig?.sessionRetention;
   if (typeof raw === "string" && raw.trim()) {
     try {
-      return parseDurationMs(raw.trim(), { defaultUnit: "h" });
+      const ms = parseDurationMs(raw.trim(), { defaultUnit: "h" });
+      if (ms <= 0) {
+        return null;
+      }
+      return ms;
     } catch {
       return DEFAULT_RETENTION_MS;
     }
@@ -40,61 +98,134 @@ type ReaperResult = {
   pruned: number;
 };
 
-/**
- * Sweeps completed isolated cron run sessions while preserving base cron sessions.
- *
- * Must run outside the cron service `locked()` section because this acquires
- * the session-store file lock; reversing that order can deadlock timer ticks.
- */
+export async function removeCronJobBaseSession(params: {
+  agentId: string;
+  jobId: string;
+  sessionStorePath: string;
+}): Promise<boolean> {
+  const sessionKey = resolveCronAgentSessionKey({
+    agentId: params.agentId,
+    sessionKey: `cron:${params.jobId}`,
+  });
+  const context = captureOpenClawStateWorkerContext();
+  const read = await readSessionEntriesFromStoreInWorker({
+    agentId: params.agentId,
+    storePath: params.sessionStorePath,
+    sessionKeys: [sessionKey],
+    env: context.environment,
+  });
+  assertSubagentReadContext(context);
+  const existing = read.entries.find((row) => row.sessionKey === sessionKey)?.entry;
+  if (!existing) {
+    return false;
+  }
+  const sessionId = existing.sessionId.trim();
+  if (sessionId) {
+    return await deleteCronSessionViaGateway({
+      agentSessionKey: sessionKey,
+      sessionId,
+      lifecycleRevision: existing.lifecycleRevision,
+      sessionUpdatedAt: existing.updatedAt,
+    });
+  }
+  const result = await applySessionEntryLifecycleMutation({
+    agentId: params.agentId,
+    env: context.environment,
+    commitGuard: () => assertSubagentReadContext(context),
+    storePath: params.sessionStorePath,
+    removals: [{ sessionKey, archiveRemovedTranscript: true, expectedEntry: existing }],
+  });
+  return result.removedEntries > 0;
+}
+
 export async function sweepCronRunSessions(params: {
   cronConfig?: CronConfig;
-  /** Resolved path to sessions.json — required. */
+  agentId: string;
   sessionStorePath: string;
+  isAgentAvailable?: CronAgentAvailability;
   nowMs?: number;
   log: Logger;
-  /** Override for testing — skips the min-interval throttle. */
-  force?: boolean;
 }): Promise<ReaperResult> {
-  const now = params.nowMs ?? Date.now();
-  const storePath = params.sessionStorePath;
-  const lastSweepAtMs = lastSweepAtMsByStore.get(storePath) ?? 0;
-
-  // Timer ticks can be frequent; throttle per store path to avoid repeated
-  // session-store I/O while preserving a force path for deterministic tests.
-  if (!params.force && now - lastSweepAtMs < MIN_SWEEP_INTERVAL_MS) {
-    return { swept: false, pruned: 0 };
-  }
-
-  // Throttle attempts, not only successful sweeps. A broken session store must
-  // not turn frequent timer ticks into an unbounded persistence-error loop.
-  lastSweepAtMsByStore.set(storePath, now);
-
   const retentionMs = resolveRetentionMs(params.cronConfig);
   if (retentionMs === null) {
     return { swept: false, pruned: 0 };
   }
 
+  const now = params.nowMs ?? Date.now();
+  const storePath = params.sessionStorePath;
+  const targetKey = reaperTargetKey(params.agentId, storePath);
+  const previous = reaper.targets.get(targetKey);
+
+  if (
+    previous?.retentionMs === retentionMs &&
+    now >= previous.lastSweepAtMs &&
+    (now - previous.lastSweepAtMs < MIN_SWEEP_INTERVAL_MS || now < previous.nextSweepAtMs)
+  ) {
+    return { swept: false, pruned: 0 };
+  }
+
+  ensureReaperSubscription();
+  const target: ReaperTarget = {
+    agentId: normalizeAgentId(params.agentId),
+    retentionMs,
+    lastSweepAtMs: now,
+    nextSweepAtMs: Infinity,
+  };
+  reaper.targets.set(targetKey, target);
+
   let pruned = 0;
   let transcriptCleanupError: unknown;
   try {
+    const context = captureOpenClawStateWorkerContext();
+    const assertCurrent = () => assertSubagentReadContext(context);
+    const deletionStatus = await readAgentDeletionJournalStatusInWorker(params.agentId, {
+      env: context.environment,
+    });
+    if (
+      deletionStatus !== "absent" ||
+      params.isAgentAvailable?.(params.agentId, { deletionBlocked: false }) === false
+    ) {
+      params.log.debug({ agentId: params.agentId }, "cron-reaper: skipped unavailable agent");
+      target.nextSweepAtMs = 0;
+      return { swept: false, pruned: 0 };
+    }
     const cutoff = now - retentionMs;
     let pendingMediaSessionKeys: Set<string> | undefined;
     const removals: SessionEntryLifecycleRemoval[] = [];
-    for (const { sessionKey, entry } of listSessionEntries({ storePath })) {
-      if (!isCronRunSessionKey(sessionKey)) {
-        continue;
-      }
-      const updatedAt = entry.updatedAt ?? 0;
-      if (updatedAt >= cutoff) {
-        continue;
-      }
+    const { entries: expiredEntries, nextCronRunUpdatedAt } =
+      await readExpiredCronRunEntriesInWorker({
+        agentId: params.agentId,
+        storePath,
+        env: context.environment,
+        updatedBefore: cutoff,
+      });
+    target.nextSweepAtMs = Math.min(
+      target.nextSweepAtMs,
+      nextCronRunUpdatedAt === null
+        ? Infinity
+        : nextCronRunUpdatedAt === undefined
+          ? 0
+          : nextCronRunUpdatedAt + retentionMs + 1,
+    );
+    const continuationKeys = expiredEntries.flatMap(({ sessionKey, entry }) =>
+      entry.cronRunContinuation ? [sessionKey] : [],
+    );
+    const descendants =
+      continuationKeys.length > 0
+        ? await prepareCronDescendantDeletion(continuationKeys)
+        : undefined;
+    for (const { sessionKey, entry } of expiredEntries) {
       if (entry.cronRunContinuation) {
-        // Build one unordered snapshot only when an expired continuation needs it.
-        // Fresh rows and stores without continuations never touch the task registry.
         pendingMediaSessionKeys ??= buildPendingGeneratedMediaSessionKeySet();
-        if (pendingMediaSessionKeys.has(sessionKey)) {
+        if (pendingMediaSessionKeys.has(sessionKey) || descendants?.hasUnsettled(sessionKey)) {
           continue;
         }
+      }
+      if (
+        entry.sessionId &&
+        isCompetingSessionControllerWorkActive(storePath, [sessionKey, entry.sessionId])
+      ) {
+        continue;
       }
       removals.push({
         sessionKey,
@@ -105,30 +236,32 @@ export async function sweepCronRunSessions(params: {
       });
     }
     if (removals.length > 0) {
-      // Archive-age cleanup follows the session maintenance retention knob:
-      // the reaper's cron retention decides which rows die, but archived
-      // transcript files are conversation history owned by the archive
-      // retention policy (null = keep until the disk budget evicts).
-      const archiveRetentionMs = resolveMaintenanceConfig().resetArchiveRetentionMs;
       const result = await applySessionEntryLifecycleMutation({
+        agentId: params.agentId,
+        env: context.environment,
         storePath,
         removals,
-        preserveActiveWork: true,
-        restrictArchivedTranscriptsToStoreDir: true,
-        ...(archiveRetentionMs == null
-          ? {}
-          : {
-              cleanupArchivedTranscripts: {
-                rules: [{ reason: "deleted", olderThanMs: archiveRetentionMs }],
-                nowMs: now,
-              },
-            }),
+        commitGuard: () => {
+          assertCurrent();
+          for (const removal of removals) {
+            if (
+              removal.expectedEntry?.cronRunContinuation &&
+              (descendants?.hasUnsettled(removal.sessionKey) ||
+                hasPendingGeneratedMediaTaskForSessionKey(removal.sessionKey))
+            ) {
+              throw new Error(
+                `Cannot prune cron run continuation while subagents await settlement for ${removal.sessionKey}`,
+              );
+            }
+          }
+        },
         captureArtifactCleanupError: true,
       });
       pruned = result.removedEntries;
       transcriptCleanupError = result.artifactCleanupError;
     }
   } catch (err) {
+    target.nextSweepAtMs = 0;
     params.log.warn({ err: String(err) }, "cron-reaper: failed to sweep session store");
     return { swept: false, pruned: 0 };
   }
@@ -150,9 +283,10 @@ export async function sweepCronRunSessions(params: {
   return { swept: true, pruned };
 }
 
-/** Resets per-store reaper throttles between tests. */
 function resetReaperThrottle(): void {
-  lastSweepAtMsByStore.clear();
+  reaper.unsubscribe?.();
+  reaper.unsubscribe = undefined;
+  reaper.targets.clear();
 }
 
 if (process.env.VITEST || process.env.NODE_ENV === "test") {

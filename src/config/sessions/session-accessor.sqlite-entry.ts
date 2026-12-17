@@ -1,443 +1,704 @@
-import type { MsgContext } from "../../auto-reply/templating.js";
+import { normalizeInternalTurnContext } from "../../auto-reply/internal-turn-source.js";
+import { coerceRequiredSqliteNumber as sqliteNumber } from "../../infra/sqlite-number.js";
+import { emitSessionLifecycleEvent } from "../../sessions/session-lifecycle-events.js";
+import { readOpenClawAgentDatabaseIdentity } from "../../state/openclaw-agent-db-identity.js";
+import { runOpenClawAgentWriteWithYieldingAdmission } from "../../state/openclaw-agent-db-transaction.js";
 import {
-  executeSqliteQuerySync,
-  executeSqliteQueryTakeFirstSync,
-} from "../../infra/kysely-sync.js";
-import { withOpenClawAgentDatabaseReadOnly } from "../../state/openclaw-agent-db-readonly.js";
-import {
+  getOpenClawAgentDatabaseIfOpen,
   openOpenClawAgentDatabase,
-  resolveOpenClawAgentSqlitePath,
-  runOpenClawAgentWriteTransaction,
+  withOpenClawAgentDatabaseRuntime,
 } from "../../state/openclaw-agent-db.js";
-import type { DeliveryContext } from "../../utils/delivery-context.types.js";
-import { isInternalSessionEffectsKey } from "./internal-session-key.js";
-import { deriveLastRoutePatch, deriveSessionMetaPatch } from "./metadata.js";
+import type { AgentDatabaseExecutionFileIdentity } from "../../state/openclaw-agent-execution-contract.js";
+import { captureOpenClawAgentDatabaseExecution } from "../../state/openclaw-agent-execution.js";
+import { prepareSessionMetaPatch } from "./metadata.js";
 import type {
-  ExactSessionEntry,
+  RecordInboundSessionMetaParams,
+  UpdateSessionLastRouteParams,
+} from "./runtime-types.js";
+import type {
   SessionAccessScope,
-  SessionEntryPatchContext,
-  SessionEntryPatchOptions,
-  SessionEntryStatus,
   SessionEntrySummary,
-  SessionTranscriptInstance,
   SessionEntryTargetPatchScope,
-  SessionTranscriptReadScope,
 } from "./session-accessor.sqlite-contract.js";
+import type { SqliteLifecycleTargetSnapshot } from "./session-accessor.sqlite-entry-equality.js";
+import { listSqliteSessionEntriesFromDatabase } from "./session-accessor.sqlite-entry-list.read.js";
+import { applySessionEntryPatchInDatabase } from "./session-accessor.sqlite-entry-mutation.js";
 import {
-  assertSqliteLifecycleTargetSnapshotUnchanged,
-  assertSqliteSessionEntrySelectionUnchanged,
-  collectSessionEntryLookupKeys,
-  createSqliteSessionIdentitySnapshot,
-  deleteLegacySessionEntryRows,
-  deleteSqliteLifecycleTargetRows,
-  readExactSessionEntryRow,
   readSessionEntryRow,
-  readSqliteLifecycleTargetSnapshot,
-  readSqliteSessionEntrySelectionSnapshot,
-  readSqliteSessionIdentitySnapshot,
-  writeSessionEntry,
+  readLifecycleTargetSnapshot,
+  readSessionEntrySelectionSnapshot,
 } from "./session-accessor.sqlite-entry-store.js";
-import { listSqliteTranscriptInstancesFromDatabase } from "./session-accessor.sqlite-history.js";
-import { emitCommittedSessionIdentityDiff } from "./session-accessor.sqlite-identity.js";
-import type { SqliteSessionEntryMaintenancePlan } from "./session-accessor.sqlite-lifecycle-types.js";
+import { prepareSessionIdentityPublication } from "./session-accessor.sqlite-identity.js";
+import { kickSessionEntryMaintenanceAfterWrite } from "./session-accessor.sqlite-maintenance-kick.js";
+import { createFallbackSessionEntry } from "./session-accessor.sqlite-normalize.js";
 import {
-  applySqliteSessionEntryMaintenance,
-  finalizeSqliteSessionEntryMaintenancePlansBestEffort,
-} from "./session-accessor.sqlite-maintenance.js";
-import {
-  createFallbackSessionEntry,
-  normalizeSqliteNumber,
-} from "./session-accessor.sqlite-normalize.js";
-import {
-  cloneSessionEntry,
-  getSessionKysely,
+  captureSqliteSessionWriteEnvironment,
   resolveSqliteScope,
-  resolveSqliteStoreScope,
   resolveSqliteTranscriptArchiveDirectory,
-  resolveSqliteTranscriptReadScope,
   runExclusiveSqliteSessionWrite,
   toDatabaseOptions,
+  withPreparedSqliteScope,
+  type ResolvedSqliteScope,
 } from "./session-accessor.sqlite-scope.js";
+import type { SessionEntryListScope } from "./session-accessor.types.js";
+import { patchSessionActorEntryInScope } from "./session-actor-entry-adapter.js";
+import { getSessionActorStorageBinding } from "./session-actor-storage-binding.js";
+import { assertCanonicalSessionKeyWrite } from "./session-canonical-row.js";
+import { readSessionEntryPatchPredicate } from "./session-entry-patch-guard.js";
 import {
-  parseSqliteSessionEntryJson as parseSessionEntryRow,
-  readSqliteSessionEntriesByStatus,
-} from "./session-accessor.sqlite-status.js";
-import { preserveSqliteSameKeySessionRolloverLineage } from "./session-entry-lineage.js";
-import type { GroupKeyResolution, SessionEntry } from "./types.js";
-import { mergeSessionEntry, mergeSessionEntryPreserveActivity } from "./types.js";
+  mergeSessionEntryPatch,
+  projectSessionEntryPatch,
+  type SessionEntryPatchOperation,
+  type SessionEntryPatchWriteIntent,
+} from "./session-entry-patch-operation.js";
+import { captureSessionEntryPatchSource } from "./session-entry-patch-source.js";
+import type {
+  SessionEntryUpdater,
+  SqliteSessionEntryPatchOptions,
+  SqliteSessionEntrySnapshotPatchParams,
+} from "./session-entry-patch-source.js";
+import { patchSessionEntryInWorker } from "./session-entry-patch.js";
+import type {
+  SessionEntryPatchGuard,
+  SessionEntryPatchCommitted,
+} from "./session-entry-patch.types.js";
+import { buildInboundSessionCreationStamp } from "./session-entry-provenance.js";
+import type { CapturedSessionEntryReadSource } from "./session-entry-read-source.types.js";
+import { kickSessionHistoryDiskBudgetMaintenance } from "./session-history-eviction.js";
+import {
+  captureExternalSessionCommitGuard,
+  composeSessionSourceAssertion,
+  sessionEntryCommitGuardOptions,
+  prepareSessionSourceAuthority,
+  runWithSessionSourceScope,
+  type PreparedSessionSourceAuthority,
+  type SessionSourceAssertion,
+} from "./session-source-authority.js";
+import { resolveSessionStorePathForScope } from "./session-store-path.js";
+import type { InternalSessionEntry as SessionEntry } from "./types.js";
+import { mergeSessionEntry } from "./types.js";
 
-// Public entry API. Async preparation precedes BEGIN; commit revalidates repository snapshots.
+export { loadSessionEntryForAdmission } from "./session-accessor.sqlite-entry-admission.js";
+export { replaceSessionEntrySync } from "./session-accessor.sqlite-entry-replace.js";
+export { ensureSessionEntrySync } from "./session-accessor.sqlite-initial-entry.js";
+export { listSessionEntriesReadOnly } from "./session-accessor.sqlite-entry-list.read.js";
+export { listSessionEntryKeysReadOnly } from "./session-retirement-read.js";
+export {
+  loadExactSessionEntryFromStoreReadOnly,
+  loadExactSessionEntryReadOnly,
+  loadSessionEntryByIdReadOnly,
+  loadSessionEntryReadOnly,
+  withSessionEntryReadOnlyScope,
+  loadSessionEntryReadOnlyInScope,
+} from "./session-accessor.sqlite-exact-read.js";
 
-type SqliteSessionEntryPatchOptions = SessionEntryPatchOptions & {
-  skipMaintenance?: boolean;
-};
+export {
+  loadExactSessionEntry,
+  loadExactSessionEntryCandidates,
+  loadSessionEntry,
+} from "./session-accessor.sqlite-entry-admitted-read.js";
 
-/** Loads one session entry from the additive SQLite session store. */
-export function loadSqliteSessionEntry(scope: SessionAccessScope): SessionEntry | undefined {
-  const resolved = resolveSqliteScope(scope);
+export function listSessionEntryRows(scope: SessionEntryListScope = {}): SessionEntrySummary[] {
+  const memory = getSessionActorStorageBinding(scope);
+  if (memory) {
+    return memory.actor.storage!.readCurrent(
+      { type: "session.entries.read", input: { projection: scope.projection } },
+      memory.authority,
+    );
+  }
+  const resolved = resolveSqliteScope({ ...scope, sessionKey: "" });
   const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-  return readSessionEntryRow(database, resolved.sessionKey)?.entry;
+  return listSqliteSessionEntriesFromDatabase(database, resolved, scope);
 }
 
-/** Loads one session entry without opening its agent database writable. */
-export function loadSqliteSessionEntryReadOnly(
-  scope: SessionAccessScope,
-): SessionEntry | undefined {
-  const resolved = resolveSqliteScope(scope);
-  const result = withOpenClawAgentDatabaseReadOnly(
-    (database) => readSessionEntryRow(database, resolved.sessionKey)?.entry,
-    toDatabaseOptions(resolved),
-  );
-  return result.found ? result.value : undefined;
-}
-
-/** Loads one exact persisted-key entry from the additive SQLite session store. */
-export function loadExactSqliteSessionEntry(
-  scope: SessionAccessScope,
-): ExactSessionEntry | undefined {
-  const sessionKey = scope.sessionKey.trim();
-  if (!sessionKey) {
-    return undefined;
+export function readSessionUpdatedAtCore(scope: SessionAccessScope): number | undefined {
+  const memory = getSessionActorStorageBinding(scope);
+  if (memory) {
+    return memory.actor.storage!.readCurrent(
+      { type: "session.entry.read", input: {} },
+      memory.authority,
+    )?.updatedAt;
   }
   const resolved = resolveSqliteScope(scope);
   const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-  const row = readExactSessionEntryRow(database, sessionKey);
-  return row ? { sessionKey, entry: row.entry } : undefined;
+  const row = readSessionEntryRow(database, resolved.sessionKey, "list")?.row;
+  return row ? sqliteNumber(row.updated_at) : undefined;
 }
 
-/** Resolves the persisted session key for a SQLite transcript session id. */
-export function resolveSqliteSessionKeyBySessionId(
-  scope: Pick<SessionTranscriptReadScope, "agentId" | "env" | "sessionId" | "storePath">,
-): string | undefined {
-  const resolved = resolveSqliteTranscriptReadScope(scope);
-  const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-  const db = getSessionKysely(database.db);
-  const row = executeSqliteQueryTakeFirstSync(
-    database.db,
-    db
-      .selectFrom("sessions")
-      .select("session_key")
-      .where("session_id", "=", resolved.sessionId)
-      .limit(1),
-  );
-  return row?.session_key;
-}
-
-/** Lists session entries from the additive SQLite session store. */
-export function listSqliteSessionEntries(
-  scope: Partial<Omit<SessionAccessScope, "sessionKey">> = {},
-): SessionEntrySummary[] {
-  const resolved = resolveSqliteScope({ ...scope, sessionKey: "" });
-  const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-  const db = getSessionKysely(database.db);
-  const rows = executeSqliteQuerySync(
-    database.db,
-    db
-      .selectFrom("session_entries")
-      .select(["session_key", "entry_json", "session_id", "updated_at"])
-      .orderBy("session_key", "asc"),
-  ).rows;
-  return rows
-    .map((row) => {
-      if (isInternalSessionEffectsKey(row.session_key)) {
-        return undefined;
-      }
-      const entry = parseSessionEntryRow(row);
-      return entry ? { sessionKey: row.session_key, entry } : undefined;
-    })
-    .filter((entry): entry is SessionEntrySummary => entry !== undefined);
-}
-
-/** Lists only entries whose normalized session row has one of the requested statuses. */
-export function listSqliteSessionEntriesByStatus(
-  scope: Partial<Omit<SessionAccessScope, "sessionKey">>,
-  statuses: readonly SessionEntryStatus[],
-): SessionEntrySummary[] {
-  const resolved = resolveSqliteScope({ ...scope, sessionKey: "" });
-  const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-  return readSqliteSessionEntriesByStatus(database, statuses).filter(
-    ({ sessionKey }) => !isInternalSessionEffectsKey(sessionKey),
-  );
-}
-
-/** Lists transcript-bearing SQLite sessions, including retained rows from session-id rotation. */
-export function listSqliteSessionTranscriptInstances(
-  scope: Partial<Omit<SessionAccessScope, "sessionKey">> = {},
-): SessionTranscriptInstance[] {
-  const resolved = resolveSqliteScope({ ...scope, sessionKey: "" });
-  const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-  const currentEntries = new Map(
-    listSqliteSessionEntries(scope).map((summary) => [summary.sessionKey, summary.entry]),
-  );
-  return listSqliteTranscriptInstancesFromDatabase({
-    agentId: resolved.agentId,
-    currentEntries,
-    database,
-    databasePath: resolveOpenClawAgentSqlitePath(toDatabaseOptions(resolved)),
-  });
-}
-
-/** Reads a session activity timestamp from the additive SQLite session store. */
-export function readSqliteSessionUpdatedAt(scope: SessionAccessScope): number | undefined {
-  const resolved = resolveSqliteScope(scope);
-  const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-  const row = readSessionEntryRow(database, resolved.sessionKey)?.row;
-  return row ? normalizeSqliteNumber(row.updated_at) : undefined;
-}
-
-/** Applies a partial entry update to the additive SQLite session store. */
-export async function upsertSqliteSessionEntry(
+export async function upsertSessionEntryCore(
   scope: SessionAccessScope,
   patch: Partial<SessionEntry>,
+  options: Pick<SqliteSessionEntryPatchOptions, "assertCommitAllowed" | "workerGuard"> = {},
 ): Promise<SessionEntry | null> {
-  return await patchSqliteSessionEntry(scope, () => patch, {
-    fallbackEntry: createFallbackSessionEntry(patch),
-  });
-}
-
-/** Replaces one entry in the additive SQLite session store. */
-export async function replaceSqliteSessionEntry(
-  scope: SessionAccessScope,
-  entry: SessionEntry,
-): Promise<SessionEntry | null> {
-  return await patchSqliteSessionEntry(scope, () => entry, {
-    fallbackEntry: entry,
-    replaceEntry: true,
-  });
-}
-
-/** Replaces one entry synchronously for sync session runtimes. */
-export function replaceSqliteSessionEntrySync(
-  scope: SessionAccessScope,
-  entry: SessionEntry,
-): void {
-  const resolved = resolveSqliteScope(scope);
-  let previous = new Map<string, SessionEntry>();
-  let current = new Map<string, SessionEntry>();
-  runOpenClawAgentWriteTransaction((database) => {
-    const identityKeys = collectSessionEntryLookupKeys(database, resolved.sessionKey);
-    previous = readSqliteSessionIdentitySnapshot(database, identityKeys);
-    writeSessionEntry(database, resolved.sessionKey, entry);
-    current = readSqliteSessionIdentitySnapshot(database, identityKeys);
-  }, toDatabaseOptions(resolved));
-  emitCommittedSessionIdentityDiff(previous, current);
-}
-
-/** Patches one entry in the additive SQLite session store. */
-export async function patchSqliteSessionEntry(
-  scope: SessionAccessScope,
-  update: (
-    entry: SessionEntry,
-    context: SessionEntryPatchContext,
-  ) => Promise<Partial<SessionEntry> | null> | Partial<SessionEntry> | null,
-  options: SqliteSessionEntryPatchOptions = {},
-): Promise<SessionEntry | null> {
-  const resolved = resolveSqliteScope(scope);
-  return await runExclusiveSqliteSessionWrite(resolved, async () => {
-    const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-    const prepared = readSqliteSessionEntrySelectionSnapshot(
-      database,
-      resolved.sessionKey,
-      options.replaceEntry === true,
-    );
-    const writeBase = prepared.selected?.entry ?? options.fallbackEntry;
-    if (!writeBase) {
-      return null;
-    }
-    const patch = await update(cloneSessionEntry(writeBase), {
-      existingEntry: prepared.selected?.entry
-        ? cloneSessionEntry(prepared.selected.entry)
-        : undefined,
-    });
-    const maintenancePlans: SqliteSessionEntryMaintenancePlan[] = [];
-    let result: SessionEntry | null = null;
-    let previousIdentity = new Map<string, SessionEntry>();
-    let currentIdentity = new Map<string, SessionEntry>();
-    runOpenClawAgentWriteTransaction((writeDatabase) => {
-      const fresh = readSqliteSessionEntrySelectionSnapshot(
-        writeDatabase,
-        resolved.sessionKey,
-        options.replaceEntry === true,
-      );
-      assertSqliteSessionEntrySelectionUnchanged(prepared, fresh, "session-entry.patch");
-      if (!patch) {
-        result = cloneSessionEntry(writeBase);
-        return;
-      }
-      const identityKeys = [
-        resolved.sessionKey,
-        ...fresh.selectedRows.map((row) => row.sessionKey),
-      ];
-      previousIdentity = createSqliteSessionIdentitySnapshot(fresh.selectedRows);
-      const merged = options.replaceEntry
-        ? cloneSessionEntry(patch as SessionEntry)
-        : options.preserveActivity
-          ? mergeSessionEntryPreserveActivity(writeBase, patch)
-          : mergeSessionEntry(writeBase, patch);
-      const next = options.replaceEntry
-        ? merged
-        : preserveSqliteSameKeySessionRolloverLineage({
-            next: merged,
-            previous: writeBase,
-            sessionKey: resolved.sessionKey,
-          });
-      writeSessionEntry(writeDatabase, resolved.sessionKey, next);
-      deleteLegacySessionEntryRows(
-        writeDatabase,
-        fresh.selected?.legacyKeys ?? [],
-        resolved.sessionKey,
-      );
-      maintenancePlans.push(
-        applySqliteSessionEntryMaintenance(writeDatabase, {
-          activeSessionKey: resolved.sessionKey,
-          archiveDirectory: resolveSqliteTranscriptArchiveDirectory(resolved),
-          maintenanceConfig: options.maintenanceConfig,
-          skipMaintenance: options.skipMaintenance,
-        }),
-      );
-      currentIdentity = readSqliteSessionIdentitySnapshot(writeDatabase, identityKeys);
-      result = cloneSessionEntry(next);
-    }, toDatabaseOptions(resolved));
-    emitCommittedSessionIdentityDiff(previousIdentity, currentIdentity);
-    finalizeSqliteSessionEntryMaintenancePlansBestEffort(resolved, maintenancePlans);
-    return result;
-  });
-}
-
-/** Patches one logical entry selected from a canonical key and alias set. */
-export async function patchSqliteSessionEntryTarget(
-  scope: SessionEntryTargetPatchScope,
-  update: (
-    entry: SessionEntry,
-    context: SessionEntryPatchContext,
-  ) => Promise<Partial<SessionEntry> | null> | Partial<SessionEntry> | null,
-  options: SqliteSessionEntryPatchOptions = {},
-): Promise<SessionEntry | null> {
-  const resolved = resolveSqliteStoreScope(scope.storePath, { agentId: scope.agentId });
-  return await runExclusiveSqliteSessionWrite(resolved, async () => {
-    const database = openOpenClawAgentDatabase(toDatabaseOptions(resolved));
-    const prepared = readSqliteLifecycleTargetSnapshot(database, scope.target);
-    const writeBase = prepared.primary?.entry ?? options.fallbackEntry;
-    if (!writeBase) {
-      return null;
-    }
-    const patch = await update(cloneSessionEntry(writeBase), {
-      existingEntry: prepared.primary?.entry
-        ? cloneSessionEntry(prepared.primary.entry)
-        : undefined,
-    });
-    const maintenancePlans: SqliteSessionEntryMaintenancePlan[] = [];
-    let result: SessionEntry | null = null;
-    let previousIdentity = new Map<string, SessionEntry>();
-    let currentIdentity = new Map<string, SessionEntry>();
-    runOpenClawAgentWriteTransaction((writeDatabase) => {
-      const fresh = readSqliteLifecycleTargetSnapshot(writeDatabase, scope.target);
-      assertSqliteLifecycleTargetSnapshotUnchanged(prepared, fresh, "session-entry-target.patch");
-      if (!patch) {
-        result = cloneSessionEntry(writeBase);
-        return;
-      }
-      const identityKeys = [
-        scope.target.canonicalKey,
-        ...scope.target.storeKeys,
-        ...fresh.rows.map((row) => row.sessionKey),
-      ];
-      previousIdentity = createSqliteSessionIdentitySnapshot(fresh.rows);
-      const merged = options.replaceEntry
-        ? cloneSessionEntry(patch as SessionEntry)
-        : options.preserveActivity
-          ? mergeSessionEntryPreserveActivity(writeBase, patch)
-          : mergeSessionEntry(writeBase, patch);
-      const next = options.replaceEntry
-        ? merged
-        : preserveSqliteSameKeySessionRolloverLineage({
-            next: merged,
-            previous: writeBase,
-            sessionKey: scope.target.canonicalKey,
-          });
-      deleteSqliteLifecycleTargetRows(writeDatabase, scope.target);
-      writeSessionEntry(writeDatabase, scope.target.canonicalKey, next);
-      maintenancePlans.push(
-        applySqliteSessionEntryMaintenance(writeDatabase, {
-          activeSessionKey: scope.target.canonicalKey,
-          archiveDirectory: resolveSqliteTranscriptArchiveDirectory(resolved),
-          maintenanceConfig: options.maintenanceConfig,
-          skipMaintenance: options.skipMaintenance,
-        }),
-      );
-      currentIdentity = readSqliteSessionIdentitySnapshot(writeDatabase, identityKeys);
-      result = cloneSessionEntry(next);
-    }, toDatabaseOptions(resolved));
-    emitCommittedSessionIdentityDiff(previousIdentity, currentIdentity);
-    finalizeSqliteSessionEntryMaintenancePlansBestEffort(resolved, maintenancePlans);
-    return result;
-  });
-}
-
-/** Forks one parent SQLite transcript into a new child transcript. */
-
-export async function recordSqliteInboundSessionMeta(params: {
-  storePath: string;
-  sessionKey: string;
-  ctx: MsgContext;
-  groupResolution?: GroupKeyResolution | null;
-  createIfMissing?: boolean;
-}): Promise<SessionEntry | null> {
-  const createIfMissing = params.createIfMissing ?? true;
-  return await patchSqliteSessionEntry(
-    { sessionKey: params.sessionKey, storePath: params.storePath },
-    (_entry, context) =>
-      deriveSessionMetaPatch({
-        ctx: params.ctx,
-        sessionKey: params.sessionKey,
-        existing: context.existingEntry,
-        groupResolution: params.groupResolution,
-      }),
+  return await applySessionEntryOperation(
+    scope,
+    { kind: "fields", patch },
     {
-      // Inbound metadata must not refresh activity timestamps; idle reset
-      // evaluation relies on updatedAt from actual session turns.
-      preserveActivity: true,
-      ...(createIfMissing ? { fallbackEntry: mergeSessionEntry(undefined, {}) } : {}),
+      ...options,
+      fallbackEntry: createFallbackSessionEntry(patch),
     },
   );
 }
 
-/** Updates last-route/delivery metadata without refreshing activity timestamps. */
-export async function updateSqliteSessionLastRoute(params: {
-  storePath: string;
-  sessionKey: string;
-  channel?: SessionEntry["lastChannel"];
-  to?: string;
-  accountId?: string;
-  threadId?: string | number;
-  route?: SessionEntry["route"];
-  deliveryContext?: DeliveryContext;
-  ctx?: MsgContext;
-  groupResolution?: GroupKeyResolution | null;
-  createIfMissing?: boolean;
-}): Promise<SessionEntry | null> {
-  const createIfMissing = params.createIfMissing ?? true;
-  return await patchSqliteSessionEntry(
+export async function replaceSessionEntry(
+  scope: SessionAccessScope,
+  entry: SessionEntry,
+): Promise<SessionEntry | null> {
+  return await applySessionEntryOperation(
+    scope,
+    { kind: "fields", patch: entry },
+    {
+      fallbackEntry: entry,
+      replaceEntry: true,
+    },
+  );
+}
+
+export async function patchSessionEntryCore(
+  scope: SessionAccessScope,
+  update: SessionEntryUpdater,
+  options: Omit<SqliteSessionEntryPatchOptions, "result"> = {},
+): Promise<SessionEntry | null> {
+  return await patchSessionEntryInScope(scope, update, options);
+}
+
+export function applySessionEntryOperation(
+  scope: SessionAccessScope,
+  operation: SessionEntryPatchOperation,
+  options: SqliteSessionEntryPatchOptions & { result: "none" },
+): Promise<void>;
+export function applySessionEntryOperation(
+  scope: SessionAccessScope,
+  operation: SessionEntryPatchOperation,
+  options?: SqliteSessionEntryPatchOptions & { result?: never },
+): Promise<SessionEntry | null>;
+export async function applySessionEntryOperation(
+  scope: SessionAccessScope,
+  operation: SessionEntryPatchOperation,
+  options: SqliteSessionEntryPatchOptions = {},
+): Promise<SessionEntry | null | void> {
+  const entry = await patchSessionEntryInScope(scope, structuredClone(operation), {
+    workerGuard: {},
+    ...options,
+  });
+  if (options.result !== "none") {
+    return entry;
+  }
+}
+
+async function patchSessionEntryInScope(
+  scope: SessionAccessScope,
+  update: SqliteSessionEntrySnapshotPatchParams["update"],
+  options: SqliteSessionEntryPatchOptions,
+  databaseAgentId?: string,
+): Promise<SessionEntry | null> {
+  const memory = patchSessionActorEntryInScope(scope, {
+    update,
+    options,
+    sessionKey: scope.sessionKey,
+  });
+  if (memory) {
+    return (await memory).entry;
+  }
+  const storePath = resolveSessionStorePathForScope(scope);
+  return withPreparedSqliteScope(
+    scope,
+    (resolved, sharedWriteReserved) => {
+      if (databaseAgentId) {
+        resolved.databaseAgentId = databaseAgentId;
+      }
+      assertCanonicalSessionKeyWrite(resolved.sessionKey, resolved.agentId);
+      return patchSqliteSessionEntrySnapshot({
+        operationLabel: "session-entry.patch",
+        validateCanonicalKeys: options.replaceEntry !== true,
+        options,
+        selection: {
+          kind: "entry",
+          sessionKey: resolved.sessionKey,
+          exact: options.replaceEntry === true,
+        },
+        readSnapshot: (database, includeWindowFacts) =>
+          readSessionEntrySelectionSnapshot(
+            database,
+            resolved.sessionKey,
+            options.replaceEntry === true,
+            includeWindowFacts,
+          ),
+        resolved,
+        sessionKey: resolved.sessionKey,
+        storePath,
+        sharedWriteReserved,
+        update,
+      });
+    },
+    options.signal,
+    true,
+  );
+}
+
+export async function patchSessionEntryTarget(
+  scope: SessionEntryTargetPatchScope,
+  update: SessionEntryUpdater,
+  options: Omit<SqliteSessionEntryPatchOptions, "result"> = {},
+): Promise<SessionEntry | null> {
+  return await patchSessionEntryTargetInScope(scope, update, options);
+}
+
+export function applySessionEntryTargetOperation(
+  scope: SessionEntryTargetPatchScope,
+  operation: SessionEntryPatchOperation,
+  options: SqliteSessionEntryPatchOptions & { result: "none" },
+): Promise<void>;
+export function applySessionEntryTargetOperation(
+  scope: SessionEntryTargetPatchScope,
+  operation: SessionEntryPatchOperation,
+  options?: SqliteSessionEntryPatchOptions & { result?: never },
+): Promise<SessionEntry | null>;
+export async function applySessionEntryTargetOperation(
+  scope: SessionEntryTargetPatchScope,
+  operation: SessionEntryPatchOperation,
+  options: SqliteSessionEntryPatchOptions = {},
+): Promise<SessionEntry | null | void> {
+  const entry = await patchSessionEntryTargetInScope(scope, structuredClone(operation), {
+    workerGuard: {},
+    ...options,
+  });
+  if (options.result !== "none") {
+    return entry;
+  }
+}
+
+async function patchSessionEntryTargetInScope(
+  scope: SessionEntryTargetPatchScope,
+  update: SqliteSessionEntrySnapshotPatchParams["update"],
+  options: SqliteSessionEntryPatchOptions,
+): Promise<SessionEntry | null> {
+  const memory = patchSessionActorEntryInScope(
+    { ...scope, sessionKey: scope.target.canonicalKey },
+    { update, options, sessionKey: scope.target.canonicalKey },
+  );
+  if (memory) {
+    return (await memory).entry;
+  }
+  const source = scope.readSource;
+  const target = {
+    agentId: scope.agentId,
+    env: scope.env,
+    sessionKey: scope.target.canonicalKey,
+    storePath: scope.storePath,
+  };
+  const storePath = source?.path ?? resolveSessionStorePathForScope(target);
+  const patch = (resolved: ResolvedSqliteScope, sharedWriteReserved = false) =>
+    patchSqliteSessionEntrySnapshot({
+      operationLabel: "session-entry-target.patch",
+      capturedSource: source,
+      validateCanonicalKeys: true,
+      options,
+      selection: { kind: "target", target: scope.target },
+      readSnapshot: (database, includeWindowFacts) =>
+        readLifecycleTargetSnapshot(database, scope.target, { includeWindowFacts }),
+      resolved,
+      sessionKey: scope.target.canonicalKey,
+      storePath,
+      sharedWriteReserved,
+      update,
+    });
+  return source
+    ? patch({
+        agentId: scope.agentId ?? source.agentId,
+        databaseAgentId: source.agentId,
+        env: captureSqliteSessionWriteEnvironment(scope.env),
+        path: source.path,
+        ownerStorePath: source.path,
+        sessionKey: "",
+      })
+    : withPreparedSqliteScope(target, patch, options.signal, true);
+}
+
+async function patchSqliteSessionEntrySnapshot(
+  params: SqliteSessionEntrySnapshotPatchParams,
+): Promise<SessionEntry | null> {
+  const { options, sessionKey } = params;
+  const captured = params.capturedSource;
+  const {
+    resolved,
+    databaseOptions,
+    databasePath,
+    targetIdentity,
+    useWorker,
+    ensureIdentitySource,
+    assertCapturedSource,
+    assertCurrent,
+  } = captureSessionEntryPatchSource(params);
+  let lifecycleEffects: SessionEntryPatchCommitted["lifecycleEffects"];
+  const prepare = async (prepared: SqliteLifecycleTargetSnapshot) => {
+    const existing = prepared[0]?.entry;
+    if (
+      options.prepareIf?.kind === "live-model-switch-pending" &&
+      !existing?.liveModelSwitchPending
+    ) {
+      return undefined;
+    }
+    const writeBase = existing ?? options.fallbackEntry;
+    if (!writeBase) {
+      return undefined;
+    }
+    let contextEntry = existing;
+    let contextEntryBorrowed = true;
+    const writeIntent: SessionEntryPatchWriteIntent = {};
+    const next =
+      typeof params.update !== "function"
+        ? projectSessionEntryPatch({
+            ...options,
+            existing,
+            writeBase,
+            writeIntent,
+            sessionKey,
+            operation: params.update,
+            onLifecycleProjection: (effects) => {
+              lifecycleEffects = effects;
+            },
+          })
+        : mergeSessionEntryPatch({
+            ...options,
+            existing,
+            writeBase,
+            writeIntent,
+            sessionKey,
+            patch: await params.update(structuredClone(writeBase), {
+              get existingEntry() {
+                if (contextEntryBorrowed) {
+                  contextEntry = contextEntry ? structuredClone(contextEntry) : undefined;
+                  contextEntryBorrowed = false;
+                }
+                return contextEntry;
+              },
+              set existingEntry(entry) {
+                contextEntry = entry;
+                contextEntryBorrowed = false;
+              },
+            }),
+          });
+    return {
+      ...writeIntent,
+      selection: params.selection,
+      prepared,
+      sessionKey,
+      writeBase,
+      next,
+      operationLabel: params.operationLabel,
+      validateCanonicalKeys: params.validateCanonicalKeys,
+      consumePendingReset: options.consumePendingReset,
+      providerReviewMutation: options.providerReviewMutation,
+      shouldCommitIf: options.workerGuard?.shouldCommitIf,
+      conversation: options.workerGuard?.conversation,
+    };
+  };
+  const withDatabase = <T>(operation: () => T | Promise<T>) => {
+    assertCurrent?.();
+    return !getOpenClawAgentDatabaseIfOpen(databaseOptions)
+      ? withOpenClawAgentDatabaseRuntime(databaseOptions, operation, assertCurrent)
+      : operation();
+  };
+  let writtenSource: AgentDatabaseExecutionFileIdentity | undefined;
+  const creatingExecution =
+    useWorker && !options.retainedExecution && targetIdentity.key.startsWith("path:")
+      ? captureOpenClawAgentDatabaseExecution(databaseOptions, {
+          expectedCreationIdentity: targetIdentity,
+        })
+      : undefined;
+  const workerPatch = (source: PreparedSessionSourceAuthority, assertSource?: () => void) =>
+    patchSessionEntryInWorker({
+      database: { ...databaseOptions, path: databasePath },
+      expectedCreationIdentity: targetIdentity,
+      databaseIdentity:
+        typeof captured?.databaseIdentity === "string" ? captured.databaseIdentity : undefined,
+      agentId: resolved.agentId,
+      selection: params.selection,
+      assertCurrent: () => assertCurrent?.(),
+      guard: options.workerGuard,
+      assertCommitAllowed: () => {
+        options.assertCommitAllowed?.();
+        assertSource?.();
+      },
+      shouldCommit: options.shouldCommit,
+      preparedSource: source,
+      retainedExecution: options.retainedExecution ?? creatingExecution,
+      reduction:
+        typeof params.update === "function"
+          ? undefined
+          : {
+              operation: params.update,
+              selection: params.selection,
+              sessionKey,
+              operationLabel: params.operationLabel,
+              validateCanonicalKeys: params.validateCanonicalKeys,
+              returnEntry:
+                options.result === "none" && !options.onCommitted && !options.onCommittedSource
+                  ? false
+                  : undefined,
+              fallbackEntry: options.fallbackEntry,
+              replaceEntry: options.replaceEntry,
+              preserveActivity: options.preserveActivity,
+              consumePendingReset: options.consumePendingReset,
+              providerReviewMutation: options.providerReviewMutation,
+              shouldCommitIf: options.workerGuard?.shouldCommitIf,
+              conversation: options.workerGuard?.conversation,
+              ensureIdentitySource,
+            },
+      prepare,
+      onCommitted: options.onCommitted,
+      onCommittedSource: options.onCommittedSource,
+    }).then((result) => {
+      writtenSource = result.writtenSource;
+      return result.entry;
+    });
+  const sourceAssertion = options.workerGuard?.source;
+  const pendingCommit = runExclusiveSqliteSessionWrite(
+    resolved,
+    async () => {
+      if (useWorker) {
+        const source = await prepareSessionSourceAuthority(sourceAssertion);
+        const locality: "same-store" | "cross-store" =
+          !source.nativeSource &&
+          source.checks.every(
+            ({ predicate }) => targetIdentity.key === `file:${predicate.source.databaseIdentity}`,
+          )
+            ? "same-store"
+            : "cross-store";
+        if (ensureIdentitySource && locality !== "same-store") {
+          await source.release?.();
+          throw new Error("Transaction-local entry authority differs from its writer");
+        }
+        if (locality === "same-store") {
+          return workerPatch(source);
+        }
+        await source.release?.();
+        return runWithSessionSourceScope(
+          sourceAssertion,
+          () =>
+            workerPatch({ assertCurrent: () => sourceAssertion?.(), checks: [] }, sourceAssertion),
+          { checkAfter: false },
+        );
+      }
+      const patchNative = async () =>
+        withDatabase(async () => {
+          const database = openOpenClawAgentDatabase(databaseOptions);
+          assertCapturedSource(database);
+          const prepared = params.readSnapshot(database);
+          const input = await prepare(prepared);
+          if (!input) {
+            return null;
+          }
+          return withDatabase(async () => {
+            let result: SessionEntry | null = null;
+            let committedSource: CapturedSessionEntryReadSource | undefined;
+            let transcriptPredicate: SessionEntryPatchCommitted["transcriptPredicate"];
+            const publish = await runOpenClawAgentWriteWithYieldingAdmission(
+              (writeDatabase) => {
+                assertCapturedSource(writeDatabase);
+                options.workerGuard?.assertCurrent?.();
+                if (options.shouldCommit?.() === false) {
+                  return undefined;
+                }
+                const predicate = readSessionEntryPatchPredicate(
+                  writeDatabase,
+                  sessionKey,
+                  options.workerGuard?.shouldCommitIf,
+                );
+                if (!predicate.matches) {
+                  return undefined;
+                }
+                const mutation = applySessionEntryPatchInDatabase(writeDatabase, {
+                  ...input,
+                  readSnapshot: (current) => params.readSnapshot(current, true),
+                  options: {
+                    ...options,
+                    assertCommitAllowed: () => {
+                      options.assertCommitAllowed?.();
+                      options.workerGuard?.assertMutationAllowed?.();
+                      options.workerGuard?.source?.();
+                    },
+                  },
+                });
+                result = mutation.entry;
+                transcriptPredicate =
+                  mutation.entry.sessionId === predicate.transcriptPredicate?.sessionId
+                    ? predicate.transcriptPredicate
+                    : undefined;
+                if (!mutation.identity) {
+                  return undefined;
+                }
+                const identity = readOpenClawAgentDatabaseIdentity(writeDatabase);
+                writtenSource = {
+                  kind: "file",
+                  physicalIdentity: identity.identity,
+                  birthtime: identity.birthtime,
+                  nativeLocation: identity.canonicalPath,
+                };
+                if (options.onCommittedSource) {
+                  committedSource = {
+                    agentId: writeDatabase.agentId,
+                    path: writeDatabase.path,
+                    databaseIdentity: identity.identity,
+                    databaseBirthtime: identity.birthtime,
+                  };
+                }
+                return prepareSessionIdentityPublication(
+                  writeDatabase,
+                  resolved.agentId,
+                  mutation.identity.previous,
+                  mutation.identity.current,
+                );
+              },
+              databaseOptions,
+              { operationLabel: params.operationLabel },
+            );
+            try {
+              if (input.next && result) {
+                if (lifecycleEffects) {
+                  options.onCommitted?.(result, transcriptPredicate, lifecycleEffects);
+                } else if (transcriptPredicate) {
+                  options.onCommitted?.(result, transcriptPredicate);
+                } else {
+                  options.onCommitted?.(result);
+                }
+                if (committedSource) {
+                  options.onCommittedSource?.(committedSource, result);
+                }
+              }
+            } finally {
+              publish?.();
+            }
+            return result;
+          });
+        });
+      return runWithSessionSourceScope(sourceAssertion, patchNative, { checkAfter: false });
+    },
+    params.operationLabel,
+    undefined,
+    params.sharedWriteReserved || options.retainedExecution || (useWorker && !sourceAssertion)
+      ? "foreground-reentrant"
+      : "foreground",
+    options.signal,
+  );
+  let committed: SessionEntry | null;
+  try {
+    committed = await pendingCommit;
+  } finally {
+    await creatingExecution?.release();
+  }
+  if (writtenSource) {
+    kickSessionEntryMaintenanceAfterWrite({
+      source: writtenSource,
+      activeSessionKey: sessionKey,
+      archiveDirectory: resolveSqliteTranscriptArchiveDirectory(resolved),
+      maintenanceConfig: options.maintenanceConfig,
+      scope: resolved,
+      skipMaintenance: options.skipMaintenance,
+      storePath: params.storePath,
+    });
+    kickSessionHistoryDiskBudgetMaintenance({
+      ...(resolved.agentId ? { agentId: resolved.agentId } : {}),
+      env: resolved.env,
+      storePath: params.storePath,
+      ...(options.maintenanceConfig ? { maintenanceConfig: options.maintenanceConfig } : {}),
+    });
+  }
+  return committed;
+}
+
+export async function recordInboundSessionMeta(
+  input: RecordInboundSessionMetaParams,
+  options?: { keepDeliveryRoute?: boolean },
+): Promise<SessionEntry | null> {
+  normalizeInternalTurnContext(input.ctx);
+  const metadata = prepareSessionMetaPatch({
+    ctx: input.ctx,
+    groupResolution: input.groupResolution,
+    keepDeliveryRoute: options?.keepDeliveryRoute,
+  });
+  return await applySessionEntryOperation(
+    { sessionKey: input.sessionKey, storePath: input.storePath },
+    {
+      kind: "inbound-metadata",
+      sessionKey: input.sessionKey,
+      metadata,
+      creation: buildInboundSessionCreationStamp(input.ctx),
+    },
+    {
+      preserveActivity: true,
+      workerGuard: { assertMutationAllowed: input.assertCommitAllowed },
+      onCommittedSource: metadata.privateTelegramTopicName
+        ? (source) =>
+            emitSessionLifecycleEvent({
+              agentId: source.agentId,
+              sessionKey: input.sessionKey,
+              reason: "metadata",
+              scope: "session-entry",
+            })
+        : undefined,
+      fallbackEntry: input.createIfMissing === false ? undefined : mergeSessionEntry(undefined, {}),
+    },
+  );
+}
+
+export async function updateSessionLastRoute(
+  params: UpdateSessionLastRouteParams & {
+    assertCommitAllowed?: () => void;
+    workerGuard?: SessionEntryPatchGuard;
+  },
+): Promise<SessionEntry | null> {
+  return await updateSessionLastRouteInScope(
     { sessionKey: params.sessionKey, storePath: params.storePath },
-    (_entry, context) =>
-      deriveLastRoutePatch({
+    {
+      ...params,
+      assertCommitAllowed: captureExternalSessionCommitGuard(params.assertCommitAllowed),
+    },
+  );
+}
+
+export async function updateSessionLastRouteInScope(
+  scope: SessionAccessScope & { databaseAgentId?: string },
+  params: Omit<UpdateSessionLastRouteParams, "storePath" | "sessionKey"> & {
+    assertCommitAllowed?: SessionSourceAssertion;
+    workerGuard?: SessionEntryPatchGuard;
+  },
+): Promise<SessionEntry | null> {
+  if (params.ctx) {
+    normalizeInternalTurnContext(params.ctx);
+  }
+  const createIfMissing = params.createIfMissing ?? true;
+  const { source, ...routeGuard } = params.workerGuard ?? {};
+  const commitGuard = sessionEntryCommitGuardOptions(
+    source
+      ? composeSessionSourceAssertion([source, params.assertCommitAllowed])
+      : params.assertCommitAllowed,
+  );
+  return await patchSessionEntryInScope(
+    scope,
+    {
+      kind: "last-route",
+      route: {
         channel: params.channel,
         to: params.to,
         accountId: params.accountId,
         threadId: params.threadId,
         route: params.route,
         deliveryContext: params.deliveryContext,
-        ctx: params.ctx,
-        groupResolution: params.groupResolution,
-        existing: context.existingEntry,
-        sessionKey: params.sessionKey,
-      }),
+        sessionKey: scope.sessionKey,
+        metadata: params.ctx
+          ? prepareSessionMetaPatch({ ctx: params.ctx, groupResolution: params.groupResolution })
+          : undefined,
+      },
+      creation: buildInboundSessionCreationStamp(params.ctx),
+    },
     {
-      // Route updates must not refresh activity timestamps (#49515).
       preserveActivity: true,
+      ...commitGuard,
+      workerGuard: { ...routeGuard, ...commitGuard.workerGuard },
       ...(createIfMissing ? { fallbackEntry: mergeSessionEntry(undefined, {}) } : {}),
     },
+    scope.databaseAgentId,
   );
 }
-
-/** Writes the forked child's transcript rows (copied branch or header-only). */

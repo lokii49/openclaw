@@ -1,13 +1,10 @@
-// Unified operator approval lookup and first-answer resolution handlers.
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import {
   ErrorCodes,
-  errorShape,
   isWellFormedApprovalId,
   type ApprovalDecision,
-  type ApprovalHistoryParams,
   type ApprovalHistoryResult,
-  type ApprovalResolveParams,
   type ApprovalSnapshot,
   validateApprovalGetParams,
   validateApprovalHistoryParams,
@@ -21,32 +18,37 @@ import type {
 import type { PluginApprovalRequestPayload } from "../../infra/plugin-approvals.js";
 import type { SystemAgentApprovalRequestPayload } from "../../infra/system-agent-approvals.js";
 import type { OpenClawStateDatabaseOptions } from "../../state/openclaw-state-db.js";
+import { prepareApprovalChannelCustody } from "../approval-channel-custody.js";
 import { normalizeControlUiBasePath } from "../control-ui-shared.js";
 import type { ExecApprovalManager, ExecApprovalRecord } from "../exec-approval-manager.js";
 import {
-  canAccessOperatorApproval,
-  canResolveOperatorApproval,
-  canReviewOperatorApproval,
-} from "../operator-approval-authorization.js";
+  approvalSnapshotForReleasedClient,
+  revealParticipationApprovalDetail,
+  supportsApprovalReviewEvidence,
+} from "../exec-approval-participation-detail.js";
+import { canResolveParticipationExecApproval } from "../exec-approval-participation.js";
+import { projectOperatorApprovalSnapshot } from "../operator-approval-snapshot.js";
 import {
-  getOperatorApprovalDetailed,
-  getOperatorApprovalDetailedByLocator,
   listTerminalOperatorApprovals,
   OperatorApprovalHistoryCursorError,
   type OperatorApprovalRecord,
   type OperatorApprovalResolver,
 } from "../operator-approval-store.js";
+import type { OperatorApprovalStoreGuard } from "../operator-approval-store.types.js";
 import {
   publishAppliedApprovalResolution,
   type ExecApprovalIosPushDelivery,
   type PluginApprovalIosPushDelivery,
 } from "./approval-publication.js";
-import type {
-  GatewayClient,
-  GatewayRequestContext,
-  GatewayRequestHandlers,
-  RespondFn,
-} from "./types.js";
+import {
+  prepareApprovalSessionAccess,
+  readOperatorApprovalRequestSource,
+} from "./approval-record-lookup.js";
+import { approvalReviewer, createApprovalRequestAuthority } from "./approval-request-authority.js";
+import { respondApprovalStorageUnavailable } from "./approval-shared.js";
+import { loadVisibleApproval } from "./approval-visible-record.js";
+import { respondError } from "./response.js";
+import type { GatewayClient, GatewayRequestHandlers, RespondFn } from "./types.js";
 
 type CreateApprovalHandlersParams = {
   execApprovalManager: ExecApprovalManager;
@@ -58,32 +60,16 @@ type CreateApprovalHandlersParams = {
   databaseOptions?: OpenClawStateDatabaseOptions;
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function buildApprovalSnapshot(
   record: OperatorApprovalRecord,
   controlUiBasePath: string,
 ): ApprovalSnapshot | null {
-  const common = {
-    id: record.id,
-    status: record.status,
-    presentation: record.presentation,
-    urlPath: `${controlUiBasePath}/approve/${encodeURIComponent(record.id)}`,
-    createdAtMs: record.createdAtMs,
-    expiresAtMs: record.expiresAtMs,
-  };
-  if (record.status === "pending") {
-    return common as ApprovalSnapshot;
+  const snapshot = projectOperatorApprovalSnapshot(record, controlUiBasePath);
+  if (!snapshot || snapshot.status === "pending") {
+    return snapshot;
   }
-  if (record.resolvedAtMs === null || record.terminalReason === null) {
-    return null;
-  }
-  const terminal = {
-    ...common,
-    resolvedAtMs: record.resolvedAtMs,
-    reason: record.terminalReason,
+  return {
+    ...snapshot,
     source: {
       ...(record.source.agentId ? { agentId: record.source.agentId } : {}),
       ...(record.source.sessionKey ? { sessionKey: record.source.sessionKey } : {}),
@@ -97,16 +83,6 @@ function buildApprovalSnapshot(
         }
       : {}),
   };
-  if (record.status === "allowed") {
-    if (record.decision !== "allow-once" && record.decision !== "allow-always") {
-      return null;
-    }
-    return { ...terminal, decision: record.decision } as ApprovalSnapshot;
-  }
-  if (record.status === "denied") {
-    return { ...terminal, decision: "deny" } as ApprovalSnapshot;
-  }
-  return terminal as ApprovalSnapshot;
 }
 
 function resolveApprovalResolver(client: GatewayClient | null): OperatorApprovalResolver {
@@ -127,29 +103,9 @@ function resolveLegacyApprovalLabel(client: GatewayClient | null): string | null
 }
 
 function respondApprovalNotFound(respond: RespondFn): void {
-  respond(
-    false,
-    undefined,
-    errorShape(ErrorCodes.INVALID_REQUEST, "approval not found", {
-      details: { reason: ErrorCodes.APPROVAL_NOT_FOUND },
-    }),
-  );
-}
-
-function respondApprovalUnavailable(params: {
-  context: GatewayRequestContext;
-  respond: RespondFn;
-  operation: "history" | "lookup" | "resolve";
-  error: unknown;
-}): void {
-  params.context.logGateway?.error?.(
-    `approval ${params.operation} storage failure: ${String(params.error)}`,
-  );
-  params.respond(
-    false,
-    undefined,
-    errorShape(ErrorCodes.UNAVAILABLE, `approval ${params.operation} unavailable`),
-  );
+  respondError(respond, ErrorCodes.INVALID_REQUEST, "approval not found", {
+    details: { reason: ErrorCodes.APPROVAL_NOT_FOUND },
+  });
 }
 
 function readExactApprovalId(params: unknown): string | null {
@@ -158,86 +114,6 @@ function readExactApprovalId(params: unknown): string | null {
   }
   const id = params.id;
   return isWellFormedApprovalId(id) ? id : null;
-}
-
-function loadVisibleApproval(params: {
-  id: string;
-  client: GatewayClient | null;
-  allowApprovalRuntime?: boolean;
-  allowTransportRef?: boolean;
-  execApprovalManager: ExecApprovalManager;
-  pluginApprovalManager: ExecApprovalManager<PluginApprovalRequestPayload>;
-  systemAgentApprovalManager?: ExecApprovalManager<SystemAgentApprovalRequestPayload>;
-  databaseOptions?: OpenClawStateDatabaseOptions;
-}): OperatorApprovalRecord | null {
-  // Reconciliation can settle a live waiter, so authorization must precede
-  // every durable read and no unauthorized lookup may reach the bridge.
-  const authorized = params.allowApprovalRuntime
-    ? canResolveOperatorApproval(params.client)
-    : canReviewOperatorApproval(params.client);
-  if (!authorized) {
-    return null;
-  }
-  const liveRecord =
-    params.execApprovalManager.getLiveSnapshot(params.id) ??
-    params.pluginApprovalManager.getLiveSnapshot(params.id) ??
-    params.systemAgentApprovalManager?.getLiveSnapshot(params.id);
-  if (
-    liveRecord &&
-    !canAccessOperatorApproval({
-      client: params.client,
-      allowApprovalRuntime: params.allowApprovalRuntime,
-      binding: { reviewerDeviceIds: liveRecord.approvalReviewerDeviceIds },
-    })
-  ) {
-    return null;
-  }
-  let lookup: ReturnType<typeof getOperatorApprovalDetailed>;
-  try {
-    lookup = params.allowTransportRef
-      ? getOperatorApprovalDetailedByLocator({
-          locator: params.id,
-          databaseOptions: params.databaseOptions,
-        })
-      : getOperatorApprovalDetailed({
-          id: params.id,
-          databaseOptions: params.databaseOptions,
-        });
-  } catch (error) {
-    const corrupt = { outcome: "corrupt", id: params.id } as const;
-    params.execApprovalManager.reconcileDurableLookup(corrupt);
-    params.pluginApprovalManager.reconcileDurableLookup(corrupt);
-    params.systemAgentApprovalManager?.reconcileDurableLookup(corrupt);
-    throw error;
-  }
-  if (lookup.outcome === "found") {
-    if (
-      !canAccessOperatorApproval({
-        client: params.client,
-        allowApprovalRuntime: params.allowApprovalRuntime,
-        binding: { reviewerDeviceIds: lookup.record.reviewerDeviceIds },
-      })
-    ) {
-      return null;
-    }
-    const manager =
-      lookup.record.kind === "exec"
-        ? params.execApprovalManager
-        : lookup.record.kind === "plugin"
-          ? params.pluginApprovalManager
-          : params.systemAgentApprovalManager;
-    // Durable truth can advance outside this manager. Settle only an existing
-    // same-kind waiter; reconcileDurableLookup never recreates executable state.
-    return manager?.reconcileDurableLookup(lookup) ?? null;
-  }
-  const missing = {
-    outcome: lookup.outcome === "corrupt" ? "corrupt" : "missing",
-    id: lookup.outcome === "corrupt" ? (lookup.id ?? params.id) : params.id,
-  } as const;
-  params.execApprovalManager.reconcileDurableLookup(missing);
-  params.pluginApprovalManager.reconcileDurableLookup(missing);
-  params.systemAgentApprovalManager?.reconcileDurableLookup(missing);
-  return null;
 }
 
 type ApplyApprovalDecisionResult<TPayload> =
@@ -249,217 +125,273 @@ type ApplyApprovalDecisionResult<TPayload> =
     }
   | { ok: false };
 
-function resolveLiveRecord<TPayload>(params: {
-  manager: ExecApprovalManager<TPayload>;
-  id: string;
-  liveRecord?: ExecApprovalRecord<TPayload>;
-}): ExecApprovalRecord<TPayload> | undefined {
-  return params.liveRecord ?? params.manager.getLiveSnapshot(params.id) ?? undefined;
-}
+type ApprovalPayload =
+  | ExecApprovalRequestPayload
+  | PluginApprovalRequestPayload
+  | SystemAgentApprovalRequestPayload;
 
-function applyForcedDeny<TPayload>(params: {
-  manager: ExecApprovalManager<TPayload>;
-  id: string;
-  resolver: OperatorApprovalResolver;
-  localResolvedBy: string | null;
-}): ApplyApprovalDecisionResult<TPayload> {
-  const result = params.manager.forceDenyDetailed(
-    params.id,
-    "malformed-verdict",
-    params.resolver,
-    "denied",
-    undefined,
-    false,
-    params.localResolvedBy,
-  );
-  switch (result.outcome) {
-    case "denied":
-      return {
-        ok: true,
-        applied: true,
-        record: result.record,
-        liveRecord: resolveLiveRecord({
-          manager: params.manager,
-          id: params.id,
-          liveRecord: result.liveRecord,
-        }),
-      };
-    case "expired":
-    case "already-terminal":
-    case "not-due":
-      return {
-        ok: true,
-        applied: false,
-        record: result.record,
-        liveRecord: result.liveRecord,
-      };
-    case "not-found":
-    case "corrupt":
-      return { ok: false };
-  }
-  return result satisfies never;
-}
-
-function applyApprovalDecision<TPayload>(params: {
-  manager: ExecApprovalManager<TPayload>;
+async function applyApprovalDecision<TPayload>(params: {
+  manager: Pick<
+    ExecApprovalManager<TPayload>,
+    "forceDenyDetailed" | "resolveDetailed" | "getLiveSnapshot"
+  >;
   id: string;
   decision: ApprovalDecision | null;
   forceMalformedDeny: boolean;
   resolver: OperatorApprovalResolver;
   localResolvedBy: string | null;
-}): ApplyApprovalDecisionResult<TPayload> {
-  if (params.forceMalformedDeny) {
-    return applyForcedDeny(params);
+  operatorReview: { reviewerId?: string; note?: string };
+  grantExpiresAtMs?: number;
+  guard: OperatorApprovalStoreGuard;
+}): Promise<ApplyApprovalDecisionResult<TPayload>> {
+  const result = params.forceMalformedDeny
+    ? await params.manager.forceDenyDetailed(
+        params.id,
+        "malformed-verdict",
+        params.resolver,
+        "denied",
+        undefined,
+        false,
+        params.localResolvedBy,
+        undefined,
+        params.guard,
+      )
+    : await params.manager.resolveDetailed(
+        params.id,
+        params.decision as ExecApprovalDecision,
+        params.resolver,
+        params.localResolvedBy,
+        "operator",
+        {
+          guard: params.guard,
+          operatorReview: params.operatorReview,
+          ...(params.grantExpiresAtMs !== undefined
+            ? { grantExpiresAtMs: params.grantExpiresAtMs }
+            : {}),
+        },
+      );
+  if (result.outcome === "decision-not-allowed") {
+    return applyApprovalDecision({ ...params, forceMalformedDeny: true });
   }
-
-  const result = params.manager.resolveDetailed(
-    params.id,
-    params.decision as ExecApprovalDecision,
-    params.resolver,
-    params.localResolvedBy,
-  );
-  switch (result.outcome) {
-    case "resolved":
-      return {
-        ok: true,
-        applied: true,
-        record: result.record,
-        liveRecord: resolveLiveRecord({
-          manager: params.manager,
-          id: params.id,
-          liveRecord: result.liveRecord,
-        }),
-      };
-    case "expired":
-    case "already-resolved":
-      return {
-        ok: true,
-        applied: false,
-        record: result.record,
-        liveRecord: result.liveRecord,
-      };
-    case "decision-not-allowed":
-      return applyForcedDeny(params);
-    case "not-found":
-    case "corrupt":
-      return { ok: false };
+  if (result.outcome === "not-found" || result.outcome === "corrupt") {
+    return { ok: false };
   }
-  return result satisfies never;
+  const applied = result.outcome === "resolved" || result.outcome === "denied";
+  return {
+    ok: true,
+    applied,
+    record: result.record,
+    liveRecord: applied
+      ? (result.liveRecord ?? params.manager.getLiveSnapshot(params.id) ?? undefined)
+      : result.liveRecord,
+  };
 }
 
-/** Creates kind-agnostic approval lookup and resolution handlers. */
 export function createApprovalHandlers(
   params: CreateApprovalHandlersParams,
 ): GatewayRequestHandlers {
   return {
-    "approval.history": ({ params: rawParams, respond, context }) => {
+    "approval.history": async (options) => {
+      const { params: rawParams, respond, client, context } = options;
+      using authority = createApprovalRequestAuthority(options);
       if (!validateApprovalHistoryParams(rawParams)) {
-        respond(
-          false,
-          undefined,
-          errorShape(ErrorCodes.INVALID_REQUEST, "invalid approval.history params"),
-        );
+        respondError(respond, ErrorCodes.INVALID_REQUEST, "invalid approval.history params");
         return;
       }
-      const historyParams = rawParams as ApprovalHistoryParams;
-      let history: ReturnType<typeof listTerminalOperatorApprovals>;
+      if (!authority.isCurrent()) {
+        respondApprovalNotFound(respond);
+        return;
+      }
+      let history: Awaited<ReturnType<typeof listTerminalOperatorApprovals>>;
       try {
-        history = listTerminalOperatorApprovals({
-          cursor: historyParams.cursor,
-          limit: historyParams.limit,
-          kind: historyParams.kind,
+        history = await listTerminalOperatorApprovals({
+          cursor: rawParams.cursor,
+          limit: rawParams.limit,
+          kind: rawParams.kind,
           databaseOptions: params.databaseOptions,
+          guard: authority.guard,
         });
       } catch (error) {
-        if (error instanceof OperatorApprovalHistoryCursorError) {
-          respond(
-            false,
-            undefined,
-            errorShape(ErrorCodes.INVALID_REQUEST, "invalid approval.history cursor"),
-          );
+        if (!authority.isCurrent()) {
+          respondApprovalNotFound(respond);
           return;
         }
-        respondApprovalUnavailable({ context, respond, operation: "history", error });
+        if (error instanceof OperatorApprovalHistoryCursorError) {
+          respondError(respond, ErrorCodes.INVALID_REQUEST, "invalid approval.history cursor");
+          return;
+        }
+        respondApprovalStorageUnavailable({ context, respond, operation: "history", error });
         return;
       }
-      const controlUiBasePath = normalizeControlUiBasePath(
-        context.getRuntimeConfig()?.gateway?.controlUi?.basePath,
-      );
+      if (!authority.isCurrent()) {
+        respondApprovalNotFound(respond);
+        return;
+      }
+      using sessionAccess = await prepareApprovalSessionAccess({
+        client,
+        getCfg: context.getRuntimeConfig,
+        sources: history.records.map(readOperatorApprovalRequestSource),
+      });
+      authority.assertCurrent();
+      const cfg = context.getRuntimeConfig();
+      const controlUiBasePath = normalizeControlUiBasePath(cfg.gateway?.controlUi?.basePath);
       const items = history.records.flatMap((record) => {
+        if (!sessionAccess.canAccess(readOperatorApprovalRequestSource(record))) {
+          return [];
+        }
         const snapshot = buildApprovalSnapshot(record, controlUiBasePath);
         return snapshot && snapshot.status !== "pending" ? [snapshot] : [];
       });
+      const current = supportsApprovalReviewEvidence(client?.connect.caps);
       const result: ApprovalHistoryResult = {
-        items,
+        items: current ? items : items.map(approvalSnapshotForReleasedClient),
         ...(history.nextCursor ? { nextCursor: history.nextCursor } : {}),
       };
       respond(true, result, undefined);
     },
 
-    "approval.get": ({ params: rawParams, respond, client, context }) => {
+    "approval.get": async (options) => {
+      const { params: rawParams, respond, client, context } = options;
+      using authority = createApprovalRequestAuthority(options);
       if (!validateApprovalGetParams(rawParams)) {
-        respond(
-          false,
-          undefined,
-          errorShape(ErrorCodes.INVALID_REQUEST, "invalid approval.get params"),
-        );
+        respondError(respond, ErrorCodes.INVALID_REQUEST, "invalid approval.get params");
         return;
       }
       const id = readExactApprovalId(rawParams);
       let record: OperatorApprovalRecord | null;
       try {
-        record = id
-          ? loadVisibleApproval({
+        using prepared = id
+          ? await loadVisibleApproval({
+              ...params,
               id,
+              authority,
               client,
-              execApprovalManager: params.execApprovalManager,
-              pluginApprovalManager: params.pluginApprovalManager,
-              systemAgentApprovalManager: params.systemAgentApprovalManager,
-              databaseOptions: params.databaseOptions,
+              getCfg: () => context.getRuntimeConfig(),
             })
           : null;
+        record = prepared?.readCurrent() ?? null;
       } catch (error) {
-        respondApprovalUnavailable({ context, respond, operation: "lookup", error });
+        if (!authority.isCurrent()) {
+          respondApprovalNotFound(respond);
+          return;
+        }
+        respondApprovalStorageUnavailable({ context, respond, operation: "lookup", error });
         return;
       }
       const controlUiBasePath = normalizeControlUiBasePath(
         context.getRuntimeConfig()?.gateway?.controlUi?.basePath,
       );
-      const approval = record ? buildApprovalSnapshot(record, controlUiBasePath) : null;
-      if (!approval) {
+      const snapshot = record ? buildApprovalSnapshot(record, controlUiBasePath) : null;
+      if (!snapshot) {
         respondApprovalNotFound(respond);
         return;
       }
-      respond(true, { approval }, undefined);
+      const live = params.pluginApprovalManager.getLiveSnapshot(snapshot.id);
+      const creator = canResolveParticipationExecApproval(live, client);
+      const includeParticipation = rawParams.includeParticipation === true;
+      const revealed =
+        creator === true
+          ? revealParticipationApprovalDetail(snapshot, live, includeParticipation)
+          : snapshot;
+      const approval = includeParticipation
+        ? revealed
+        : approvalSnapshotForReleasedClient(revealed);
+      const reviewEvidence =
+        rawParams.includeReviewEvidence &&
+        creator !== false &&
+        approval.status === "pending" &&
+        approval.presentation.kind === "plugin"
+          ? live?.pluginReviewEvidence
+          : undefined;
+      respond(
+        true,
+        {
+          approval,
+          ...(reviewEvidence !== undefined ? { reviewEvidence } : {}),
+          ...(includeParticipation &&
+          live?.participation?.creatorOnly &&
+          approval.status === "pending"
+            ? { canDecide: creator === true }
+            : {}),
+        },
+        undefined,
+      );
     },
 
-    "approval.resolve": async ({ params: rawParams, respond, client, context }) => {
-      const id = readExactApprovalId(rawParams);
-      let record: OperatorApprovalRecord | null;
-      try {
-        record = id
-          ? loadVisibleApproval({
-              id,
-              client,
-              allowApprovalRuntime: true,
-              allowTransportRef: true,
-              execApprovalManager: params.execApprovalManager,
-              pluginApprovalManager: params.pluginApprovalManager,
-              systemAgentApprovalManager: params.systemAgentApprovalManager,
-              databaseOptions: params.databaseOptions,
-            })
-          : null;
-      } catch (error) {
-        respondApprovalUnavailable({ context, respond, operation: "lookup", error });
+    "approval.resolve": async (options) => {
+      const { params: rawParams, respond, client, context } = options;
+      using authority = createApprovalRequestAuthority(options);
+      const validParams = validateApprovalResolveParams(rawParams);
+      const resolveParams = validParams ? rawParams : null;
+      const hasReviewer = isRecord(rawParams) && "reviewer" in rawParams;
+      if (hasReviewer && !resolveParams?.reviewer) {
+        respondApprovalNotFound(respond);
         return;
       }
-      if (!id || !record) {
+      const id = readExactApprovalId(rawParams);
+      let record: OperatorApprovalRecord | null;
+      let prepared: Awaited<ReturnType<typeof loadVisibleApproval>>;
+      try {
+        prepared = id
+          ? await loadVisibleApproval({
+              ...params,
+              id,
+              authority,
+              client,
+              getCfg: () => context.getRuntimeConfig(),
+              allowApprovalRuntime: true,
+              allowTransportRef: true,
+            })
+          : null;
+        record = prepared?.readCurrent() ?? null;
+      } catch (error) {
+        if (!authority.isCurrent()) {
+          respondApprovalNotFound(respond);
+          return;
+        }
+        respondApprovalStorageUnavailable({ context, respond, operation: "lookup", error });
+        return;
+      }
+      using retainedApproval = prepared;
+      if (!id || !record || !retainedApproval) {
         respondApprovalNotFound(respond);
+        return;
+      }
+      const { guard: approvalGuard, readCurrent } = retainedApproval;
+      const liveExec =
+        record.kind === "exec" ? params.execApprovalManager.getLiveSnapshot(record.id) : null;
+      const liveRecord =
+        record.kind === "exec"
+          ? liveExec
+          : record.kind === "plugin"
+            ? params.pluginApprovalManager.getLiveSnapshot(record.id)
+            : params.systemAgentApprovalManager?.getLiveSnapshot(record.id);
+      using custody = resolveParams?.reviewer
+        ? prepareApprovalChannelCustody({
+            cfg: context.getRuntimeConfig(),
+            getCfg: context.getRuntimeConfig,
+            assertCurrent: () => approvalGuard.assertCurrent(),
+            approvalKind: record.kind,
+            reviewer: resolveParams.reviewer,
+          })
+        : null;
+      try {
+        if (
+          resolveParams?.reviewer &&
+          (!custody || !liveRecord || !(await custody.authorizes(liveRecord)))
+        ) {
+          respondApprovalNotFound(respond);
+          return;
+        }
+      } catch (error) {
+        if (!authority.isCurrent()) {
+          respondApprovalNotFound(respond);
+        } else {
+          respondApprovalStorageUnavailable({ context, respond, operation: "lookup", error });
+        }
         return;
       }
       if (record.status !== "pending") {
-        // Durable terminal state outlives the process-local waiter. Every later
-        // surface receives the same winner without re-opening execution rights.
         const controlUiBasePath = normalizeControlUiBasePath(
           context.getRuntimeConfig()?.gateway?.controlUi?.basePath,
         );
@@ -468,13 +400,22 @@ export function createApprovalHandlers(
           respondApprovalNotFound(respond);
           return;
         }
-        respond(true, { applied: false, approval }, undefined);
+        respond(
+          true,
+          {
+            applied: false,
+            approval: supportsApprovalReviewEvidence(client?.connect.caps)
+              ? approval
+              : approvalSnapshotForReleasedClient(approval),
+          },
+          undefined,
+        );
         return;
       }
-      const resolver = resolveApprovalResolver(client);
+      const resolver = custody
+        ? ({ kind: "channel", id: custody.resolverId } as const)
+        : resolveApprovalResolver(client);
       const localResolvedBy = resolveLegacyApprovalLabel(client);
-      const validParams = validateApprovalResolveParams(rawParams);
-      const resolveParams = validParams ? (rawParams as ApprovalResolveParams) : null;
       const requestedDecision = resolveParams?.decision ?? null;
       const decisionAllowed =
         requestedDecision === "deny" ||
@@ -484,43 +425,54 @@ export function createApprovalHandlers(
           ));
       const kindMatches = resolveParams?.kind === record.presentation.kind;
       const forceMalformedDeny = !validParams || !kindMatches || !decisionAllowed;
-      let resolution:
-        | ApplyApprovalDecisionResult<ExecApprovalRequestPayload>
-        | ApplyApprovalDecisionResult<PluginApprovalRequestPayload>
-        | ApplyApprovalDecisionResult<SystemAgentApprovalRequestPayload>;
+      const assertCurrent = () => {
+        approvalGuard.assertCurrent();
+        if (
+          (approvalGuard.family === "native-compatibility" && !readCurrent()) ||
+          (resolveParams?.reviewer && (!liveRecord || !custody?.isCurrent(liveRecord)))
+        ) {
+          throw new Error("The approval record changed. Look up the approval again.");
+        }
+      };
+      let resolution: ApplyApprovalDecisionResult<ApprovalPayload>;
       try {
-        resolution =
-          record.kind === "exec"
-            ? applyApprovalDecision({
-                manager: params.execApprovalManager,
-                id: record.id,
-                decision: requestedDecision,
-                forceMalformedDeny,
-                resolver,
-                localResolvedBy,
-              })
-            : record.kind === "plugin"
-              ? applyApprovalDecision({
-                  manager: params.pluginApprovalManager,
-                  id: record.id,
-                  decision: requestedDecision,
-                  forceMalformedDeny,
-                  resolver,
-                  localResolvedBy,
-                })
-              : applyApprovalDecision({
-                  manager: params.systemAgentApprovalManager!,
-                  id: record.id,
-                  decision: requestedDecision,
-                  forceMalformedDeny,
-                  resolver,
-                  localResolvedBy,
-                });
+        resolution = await applyApprovalDecision<ApprovalPayload>({
+          id: record.id,
+          decision: requestedDecision,
+          forceMalformedDeny,
+          resolver,
+          localResolvedBy,
+          operatorReview: {
+            ...approvalReviewer(client, Boolean(custody)),
+            note: liveExec?.request.acceptsNote
+              ? normalizeOptionalString(resolveParams?.note)
+              : undefined,
+          },
+          guard: { family: approvalGuard.family, assertCurrent },
+          manager:
+            record.kind === "exec"
+              ? params.execApprovalManager
+              : record.kind === "plugin"
+                ? params.pluginApprovalManager
+                : params.systemAgentApprovalManager!,
+          ...(record.kind === "exec" &&
+          requestedDecision === "allow-always" &&
+          typeof resolveParams?.grantExpiresInDays === "number"
+            ? {
+                grantExpiresAtMs:
+                  Date.now() + Math.floor(resolveParams.grantExpiresInDays) * 86_400_000,
+              }
+            : {}),
+        });
       } catch (error) {
-        respondApprovalUnavailable({ context, respond, operation: "resolve", error });
+        if (!readCurrent()) {
+          respondApprovalNotFound(respond);
+          return;
+        }
+        respondApprovalStorageUnavailable({ context, respond, operation: "resolve", error });
         return;
       }
-      if (!resolution.ok) {
+      if (!authority.isCurrent() || !resolution.ok) {
         respondApprovalNotFound(respond);
         return;
       }
@@ -537,17 +489,22 @@ export function createApprovalHandlers(
         respondApprovalNotFound(respond);
         return;
       }
-      respond(true, { applied: resolution.applied, approval }, undefined);
+      respond(
+        true,
+        {
+          applied: resolution.applied,
+          approval: supportsApprovalReviewEvidence(client?.connect.caps)
+            ? approval
+            : approvalSnapshotForReleasedClient(approval),
+        },
+        undefined,
+      );
       if (resolution.applied && resolution.liveRecord) {
-        // SQLite CAS is canonical. Never make the winning surface wait for
-        // best-effort channel, push, or legacy-event reconciliation.
         void publishAppliedApprovalResolution({
+          ...params,
           record: terminalRecord,
           liveRecord: resolution.liveRecord,
           context,
-          forwarder: params.forwarder,
-          iosPushDelivery: params.iosPushDelivery,
-          pluginIosPushDelivery: params.pluginIosPushDelivery,
         }).catch((error: unknown) => {
           context.logGateway?.error?.(
             `${terminalRecord.kind} approvals: unified resolve publication failed: ${String(error)}`,

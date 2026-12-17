@@ -1,4 +1,7 @@
-import type { GatewayEventFrame } from "../../api/gateway.ts";
+import { asNullableRecord as asRecord } from "@openclaw/normalization-core/record-coerce";
+import { GatewayRequestError } from "../../api/gateway-connect-errors.ts";
+import type { GatewayBrowserClient } from "../../api/gateway.ts";
+import type { CustodianSessionVariant } from "./session-lifecycle.ts";
 
 export type CustodianEventNudge = {
   severity: 1 | 2 | 3;
@@ -6,6 +9,108 @@ export type CustodianEventNudge = {
   channelLabel?: string;
   message: string;
 };
+
+export type CustodianSendDelivery = "unsent" | "sent" | "received";
+export type CustodianSendOutcome = "sent" | "rejected" | "unknown";
+
+export type CustodianHealthNudgeSource = {
+  client: GatewayBrowserClient;
+  ownershipKey: string;
+  pending: boolean;
+};
+
+export function synchronizeCustodianHealthNudge(
+  owner: {
+    readonly activeVariant: CustodianSessionVariant;
+    readonly activeClient: GatewayBrowserClient | null;
+    eventNudge: CustodianEventNudge | null;
+    eventNudgeClosed: boolean;
+    healthNudgeSource: CustodianHealthNudgeSource | null;
+  },
+  ownershipKey: () => string,
+  notify: () => void,
+): void {
+  const client =
+    owner.activeVariant === "caretaker" && !owner.eventNudgeClosed ? owner.activeClient : null;
+  if (!client) {
+    owner.healthNudgeSource = null;
+    return;
+  }
+  const key = ownershipKey();
+  if (owner.healthNudgeSource?.client === client && owner.healthNudgeSource.ownershipKey === key) {
+    return;
+  }
+  const source = (owner.healthNudgeSource = { client, ownershipKey: key, pending: true });
+  void client
+    .request("health", {})
+    .then((payload) => {
+      if (
+        owner.healthNudgeSource !== source ||
+        !source.pending ||
+        owner.eventNudgeClosed ||
+        ownershipKey() !== key
+      ) {
+        return;
+      }
+      owner.eventNudge = classifyCustodianHealthNudge(payload);
+      notify();
+    })
+    .catch(() => {
+      if (owner.healthNudgeSource === source && source.pending) {
+        owner.healthNudgeSource = null;
+      }
+    });
+}
+
+export async function sendCustodianEventNudge(
+  owner: {
+    eventNudge: CustodianEventNudge | null;
+    eventNudgePending: CustodianEventNudge | null;
+    eventNudgeClosed: boolean;
+    readonly sensitive: boolean;
+    hasUnresolvedQuestion(): boolean;
+    send(text: string): Promise<CustodianSendOutcome>;
+  },
+  notify: () => void,
+): Promise<void> {
+  const nudge = owner.eventNudge;
+  if (!nudge || owner.sensitive || owner.hasUnresolvedQuestion()) {
+    return;
+  }
+  owner.eventNudgePending = nudge;
+  notify();
+  const outcome = await owner.send(nudge.message);
+  if (owner.eventNudgePending === nudge) {
+    owner.eventNudgePending = null;
+    const consumed =
+      outcome !== "rejected" &&
+      owner.eventNudge !== null &&
+      owner.eventNudge.severity === nudge.severity &&
+      owner.eventNudge.message === nudge.message;
+    [owner.eventNudgeClosed, owner.eventNudge] = [consumed, consumed ? null : owner.eventNudge];
+    notify();
+  }
+}
+
+export function classifyCustodianSendFailure(
+  error: unknown,
+  delivery: CustodianSendDelivery,
+): CustodianSendOutcome {
+  if (delivery === "received") {
+    return "sent";
+  }
+  if (error instanceof GatewayRequestError || delivery === "unsent") {
+    return "rejected";
+  }
+  return "unknown";
+}
+
+export function questionUncertainty(previous: boolean, outcome: CustodianSendOutcome): boolean {
+  if (outcome === "sent") {
+    return false;
+  }
+  return outcome === "unknown" ? true : previous;
+}
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -23,20 +128,6 @@ const CHANNEL_AUTH_STATUS_KEYS = [
   "userTokenStatus",
 ] as const;
 
-function asRecord(value: unknown): UnknownRecord | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as UnknownRecord)
-    : null;
-}
-
-function hasUnavailableAuth(account: UnknownRecord): boolean {
-  return CHANNEL_AUTH_STATUS_KEYS.some((key) => account[key] === "configured_unavailable");
-}
-
-function hasFailedProbe(account: UnknownRecord): boolean {
-  return asRecord(account.probe)?.ok === false;
-}
-
 function classifyChannelAccount(
   channelId: string,
   label: string,
@@ -46,7 +137,7 @@ function classifyChannelAccount(
     return null;
   }
   const canonical = channelId.toLowerCase();
-  if (hasUnavailableAuth(account)) {
+  if (CHANNEL_AUTH_STATUS_KEYS.some((key) => account[key] === "configured_unavailable")) {
     return {
       severity: 3,
       kind: "channel-auth",
@@ -54,23 +145,16 @@ function classifyChannelAccount(
       message: `what happened with ${canonical} authentication?`,
     };
   }
+  const degraded: CustodianEventNudge = {
+    severity: 3,
+    kind: "channel-degraded",
+    channelLabel: label,
+    message: `what happened with ${canonical}?`,
+  };
   const healthState =
     typeof account.healthState === "string" ? account.healthState.trim().toLowerCase() : undefined;
-  if (healthState === "terminal-disconnect") {
-    return {
-      severity: 3,
-      kind: "channel-degraded",
-      channelLabel: label,
-      message: `what happened with ${canonical}?`,
-    };
-  }
-  if (hasFailedProbe(account)) {
-    return {
-      severity: 3,
-      kind: "channel-degraded",
-      channelLabel: label,
-      message: `what happened with ${canonical}?`,
-    };
+  if (healthState === "terminal-disconnect" || asRecord(account.probe)?.ok === false) {
+    return degraded;
   }
   if (healthState === "not-running" && account.running === false) {
     const reconnectAttempts =
@@ -83,8 +167,6 @@ function classifyChannelAccount(
       (lastStartAt === undefined || lastStopAt >= lastStartAt) &&
       reconnectAttempts < 10
     ) {
-      // server-channels only leaves this low-count, non-retrying shape after a clean/manual stop.
-      // A newer start timestamp means a pre-handoff startup failed after an earlier clean stop.
       return null;
     }
   }
@@ -94,33 +176,18 @@ function classifyChannelAccount(
     typeof account.lastError === "string" &&
     account.lastError.trim()
   ) {
-    return {
-      severity: 3,
-      kind: "channel-degraded",
-      channelLabel: label,
-      message: `what happened with ${canonical}?`,
-    };
+    return degraded;
   }
   if (account.connected === false && account.running === true) {
-    return {
-      severity: 2,
-      kind: "channel-disconnected",
-      channelLabel: label,
-      message: `what happened with ${canonical}?`,
-    };
+    return { ...degraded, severity: 2, kind: "channel-disconnected" };
   }
   if (healthState && CONSEQUENTIAL_CHANNEL_STATES.has(healthState)) {
-    return {
-      severity: 1,
-      kind: "channel-degraded",
-      channelLabel: label,
-      message: `what happened with ${canonical}?`,
-    };
+    return { ...degraded, severity: 1 };
   }
   return null;
 }
 
-function classifyHealth(payload: unknown): CustodianEventNudge | null {
+export function classifyCustodianHealthNudge(payload: unknown): CustodianEventNudge | null {
   const health = asRecord(payload);
   if (!health) {
     return null;
@@ -150,8 +217,6 @@ function classifyHealth(payload: unknown): CustodianEventNudge | null {
           .map(asRecord)
           .filter((value) => value !== null)
       : [];
-    // The channel-level record duplicates the preferred account. Per-account
-    // rows are authoritative when present and may have different enabled state.
     const candidates = accountCandidates.length > 0 ? accountCandidates : [channel];
     for (const account of candidates) {
       const nudge = classifyChannelAccount(channelId, label, account);
@@ -161,11 +226,4 @@ function classifyHealth(payload: unknown): CustodianEventNudge | null {
     }
   }
   return best;
-}
-
-/** Only Gateway health failures produce presence nudges; success/info events stay silent. */
-export function classifyCustodianEventNudge(
-  event: Pick<GatewayEventFrame, "event" | "payload">,
-): CustodianEventNudge | null {
-  return event.event === "health" ? classifyHealth(event.payload) : null;
 }

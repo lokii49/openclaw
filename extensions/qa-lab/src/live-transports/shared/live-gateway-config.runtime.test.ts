@@ -1,8 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   patchLiveQaGatewayConfig,
   readLiveQaGatewayConfig,
 } from "./live-gateway-config.runtime.js";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe("live QA gateway config", () => {
   it("requires both config and hash from config.get", async () => {
@@ -13,16 +17,25 @@ describe("live QA gateway config", () => {
     );
   });
 
-  it("re-reads the config once after a stale patch", async () => {
+  it("waits for the active Gateway to apply the persisted config revision", async () => {
+    vi.useFakeTimers();
     const waitForConfigRestartSettle = vi.fn();
     const call = vi
       .fn()
-      .mockResolvedValueOnce({ config: { channels: {} }, hash: "old" })
-      .mockRejectedValueOnce(new Error("config changed since last load"))
       .mockResolvedValueOnce({ config: { channels: {} }, hash: "current" })
-      .mockResolvedValueOnce({});
+      .mockResolvedValueOnce({ hash: "next" })
+      .mockResolvedValueOnce({
+        hash: "next",
+        configRevisionHash: "runtime-next",
+        appliedConfigHash: "runtime-current",
+      })
+      .mockResolvedValueOnce({
+        hash: "next",
+        configRevisionHash: "runtime-next",
+        appliedConfigHash: "runtime-next",
+      });
 
-    await patchLiveQaGatewayConfig({
+    const patching = patchLiveQaGatewayConfig({
       gateway: { call },
       patch: { channels: { slack: { enabled: true } } },
       replacePaths: ["channels.slack"],
@@ -30,8 +43,12 @@ describe("live QA gateway config", () => {
       waitForConfigRestartSettle,
     });
 
+    await vi.advanceTimersByTimeAsync(250);
+    await patching;
+
+    expect(call).toHaveBeenCalledTimes(4);
     expect(call).toHaveBeenNthCalledWith(
-      4,
+      2,
       "config.patch",
       {
         raw: JSON.stringify({ channels: { slack: { enabled: true } } }, null, 2),
@@ -41,10 +58,7 @@ describe("live QA gateway config", () => {
       },
       { timeoutMs: 60_000 },
     );
-    expect(waitForConfigRestartSettle).toHaveBeenCalledWith({
-      restartDelayMs: 0,
-      timeoutMs: 45_000,
-    });
+    expect(waitForConfigRestartSettle).toHaveBeenCalledTimes(1);
   });
 
   it("does not wait for a no-op config patch", async () => {

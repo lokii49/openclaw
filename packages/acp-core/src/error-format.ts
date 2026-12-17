@@ -1,4 +1,3 @@
-// ACP Core helper module supports error format behavior.
 import {
   CREDENTIAL_STYLE_HEADER_REDACT_PATTERN,
   HTTP_AUTH_HEADER_BOUNDARY_PATTERN,
@@ -50,24 +49,6 @@ const SECRET_PATTERNS: RegExp[] = [
   /\bBearer\s+([-A-Za-z0-9._~+/=]{18,})(?![-A-Za-z0-9._~+/=])/g,
   /(^|[\s,;])(?:access_token|refresh_token|auth[-_]?token|api[-_]?key|client[-_]?secret|app[-_]?secret|token|secret|password|passwd|card[-_]?number|card[-_]?cvc|card[-_]?cvv|cvc|cvv|security[-_]?code|payment[-_]?credential|shared[-_]?payment[-_]?token)=([^\s&#]+)/gi,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----/g,
-  /\b(sk-[A-Za-z0-9_-]{8,})\b/g,
-  /(ghp_[A-Za-z0-9]{20,})/g,
-  /(github_pat_[A-Za-z0-9_]{20,})/g,
-  /(xox[baprs]-[A-Za-z0-9-]{10,})/g,
-  /(xapp-[A-Za-z0-9-]{10,})/g,
-  /(gsk_[A-Za-z0-9_-]{10,})/g,
-  /(AIza[0-9A-Za-z\-_]{20,})/g,
-  /(ya29\.[0-9A-Za-z_\-./+=]{10,})/g,
-  /(1\/\/0[0-9A-Za-z_\-./+=]{10,})/g,
-  /(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g,
-  /(pplx-[A-Za-z0-9_-]{10,})/g,
-  /(npm_[A-Za-z0-9]{10,})/g,
-  /(AKID[A-Za-z0-9]{10,})/g,
-  /(LTAI[A-Za-z0-9]{10,})/g,
-  /(hf_[A-Za-z0-9]{10,})/g,
-  /(r8_[A-Za-z0-9]{10,})/g,
-  /\bbot(\d{6,}:[A-Za-z0-9_-]{20,})\b/g,
-  /\b(\d{6,}:[A-Za-z0-9_-]{20,})\b/g,
 ];
 
 let configuredRedactor: ((value: string) => string) | undefined;
@@ -106,12 +87,10 @@ function createStructuredAuthMarker(value: string): string {
   return `${STRUCTURED_AUTH_MARKER_PREFIX}${id};`;
 }
 
-/** Installs a host-provided redactor used before ACP fallback secret-pattern redaction. */
 export function configureAcpErrorRedactor(redactor: ((value: string) => string) | undefined): void {
   configuredRedactor = redactor;
 }
 
-/** Redacts common provider, GitHub, HTTP, payment, bot, and private-key secrets from error text. */
 export function redactSensitiveText(value: string): string {
   const configured = configuredRedactor ? configuredRedactor(value) : value;
   const structuredAuthMarker = createStructuredAuthMarker(configured);
@@ -122,7 +101,6 @@ export function redactSensitiveText(value: string): string {
         return "[REDACTED_PRIVATE_KEY]";
       }
       const groups = args.slice(0, -2);
-      // Replace only the captured secret when possible so surrounding diagnostics stay useful.
       const token = groups.findLast((group) => typeof group === "string" && group.length > 0);
       return token ? match.replace(token, "[REDACTED]") : "[REDACTED]";
     });

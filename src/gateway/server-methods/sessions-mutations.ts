@@ -1,418 +1,746 @@
-// Session metadata mutations, plugin state, and reset routing.
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import {
   ErrorCodes,
   errorShape,
+  GatewayErrorDetailCodes,
+  missingScopeErrorShape,
+  type SessionsPatchManyParams,
+  type SessionsPatchParams,
+  validateSessionsAssignOwnerParams,
+  validateSessionsSetInvolvementParams,
+  validateSessionsPatchManyParams,
   validateSessionsPatchParams,
   validateSessionsPluginPatchParams,
   validateSessionsResetParams,
 } from "../../../packages/gateway-protocol/src/index.js";
-import { resolveDefaultAgentId } from "../../agents/agent-scope.js";
-import { replyRunRegistry } from "../../auto-reply/reply/reply-run-registry.js";
-import { applySessionPatchProjection } from "../../config/sessions/session-accessor.js";
-import { disableCronJobsBoundToSession } from "../../cron/job-session-bindings.js";
-import { formatErrorMessage } from "../../infra/errors.js";
+import { readAcpSessionMetaForEntries } from "../../acp/runtime/session-meta-readonly.js";
+import { updateSessionProfileInvolvementAsync } from "../../config/sessions/session-accessor.js";
+import { assignSessionOwnerInWorker } from "../../config/sessions/session-metadata-write.async.js";
 import { patchPluginSessionExtension } from "../../plugins/host-hook-state.js";
 import { isPluginJsonValue } from "../../plugins/host-hooks.js";
-import { normalizeAgentId, parseAgentSessionKey } from "../../routing/session-key.js";
-import { resolveMissingAgentHarnessSessionError } from "../../sessions/agent-harness-session-key.js";
 import {
-  isSessionLifecycleMutationActive,
-  isSessionWorkAdmissionActive,
-  runExclusiveSessionLifecycleMutation,
-} from "../../sessions/session-lifecycle-admission.js";
+  captureSessionTarget,
+  runSessionMutation,
+} from "../../sessions/session-controller.lifecycle.js";
+import { resolveCurrentUserProfileDisplay } from "../current-user-profile-display.js";
+import { operatorSessionCap } from "../operator-role-policy.js";
+import { prepareGatewayOperatorRunAuthority } from "../operator-run-authority.js";
 import { ADMIN_SCOPE } from "../operator-scopes.js";
-import { resolveRequestedSessionAgentId as resolveRequestedGlobalAgentId } from "../session-create-service.js";
-import { ensureSessionGroupRegistered } from "../session-groups.js";
-import { triggerSessionPatchHook } from "../session-patch-hooks.js";
+import { resolveOperatorSessionCreation } from "../session-creation-provenance.js";
+import { prepareSessionFastModePresentation } from "../session-fast-mode-presentation.js";
 import {
-  loadSessionEntry,
-  migrateAndPruneGatewaySessionStoreKey,
-  resolveGatewaySessionThinkingProjection,
-  resolveSessionDisplayModelIdentityRef,
-  resolveSessionModelRef,
-  type SessionsPatchResult,
-} from "../session-utils.js";
-import { projectSessionsPatchEntry } from "../sessions-patch.js";
-import { hasVisibleActiveSessionRun } from "./session-active-runs.js";
+  projectAssignableSessionOwner,
+  projectSessionActor,
+} from "../session-identity-projection.js";
+import { loadSessionLifecycleRuntime } from "../session-lifecycle-runtime-loader.js";
+import { sessionMutationForbiddenError } from "../session-mutation-authorization-error.js";
+import { usesLegacySessionPins } from "../session-pin-compatibility.js";
+import { resolveRequestedSessionAgentId } from "../session-request-agent.js";
+import { prepareSessionRowSharing, withReadySessionRows } from "../session-row-prepared-read.js";
+import { getSessionRowProjection } from "../session-row-projection-access.js";
+import { prepareSessionMutationFacts } from "../session-sharing-preparation.js";
+import {
+  authorizeIncognitoSessionTarget,
+  createSessionListEntryFilter,
+  SessionMutationAuthorizationChangedError,
+} from "../session-sharing.js";
+import { resolveStoredSessionKeyForAgentStore } from "../session-store-key.js";
+import type { SessionActorProfileIdentity } from "../session-utils-contracts.js";
+import { projectSessionPatchResult } from "../session-utils-model.js";
+import { gatewayClientSessionCreator } from "./gateway-client-identity.js";
+import { isSyntheticGatewayCaller } from "./gateway-personal-caller.js";
+import { respondError } from "./response.js";
 import { emitSessionsChanged } from "./session-change-event.js";
-import {
-  isAgentMainSessionKey,
-  loadSessionsRuntimeModule,
-  requireSessionKey,
-  resolveGatewaySessionTargetFromKey,
-  resolveSessionWorkerPlacementPatchError,
-  sessionLog,
-} from "./sessions-shared.js";
+import { readGatewayRequestMutationAuthority } from "./session-mutation-guards.js";
+import type { SessionPatchTargetIdentity } from "./session-unread-ack.js";
+import { admitArchiveUndo } from "./sessions-patch-archive-undo.js";
+import { startSessionPatchDiagnostics } from "./sessions-patch-diagnostics.js";
+import { executeSessionPatchMutations } from "./sessions-patch-engine.js";
+import { createCommitGuard } from "./sessions-patch-errors.js";
+import { patchPersonalSessionPins } from "./sessions-patch-personal-pins.js";
+import { projectSessionPatchManyResult } from "./sessions-patch-response.js";
+import { getDeferredSelfSnoozeChat } from "./sessions-patch-self-snooze.js";
+import { requireSessionKey } from "./sessions-shared.js";
+import { sharingExpectedEntry } from "./sessions-sharing-authority.js";
 import type { GatewayRequestHandlers } from "./types.js";
-import { assertValidParams } from "./validation.js";
+import { assertValidParams, defineValidatedGatewayHandler } from "./validation.js";
 
-export const sessionMutationHandlers: GatewayRequestHandlers = {
-  "sessions.patch": async ({ params, respond, context, client }) => {
-    if (!assertValidParams(params, validateSessionsPatchParams, "sessions.patch", respond)) {
-      return;
-    }
-    const p = params;
-    const key = requireSessionKey(p.key, respond);
-    if (!key) {
-      return;
-    }
-    const cfg = context.getRuntimeConfig();
-    const requestedAgent = resolveRequestedGlobalAgentId(cfg, key, p.agentId);
-    if (!requestedAgent.ok) {
-      respond(false, undefined, requestedAgent.error);
-      return;
-    }
-    const requestedAgentId = requestedAgent.agentId;
-    const { target, storePath } = resolveGatewaySessionTargetFromKey(key, cfg, {
-      agentId: requestedAgentId,
-    });
-    const canonicalKey = target.canonicalKey ?? key;
-    const lifecycleEntry = loadSessionEntry(key, { agentId: requestedAgentId }).entry;
-    const missingHarnessSessionError = resolveMissingAgentHarnessSessionError(
-      canonicalKey,
-      lifecycleEntry,
-    );
-    if (missingHarnessSessionError) {
-      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, missingHarnessSessionError));
-      return;
-    }
-    const initialPlacementPatchError = resolveSessionWorkerPlacementPatchError({
-      agentId: target.agentId,
-      cfg,
+function createSessionPatchHandler(
+  method: "sessions.patch" | "sessions.patchMany",
+): GatewayRequestHandlers[string] {
+  return async (options) => {
+    const {
+      params,
+      respond,
       context,
-      entry: lifecycleEntry,
-      key,
-      patch: p,
-      sessionKey: canonicalKey,
-      validateModelRuntime: false,
-    });
-    if (initialPlacementPatchError) {
-      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, initialPlacementPatchError));
-      return;
-    }
-    const lifecycleIdentities = [canonicalKey, key, lifecycleEntry?.sessionId];
-    if (p.archived === true && isSessionLifecycleMutationActive(storePath, lifecycleIdentities)) {
-      respond(
-        false,
-        undefined,
-        errorShape(ErrorCodes.INVALID_REQUEST, "Cannot archive a session with an active run."),
-      );
-      return;
-    }
-    let patchModelCatalog: Awaited<ReturnType<typeof context.loadGatewayModelCatalog>> | undefined;
-    const loadPatchModelCatalog = async () => {
-      const catalog = await context.loadGatewayModelCatalog();
-      patchModelCatalog = catalog;
-      return catalog;
-    };
-    const applyPatch = async () => {
-      const currentLifecycleEntry = loadSessionEntry(key, { agentId: requestedAgentId }).entry;
-      // A reset queued ahead of archive can rotate the row before this mutation starts.
-      // Never apply stale destructive intent to the replacement session identity.
-      const lifecycleEntryRemoved =
-        lifecycleEntry !== undefined && currentLifecycleEntry === undefined;
-      const archiveTargetChanged =
-        p.archived === true &&
-        (lifecycleEntry === undefined
-          ? currentLifecycleEntry !== undefined
-          : currentLifecycleEntry !== undefined &&
-            (currentLifecycleEntry.sessionId !== lifecycleEntry.sessionId ||
-              currentLifecycleEntry.lifecycleRevision !== lifecycleEntry.lifecycleRevision));
-      if (lifecycleEntryRemoved || archiveTargetChanged) {
+      client,
+      sessionMutationAuthorization,
+      hasCurrentClientAuthority,
+      signal,
+    } = options;
+    const requestAuthority = readGatewayRequestMutationAuthority(options);
+    const diagnostics = startSessionPatchDiagnostics(method);
+    let archivedSessionsCommitted = false;
+    let preparingOperator: ReturnType<typeof prepareGatewayOperatorRunAuthority> | undefined;
+    try {
+      let request:
+        | { many: true; params: SessionsPatchManyParams }
+        | { many: false; params: SessionsPatchParams };
+      if (method === "sessions.patchMany") {
+        if (!assertValidParams(params, validateSessionsPatchManyParams, method, respond)) {
+          return;
+        }
+        request = { many: true, params };
+      } else {
+        if (!assertValidParams(params, validateSessionsPatchParams, method, respond)) {
+          return;
+        }
+        request = { many: false, params };
+      }
+      const inputPatch = request.many ? request.params.patch : request.params;
+      diagnostics.describeRequest(request.many ? request.params.targets.length : 1, inputPatch);
+      const scopes = client?.connect.scopes ?? [];
+      if (
+        (inputPatch.permissionMode === "full" ||
+          inputPatch.sandboxMode !== undefined ||
+          inputPatch.nativeRuntimeConsent !== undefined) &&
+        client !== null &&
+        !scopes.includes(ADMIN_SCOPE)
+      ) {
         respond(
           false,
           undefined,
-          errorShape(ErrorCodes.INVALID_REQUEST, `Session ${key} changed before patch. Retry.`),
+          missingScopeErrorShape({ missingScope: ADMIN_SCOPE, requiredScopes: [ADMIN_SCOPE] }),
         );
-        return null;
+        return;
       }
-      if (p.archived === true) {
-        if (canonicalKey === "global" || isAgentMainSessionKey(cfg, canonicalKey)) {
-          respond(
-            false,
-            undefined,
-            errorShape(ErrorCodes.INVALID_REQUEST, "Cannot archive an agent's main session."),
-          );
-          return null;
+      let targets: SessionPatchTargetIdentity[];
+      let patch: Parameters<typeof executeSessionPatchMutations>[0]["patch"];
+      if (request.many) {
+        targets = structuredClone(request.params.targets);
+        patch = structuredClone(request.params.patch);
+      } else {
+        const key = requireSessionKey(request.params.key, respond);
+        if (!key) {
+          return;
         }
-        const { entry } = loadSessionEntry(key, { agentId: requestedAgentId });
-        const activeIdentities = [canonicalKey, key, entry?.sessionId];
-        if (
-          isSessionWorkAdmissionActive(storePath, activeIdentities) ||
-          replyRunRegistry.isActive(canonicalKey) ||
-          replyRunRegistry.isActive(key) ||
-          hasVisibleActiveSessionRun({
-            context,
-            requestedKey: key,
-            canonicalKey,
-            sessionId: entry?.sessionId,
-            defaultAgentId: resolveDefaultAgentId(cfg),
-          })
-        ) {
-          respond(
-            false,
-            undefined,
-            errorShape(ErrorCodes.INVALID_REQUEST, "Cannot archive a session with an active run."),
-          );
-          return null;
-        }
+        const singlePatch = structuredClone({ ...request.params, key });
+        patch = singlePatch;
+        targets = [singlePatch];
       }
-      return await applySessionPatchProjection({
-        agentId: target.agentId,
-        storePath,
-        resolveTarget: ({ entries }) => {
-          const store = Object.fromEntries(
-            entries.map(({ sessionKey, entry }) => [sessionKey, entry]),
-          );
-          const { target: migratedTarget, primaryKey } = migrateAndPruneGatewaySessionStoreKey({
-            cfg,
-            key,
-            store,
-            agentId: requestedAgentId,
-          });
-          return { primaryKey, candidateKeys: migratedTarget.storeKeys };
-        },
-        project: async ({ primaryKey, existingEntry, entries }) => {
-          const projected = await projectSessionsPatchEntry({
-            cfg,
-            entries,
-            existingEntry,
-            storeKey: primaryKey,
-            agentId: requestedAgentId,
-            patch: p,
-            loadGatewayModelCatalog: loadPatchModelCatalog,
-          });
-          if (!projected.ok) {
-            return projected;
-          }
-          const placementPatchError = resolveSessionWorkerPlacementPatchError({
-            agentId: target.agentId,
-            cfg,
-            context,
-            entry: projected.entry,
-            key,
-            patch: p,
-            sessionKey: canonicalKey,
-            validateModelRuntime: true,
-          });
-          return placementPatchError
-            ? {
-                ok: false,
-                error: errorShape(ErrorCodes.INVALID_REQUEST, placementPatchError),
-              }
-            : projected;
-        },
-      });
-    };
-    const applied = await runExclusiveSessionLifecycleMutation({
-      scope: storePath,
-      identities: lifecycleIdentities,
-      run: applyPatch,
-    });
-    if (!applied) {
-      return;
-    }
-    if (!applied.ok) {
-      respond(false, undefined, applied.error);
-      return;
-    }
-
-    triggerSessionPatchHook({
-      cfg,
-      sessionEntry: applied.entry,
-      sessionKey: target.canonicalKey ?? key,
-      patch: p,
-    });
-
-    // Cron mutations are operator.admin surface while archive is write-scoped;
-    // only cascade for internal callers (client == null) or admin operators so
-    // write-scoped archiving cannot flip admin-managed schedules.
-    const callerScopes = client?.connect ? (client.connect.scopes ?? []) : null;
-    const callerCanManageCron = callerScopes === null || callerScopes.includes(ADMIN_SCOPE);
-    if (p.archived === true && callerCanManageCron) {
-      // Archived sessions reject new work, so schedules bound to them would
-      // only accumulate failing runs; disable them with the archive.
-      try {
-        const disabledJobIds = await disableCronJobsBoundToSession({
-          cron: context.cron,
-          cfg,
-          sessionKey: target.canonicalKey ?? key,
+      const archive = admitArchiveUndo(options, patch, targets);
+      if (!archive.ok) {
+        respond(false, undefined, archive.error);
+        return;
+      }
+      if (archive.caller) {
+        delete patch.requestArchiveUndo;
+        delete patch.archiveUndoToken;
+      }
+      if (patch.pinned !== undefined && !usesLegacySessionPins(client)) {
+        return await patchPersonalSessionPins(options, targets, patch, request.many);
+      }
+      const assertCurrent = () => {
+        requestAuthority.assertCurrent();
+        if (!request.many) {
+          sessionMutationAuthorization?.assertCurrent();
+        }
+      };
+      if (
+        patch.model !== undefined ||
+        patch.agentRuntime !== undefined ||
+        patch.cyberAccessProgram !== undefined
+      ) {
+        preparingOperator = prepareGatewayOperatorRunAuthority({
+          client,
+          context,
+          hasCurrentClientAuthority,
+          invocationAuthority: { assertCurrent, signal },
         });
-        if (disabledJobIds.length > 0) {
-          sessionLog.info(
-            `sessions.patch: disabled cron jobs bound to archived session ${target.canonicalKey ?? key}: ${disabledJobIds.join(", ")}`,
-          );
+        void preparingOperator.catch(() => {});
+      }
+      const executed = await executeSessionPatchMutations({
+        client,
+        context,
+        signal,
+        diagnostics,
+        archiveUndo: archive.caller,
+        participationOnly: sessionMutationAuthorization?.participationCeiling !== undefined,
+        deferredSelfSnooze: request.many ? undefined : getDeferredSelfSnoozeChat(request.params),
+        operatorAuthority: preparingOperator,
+        followSharingRegistration: sessionMutationAuthorization?.followRegistration,
+        readSessionSharing: sessionMutationAuthorization?.readTargetSharing,
+        onCreatedSessionCommitted: request.many
+          ? undefined
+          : sessionMutationAuthorization?.recordCreatedSession,
+        patch,
+        targets: targets.map((target) => ({
+          ...target,
+          commitGuard: createCommitGuard(target.key.trim(), () => {
+            assertCurrent();
+            if (archive.caller?.token) {
+              archive.caller.assertCurrent();
+            }
+            if (request.many) {
+              sessionMutationAuthorization?.assertTargetCurrent({
+                sessionKey: target.key.trim(),
+                ...(target.agentId ? { agentId: target.agentId } : {}),
+              });
+            }
+          }),
+        })),
+      });
+      if (!executed.ok) {
+        respond(false, undefined, executed.error);
+        return;
+      }
+      archivedSessionsCommitted = executed.archivedSessionsCommitted;
+      if (request.many) {
+        if (archive.caller) {
+          assertCurrent();
+          archive.caller.assertCurrent();
         }
-      } catch (error) {
-        // Best-effort by design: archive is the primary action and must not
-        // fail or roll back on cron-store errors. Any job left enabled fails
-        // closed at run start because archived sessions reject new work.
-        sessionLog.warn(
-          `sessions.patch: failed to disable cron jobs for archived session ${target.canonicalKey ?? key}: ${formatErrorMessage(error)}`,
-        );
+        diagnostics?.scope("response");
+        respond(true, projectSessionPatchManyResult(targets, executed.outcomes), undefined);
+        return;
+      }
+      const outcome = executed.outcomes[0]!;
+      if (!outcome.ok) {
+        const conflict = outcome.archivedLabelConflict;
+        const projection = conflict && getSessionRowProjection(context);
+        if (conflict && projection) {
+          const { targetAgentId: agentId, storePath } = executed.preparedByIndex[0]!;
+          const queries = conflict.keys.map((key) => ({ key, agentId, storePath }));
+          const ready = await withReadySessionRows(
+            projection,
+            () => queries,
+            () => true,
+            { metadataOnly: true },
+          ).catch(() => false);
+          if (
+            ready &&
+            !signal?.aborted &&
+            !client?.invalidated &&
+            !client?.connectionSignal?.aborted &&
+            getSessionRowProjection(context) === projection
+          ) {
+            const sharing = prepareSessionRowSharing(projection.getPolicyConfig(), client);
+            if (
+              queries.some((query) => {
+                const current = projection.sharingTargetState(query);
+                return (
+                  current.status === "ready" &&
+                  current.target.canonicalKey === query.key &&
+                  !current.target.entry.incognito &&
+                  current.target.entry.archivedAt !== undefined &&
+                  current.target.entry.label === conflict.label &&
+                  sharing.canReadTarget(current.target)
+                );
+              })
+            ) {
+              respond(false, undefined, {
+                ...outcome.error,
+                details: { code: GatewayErrorDetailCodes.ARCHIVED_SESSION_LABEL_IN_USE },
+              });
+              return;
+            }
+          }
+        }
+        respond(false, undefined, outcome.error);
+        return;
+      }
+      const prepared = executed.preparedByIndex[0]!;
+      diagnostics?.scope("response");
+      const { targetAgentId: agentId, canonicalKey: sessionKey } = prepared;
+      const catalog = await executed.catalogs.available(agentId);
+      const [acpMeta] = await readAcpSessionMetaForEntries({
+        cfg: executed.cfg,
+        entries: [{ agentId, sessionKey, entry: outcome.entry }],
+      });
+      assertCurrent();
+      archive.caller?.assertCurrent();
+      const result = projectSessionPatchResult({
+        ...prepared,
+        cfg: executed.cfg,
+        preparedAcpMeta: acpMeta ?? null,
+        entry: {
+          ...outcome.entry,
+          fastMode: prepareSessionFastModePresentation(client)(outcome.entry.fastMode),
+        },
+        modelCatalog: catalog?.entries,
+        modelCatalogRouteVariants: catalog?.routeVariants,
+      });
+      if (!usesLegacySessionPins(client)) {
+        delete result.entry.pinnedAt;
+      }
+      respond(
+        true,
+        outcome.archiveUndoToken
+          ? { ...result, archiveUndoToken: outcome.archiveUndoToken }
+          : result,
+        undefined,
+      );
+    } finally {
+      try {
+        if (preparingOperator) {
+          const capturedOperator = await preparingOperator.catch(() => undefined);
+          capturedOperator?.release();
+        }
+      } finally {
+        diagnostics?.finish();
+        if (archivedSessionsCommitted) {
+          const { notifyGatewayWorktreeArchive } = await import("../worktree-maintenance.js");
+          notifyGatewayWorktreeArchive(context.getRuntimeConfig);
+        }
       }
     }
+  };
+}
 
-    // Absorb ad-hoc categories into the gateway group catalog so ordering
-    // covers every group an operator UI can observe.
-    if (typeof p.category === "string" && p.category.trim()) {
-      ensureSessionGroupRegistered(p.category);
-    }
-
-    const parsed = parseAgentSessionKey(target.canonicalKey ?? key);
-    const agentId = normalizeAgentId(
-      target.canonicalKey === "global"
-        ? target.agentId
-        : (parsed?.agentId ?? resolveDefaultAgentId(cfg)),
-    );
-    const resolved = resolveSessionModelRef(cfg, applied.entry, agentId);
-    const resolvedDisplayModel = resolveSessionDisplayModelIdentityRef({
-      cfg,
-      agentId,
-      provider: resolved.provider,
-      model: resolved.model,
-    });
-    const thinkingProjection = resolveGatewaySessionThinkingProjection({
-      cfg,
-      agentId,
-      provider: resolvedDisplayModel.provider ?? resolved.provider,
-      model: resolvedDisplayModel.model ?? resolved.model,
-      sessionKey: target.canonicalKey ?? key,
-      entry: applied.entry,
-      modelCatalog: patchModelCatalog,
-    });
-    const resolvedThinkingMetadata =
-      patchModelCatalog === undefined
-        ? {}
-        : {
-            thinkingLevel: thinkingProjection.effectiveThinkingLevel,
-            thinkingLevels: thinkingProjection.thinkingLevels,
-          };
-    const result: SessionsPatchResult = {
-      ok: true,
-      path: storePath,
-      key: target.canonicalKey,
-      entry: applied.entry,
-      resolved: {
-        modelProvider: resolvedDisplayModel.provider,
-        model: resolvedDisplayModel.model,
-        agentRuntime: thinkingProjection.agentRuntime,
-        ...resolvedThinkingMetadata,
-      },
-    };
-    respond(true, result, undefined);
-    emitSessionsChanged(context, {
-      sessionKey: target.canonicalKey,
-      ...(target.canonicalKey === "global" && requestedAgentId
-        ? { agentId: requestedAgentId }
-        : {}),
-      reason: "patch",
-    });
-  },
-  "sessions.pluginPatch": async ({ params, respond, context, client }) => {
-    if (
-      !assertValidParams(params, validateSessionsPluginPatchParams, "sessions.pluginPatch", respond)
-    ) {
+export const sessionMutationHandlers: GatewayRequestHandlers = {
+  "sessions.patchMany": createSessionPatchHandler("sessions.patchMany"),
+  "sessions.patch": createSessionPatchHandler("sessions.patch"),
+  "sessions.setInvolvement": defineValidatedGatewayHandler(
+    "sessions.setInvolvement",
+    validateSessionsSetInvolvementParams,
+    async ({ params, respond, context, client }) => {
+      const profileId = client?.authenticatedUserProfile?.profileId;
+      const profile = profileId && resolveCurrentUserProfileDisplay(profileId);
+      if (
+        !client ||
+        client.invalidated ||
+        client.connectionSignal?.aborted ||
+        isSyntheticGatewayCaller(client) ||
+        !profile ||
+        profile.kind !== "resolved"
+      ) {
+        respondError(
+          respond,
+          ErrorCodes.FORBIDDEN,
+          "Personal session visibility requires a signed-in profile.",
+        );
+        return;
+      }
+      const cfg = context.getRuntimeConfig();
+      const requestedAgent = resolveRequestedSessionAgentId(cfg, params.key, params.agentId);
+      if (!requestedAgent.ok) {
+        respond(false, undefined, requestedAgent.error);
+        return;
+      }
+      const facts = await prepareSessionMutationFacts({
+        cfg,
+        sessionKey: params.key,
+        agentId: requestedAgent.agentId,
+        allowMissing: true,
+      });
+      try {
+        const { target, membership } = facts.readCurrent(context.getRuntimeConfig());
+        if (
+          !target ||
+          target.entry.sessionId !== params.expectedSessionId ||
+          target.entry.incognito ||
+          authorizeIncognitoSessionTarget({ client, sessionKey: params.key, target }) ||
+          createSessionListEntryFilter({ client, cfg, membership })?.(
+            target.storeKey,
+            target.entry,
+          ) === false
+        ) {
+          respondError(
+            respond,
+            ErrorCodes.INVALID_REQUEST,
+            "Session is unavailable or changed. Refresh the session list.",
+          );
+          return;
+        }
+        const updated = await updateSessionProfileInvolvementAsync(
+          { agentId: target.agentId, sessionKey: target.storeKey, storePath: target.storePath },
+          {
+            expectedSessionId: params.expectedSessionId,
+            expectedEntry: target.entry,
+            profileIds: [profile.profileId],
+            change: { kind: "visibility", hidden: params.hidden },
+            assertCurrent: () => {
+              const currentCfg = context.getRuntimeConfig();
+              const { target: current, membership: currentMembership } =
+                facts.readCurrent(currentCfg);
+              const currentProfile = client.authenticatedUserProfile?.profileId;
+              if (
+                client.invalidated ||
+                client.connectionSignal?.aborted ||
+                currentProfile !== profileId ||
+                !current ||
+                current.entry.sessionId !== params.expectedSessionId ||
+                current.entry.incognito ||
+                createSessionListEntryFilter({
+                  client,
+                  cfg: currentCfg,
+                  membership: currentMembership,
+                })?.(current.storeKey, current.entry) === false
+              ) {
+                throw sessionMutationForbiddenError(
+                  "Session access changed. Refresh the session list.",
+                );
+              }
+            },
+          },
+        );
+        if (!updated) {
+          respondError(
+            respond,
+            ErrorCodes.INVALID_REQUEST,
+            "Session changed. Refresh the session list.",
+          );
+          return;
+        }
+        respond(
+          true,
+          { ok: true, key: target.canonicalKey, hiddenFromInvolvingMe: params.hidden },
+          undefined,
+        );
+      } finally {
+        facts.release();
+      }
+    },
+  ),
+  "sessions.assignOwner": defineValidatedGatewayHandler(
+    "sessions.assignOwner",
+    validateSessionsAssignOwnerParams,
+    async ({ params, respond, context, client, signal, sessionMutationAuthorization }) => {
+      const key = requireSessionKey(params.key, respond);
+      if (!key) {
+        return;
+      }
+      const respondUnknownSession = () => {
+        respondError(respond, ErrorCodes.INVALID_REQUEST, `unknown session: ${key}`);
+      };
+      const runtimeAgentId = normalizeOptionalString(
+        client?.internal?.agentRuntimeIdentity?.agentId,
+      );
+      const agentToolCallerId =
+        client?.internal?.syntheticClient === true
+          ? normalizeOptionalString(client.internal.agentToolCaller?.agentId)
+          : undefined;
+      const trustedAgentId = runtimeAgentId ?? agentToolCallerId;
+      const humanActor = gatewayClientSessionCreator(client);
+      const assignedBy = trustedAgentId
+        ? ({ type: "agent", id: trustedAgentId } as const)
+        : humanActor
+          ? ({ type: "human", id: humanActor.id } as const)
+          : null;
+      if (!assignedBy) {
+        respondError(
+          respond,
+          ErrorCodes.FORBIDDEN,
+          "sessions.assignOwner requires an identified caller",
+        );
+        return;
+      }
+      const cfg = context.getRuntimeConfig();
+      const requestedAgent = resolveRequestedSessionAgentId(cfg, key, params.agentId);
+      if (!requestedAgent.ok) {
+        respond(false, undefined, requestedAgent.error);
+        return;
+      }
+      const facts = await prepareSessionMutationFacts({
+        cfg,
+        sessionKey: key,
+        agentId: requestedAgent.agentId,
+        allowMissing: true,
+      });
+      try {
+        const target = facts.readCurrent(context.getRuntimeConfig()).target;
+        if (!target) {
+          respondUnknownSession();
+          return;
+        }
+        const authorizeView = (
+          candidate: NonNullable<typeof target>,
+          currentCfg = context.getCommittedRuntimeConfig?.() ?? context.getRuntimeConfig(),
+        ) =>
+          authorizeIncognitoSessionTarget({ client, sessionKey: key, target: candidate }) ??
+          (createSessionListEntryFilter({
+            client,
+            cfg: currentCfg,
+            membership: facts.readCurrent(currentCfg).membership,
+          })?.(candidate.storeKey, candidate.entry) === false
+            ? errorShape(ErrorCodes.FORBIDDEN, "session is not visible to this connection")
+            : null);
+        const visibilityError = authorizeView(target);
+        if (visibilityError) {
+          respond(false, undefined, visibilityError);
+          return;
+        }
+        const ownerIdentityById = new Map<string, SessionActorProfileIdentity | undefined>();
+        const projectedOwner = projectAssignableSessionOwner(params.owner, ownerIdentityById, cfg);
+        if (!projectedOwner) {
+          respondError(
+            respond,
+            ErrorCodes.INVALID_REQUEST,
+            `unknown session owner "${params.owner.id}". ${
+              params.owner.type === "human"
+                ? "Human owners require a Gateway profile ID, not a channel sender ID. Select a registered person or use Assign to me in the OpenClaw app."
+                : "Agent owners must name a configured agent."
+            }`,
+          );
+          return;
+        }
+        const owner = { type: projectedOwner.type, id: projectedOwner.id };
+        const expectedSessionId = target.entry.sessionId;
+        const assertCurrent = () => {
+          signal?.throwIfAborted();
+          sessionMutationAuthorization?.assertCurrent();
+          const currentCfg = context.getRuntimeConfig();
+          const current = facts.readCurrent(currentCfg).target;
+          ownerIdentityById.clear();
+          const currentOwner = projectAssignableSessionOwner(
+            params.owner,
+            ownerIdentityById,
+            currentCfg,
+          );
+          const currentError = current
+            ? authorizeView(current, context.getCommittedRuntimeConfig?.() ?? currentCfg)
+            : null;
+          if (
+            !current ||
+            current.agentId !== target.agentId ||
+            current.canonicalKey !== target.canonicalKey ||
+            current.storeKey !== target.storeKey ||
+            current.storePath !== target.storePath ||
+            current.entry.sessionId !== expectedSessionId ||
+            currentOwner?.id !== owner.id ||
+            currentOwner.type !== owner.type ||
+            currentError
+          ) {
+            throw new SessionMutationAuthorizationChangedError(
+              currentError ??
+                errorShape(
+                  ErrorCodes.INVALID_REQUEST,
+                  "session changed before sessions.assignOwner; retry the request",
+                ),
+            );
+          }
+        };
+        const assignment = await runSessionMutation({
+          diagnosticLabel: "assign-owner",
+          target: captureSessionTarget({
+            storeScope: target.storePath,
+            sessionKey: target.canonicalKey,
+            aliases: [target.storeKey],
+            incarnation: expectedSessionId,
+            agentId: target.agentId,
+          }),
+          requiredSessionId: expectedSessionId,
+          policy: "allow-live",
+          signal,
+          run: () =>
+            assignSessionOwnerInWorker(
+              { agentId: target.agentId, sessionKey: target.storeKey, storePath: target.storePath },
+              {
+                owner,
+                assignedBy,
+                ...(target.entry.owner?.actor.type === owner.type &&
+                target.entry.owner.actor.id === owner.id
+                  ? { assignedAt: target.entry.owner.assignedAt }
+                  : {}),
+                expectedSessionId,
+                expectedEntry: {
+                  ...sharingExpectedEntry(target),
+                  lifecycleRevision: target.entry.lifecycleRevision,
+                },
+              },
+              assertCurrent,
+            ),
+        });
+        const projectedActor = assignment
+          ? projectAssignableSessionOwner(assignment.actor, ownerIdentityById, cfg)
+          : null;
+        const projectedAssignedBy = assignment?.assignedBy
+          ? projectSessionActor(assignment.assignedBy, new Map(), cfg)
+          : undefined;
+        const projected =
+          assignment && projectedActor
+            ? {
+                actor: projectedActor,
+                ...(projectedAssignedBy ? { assignedBy: projectedAssignedBy } : {}),
+                ...(assignment.assignedAt !== undefined
+                  ? { assignedAt: assignment.assignedAt }
+                  : {}),
+              }
+            : undefined;
+        if (!projected) {
+          respondUnknownSession();
+          return;
+        }
+        respond(true, { ok: true, key: target.canonicalKey, owner: projected }, undefined);
+        emitSessionsChanged(context, {
+          sessionKey: target.canonicalKey,
+          agentId: target.agentId,
+          reason: "owner",
+        });
+      } finally {
+        facts.release();
+      }
+    },
+  ),
+  "sessions.pluginPatch": defineValidatedGatewayHandler(
+    "sessions.pluginPatch",
+    validateSessionsPluginPatchParams,
+    async ({ params, respond, context, client, sessionMutationAuthorization }) => {
+      const key = requireSessionKey(params.key, respond);
+      if (!key) {
+        return;
+      }
+      if (!client?.connect.scopes?.includes(ADMIN_SCOPE)) {
+        respondError(
+          respond,
+          ErrorCodes.INVALID_REQUEST,
+          `sessions.pluginPatch requires gateway scope: ${ADMIN_SCOPE}`,
+        );
+        return;
+      }
+      const pluginId = normalizeOptionalString(params.pluginId);
+      const namespace = normalizeOptionalString(params.namespace);
+      if (!pluginId || !namespace) {
+        respondError(respond, ErrorCodes.INVALID_REQUEST, "pluginId and namespace are required");
+        return;
+      }
+      if (params.unset === true && params.value !== undefined) {
+        respondError(
+          respond,
+          ErrorCodes.INVALID_REQUEST,
+          "sessions.pluginPatch cannot specify both unset and value",
+        );
+        return;
+      }
+      if (params.value !== undefined && !isPluginJsonValue(params.value)) {
+        respondError(
+          respond,
+          ErrorCodes.INVALID_REQUEST,
+          "sessions.pluginPatch value must be JSON-compatible",
+        );
+        return;
+      }
+      const requestedAgent = resolveRequestedSessionAgentId(
+        context.getRuntimeConfig(),
+        key,
+        params.agentId,
+      );
+      if (!requestedAgent.ok) {
+        respond(false, undefined, requestedAgent.error);
+        return;
+      }
+      const canonicalKey = resolveStoredSessionKeyForAgentStore({
+        cfg: context.getRuntimeConfig(),
+        agentId: requestedAgent.agentId,
+        sessionKey: key,
+      });
+      const patched = await patchPluginSessionExtension({
+        cfg: context.getRuntimeConfig(),
+        sessionKey: canonicalKey,
+        agentId: requestedAgent.agentId,
+        pluginId,
+        namespace,
+        value: params.value,
+        unset: params.unset === true,
+        assertCurrent: sessionMutationAuthorization?.assertCurrent,
+      });
+      if (!patched.ok) {
+        respondError(respond, ErrorCodes.INVALID_REQUEST, patched.error);
+        return;
+      }
+      respond(true, { ok: true, key: patched.key, value: patched.value }, undefined);
+      emitSessionsChanged(context, {
+        sessionKey: patched.key,
+        agentId: requestedAgent.agentId,
+        reason: "plugin-patch",
+      });
+    },
+  ),
+  "sessions.reset": async ({
+    params,
+    respond,
+    context,
+    client,
+    sessionMutationAuthorization,
+    hasCurrentClientAuthority,
+    signal,
+  }) => {
+    if (!assertValidParams(params, validateSessionsResetParams, "sessions.reset", respond)) {
       return;
     }
     const key = requireSessionKey(params.key, respond);
     if (!key) {
       return;
     }
-    const scopes = Array.isArray(client?.connect.scopes) ? client.connect.scopes : [];
-    if (!scopes.includes(ADMIN_SCOPE)) {
-      respond(
-        false,
-        undefined,
-        errorShape(
-          ErrorCodes.INVALID_REQUEST,
-          `sessions.pluginPatch requires gateway scope: ${ADMIN_SCOPE}`,
-        ),
-      );
-      return;
-    }
-    const pluginId = normalizeOptionalString(params.pluginId);
-    const namespace = normalizeOptionalString(params.namespace);
-    if (!pluginId || !namespace) {
-      respond(
-        false,
-        undefined,
-        errorShape(ErrorCodes.INVALID_REQUEST, "pluginId and namespace are required"),
-      );
-      return;
-    }
-    if (params.unset === true && params.value !== undefined) {
-      respond(
-        false,
-        undefined,
-        errorShape(
-          ErrorCodes.INVALID_REQUEST,
-          "sessions.pluginPatch cannot specify both unset and value",
-        ),
-      );
-      return;
-    }
-    if (params.value !== undefined && !isPluginJsonValue(params.value)) {
-      respond(
-        false,
-        undefined,
-        errorShape(
-          ErrorCodes.INVALID_REQUEST,
-          "sessions.pluginPatch value must be JSON-compatible",
-        ),
-      );
-      return;
-    }
-    const patched = await patchPluginSessionExtension({
-      cfg: context.getRuntimeConfig(),
-      sessionKey: key,
-      pluginId,
-      namespace,
-      value: params.value,
-      unset: params.unset === true,
-    });
-    if (!patched.ok) {
-      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, patched.error));
-      return;
-    }
-    respond(true, { ok: true, key: patched.key, value: patched.value }, undefined);
-    emitSessionsChanged(context, {
-      sessionKey: patched.key,
-      reason: "plugin-patch",
-    });
-  },
-  "sessions.reset": async ({ params, respond, context }) => {
-    if (!assertValidParams(params, validateSessionsResetParams, "sessions.reset", respond)) {
-      return;
-    }
-    const p = params;
-    const key = requireSessionKey(p.key, respond);
-    if (!key) {
-      return;
-    }
 
-    const reason = p.reason === "new" ? "new" : "reset";
-    const { performGatewaySessionReset } = await loadSessionsRuntimeModule();
-    const result = await performGatewaySessionReset({
-      key,
-      ...(p.agentId ? { agentId: p.agentId } : {}),
-      reason,
-      commandSource: "gateway:sessions.reset",
+    const reason = params.reason === "new" ? "new" : "reset";
+    const { performGatewaySessionReset } = await loadSessionLifecycleRuntime();
+    const captured = await prepareGatewayOperatorRunAuthority({
+      client,
+      context,
+      hasCurrentClientAuthority,
+      invocationAuthority: {
+        assertCurrent: () => sessionMutationAuthorization?.assertCurrent(),
+        signal,
+      },
     });
-    if (!result.ok) {
-      respond(false, undefined, result.error);
-      return;
+    try {
+      const result = await performGatewaySessionReset({
+        operatorAuthority: captured?.authority,
+        readSessionSharing: sessionMutationAuthorization?.readTargetSharing,
+        getCurrentSessionAccessCap: () => operatorSessionCap(client, context.getRuntimeConfig()),
+        key,
+        ...(params.agentId ? { agentId: params.agentId } : {}),
+        reason,
+        commandSource: "gateway:sessions.reset",
+        creation: resolveOperatorSessionCreation(client),
+        ...(client?.authenticatedUserProfile
+          ? { requestingOperatorProfileId: client.authenticatedUserProfile.profileId }
+          : {}),
+        ...(client?.internal?.operatorRoleActor
+          ? { operatorRoleActor: client.internal.operatorRoleActor }
+          : {}),
+        authorizedPluginId: normalizeOptionalString(client?.internal?.pluginRuntimeOwnerId),
+        armSessionDiffBaselineCapture: true,
+        workerPlacementContext: context,
+        assertAuthorizedInstance: sessionMutationAuthorization?.assertCurrent,
+        expectedSessionId: params.expectedSessionId,
+      });
+      if (!result.ok) {
+        respond(false, undefined, result.error);
+        return;
+      }
+      const deleted = "incognitoDeleted" in result;
+      respond(
+        true,
+        {
+          ok: true,
+          key: result.key,
+          ...(deleted
+            ? {
+                deleted: true,
+                ...(result.worktreePreserved
+                  ? { worktreePreserved: result.worktreePreserved }
+                  : {}),
+              }
+            : {
+                entry: {
+                  ...result.entry,
+                  fastMode: prepareSessionFastModePresentation(client)(result.entry.fastMode),
+                },
+                resolved: result.resolved,
+              }),
+        },
+        undefined,
+      );
+      emitSessionsChanged(context, {
+        sessionKey: result.key,
+        agentId: result.agentId,
+        ...(deleted ? { sessionId: result.deletedSessionId } : {}),
+        reason: deleted ? "delete" : reason,
+      });
+    } finally {
+      captured?.release();
     }
-    respond(
-      true,
-      { ok: true, key: result.key, entry: result.entry, resolved: result.resolved },
-      undefined,
-    );
-    emitSessionsChanged(context, {
-      sessionKey: result.key,
-      ...(result.key === "global" ? { agentId: result.agentId } : {}),
-      reason,
-    });
   },
 };

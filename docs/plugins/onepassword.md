@@ -1,38 +1,41 @@
 ---
-summary: "Use the optional 1Password plugin as an audited agent secrets broker"
+summary: "Resolve SecretRefs and give agents curated, audited access to 1Password"
 read_when:
   - You want agents to request curated 1Password secrets
+  - You want OpenClaw config credentials to resolve from 1Password
   - You need per-secret approval policy and audit history
   - You are configuring a 1Password service account for OpenClaw
-title: "1Password secrets broker"
+title: "1Password plugin"
 ---
 
-# 1Password secrets broker
+# 1Password
 
-The bundled `onepassword` plugin gives agents one policy-controlled tool for
-reading a curated set of 1Password fields. It is disabled by default and does
-nothing until `plugins.entries.onepassword.config` is present.
+The bundled `onepassword` plugin has two independent, opt-in surfaces:
 
-This is an agent tool, not a SecretRef provider. It does not inject environment
-variables or resolve OpenClaw config secrets.
+- a managed exec provider that resolves configured [SecretRefs](/gateway/secrets)
+  during Gateway startup, reload, audit, and apply preflight
+- a policy-controlled agent tool that reads a curated set of 1Password fields
+
+Both use the official `op` CLI and the same service-account token file. Enabling
+the plugin alone does not expose the agent tool: that surface also requires a
+configured item registry.
 
 ## Security model
 
 - Service-account authentication only. The token stays in a local credentials
   file and is never accepted in `openclaw.json`.
-- Curated registry only. Agents can list configured slugs, but the plugin never
-  enumerates a 1Password vault.
+- Curated agent registry only. Agents can list configured slugs, but the plugin
+  never enumerates a 1Password vault. SecretRef reads are limited to references
+  explicitly stored on registered OpenClaw credential targets.
 - Per-slug `auto`, `approve`, or `deny` policy.
 - Approval grants expire. A cached value never bypasses current policy.
 - Every access attempt is recorded in OpenClaw's shared SQLite state. Audit
   rows include the supplied reason; keep reasons non-sensitive. The broker
   never copies a fetched value or the service token into an audit row.
-- After the current tool execution, OpenClaw-owned transcript persistence
-  replaces a successful `get` value with redacted metadata.
-- The value is model-visible for that execution. If the model copies it into a
-  later tool call or reply, that separate record is outside this plugin's
-  persistence hook. Keep policies narrow and do not ask the model to echo a
-  value.
+- A successful `get` value reaches the model and remains in tool results and
+  persisted transcripts without secret masking. Later tool calls and replies
+  can also contain it. Keep policies narrow, protect transcripts, and review
+  conversation text before sharing it.
 - The plugin invokes `op` once per cache miss. It does not retry rate limits or
   other failures.
 - Each `op` call runs with a minimal environment that disables 1Password
@@ -40,8 +43,8 @@ variables or resolve OpenClaw config secrets.
   `OP_BIOMETRIC_UNLOCK_ENABLED=false`), so a 1Password app installed on the
   Gateway host never triggers biometric or macOS permission dialogs.
 
-Give the service account read access only to the vaults and items registered in
-the plugin config.
+Give the service account read access only to the vaults and items used by
+registered SecretRefs and agent-tool slugs.
 
 ## Before you begin
 
@@ -71,6 +74,90 @@ unset OP_SERVICE_ACCOUNT_TOKEN
 When `OPENCLAW_STATE_DIR` is set, replace `~/.openclaw` with that directory.
 The plugin warns once when the token file is readable or writable by group or
 other users.
+
+## Configure SecretRefs
+
+Create a secrets apply plan for common model provider keys:
+
+```bash
+openclaw onepassword secretref setup \
+  --anthropic-id op://Automation/Anthropic/credential \
+  --openrouter-id op://Automation/OpenRouter/credential \
+  --plan-out ./openclaw-1password-secrets-plan.json
+```
+
+Use `--provider-key <provider=id>` for another model provider, or
+`--target <path=id>` for any registered
+[SecretRef credential target](/reference/secretref-credential-surface).
+The command requires at least one target and writes a plan. Inspect it, check
+the local `op` and token-file prerequisites, then apply and reload:
+
+```bash
+openclaw onepassword secretref status
+openclaw secrets apply --from ./openclaw-1password-secrets-plan.json --dry-run --allow-exec
+openclaw secrets apply --from ./openclaw-1password-secrets-plan.json --allow-exec
+openclaw secrets audit --check --allow-exec
+openclaw secrets reload
+```
+
+Before apply, status can report that the provider itself is not configured yet;
+`prerequisites ready: yes` confirms that the trusted `op` executable and an
+accepted non-empty token file are ready. After apply, `ready: yes` confirms both the
+provider wiring and prerequisites. Missing or unsafe prerequisites produce
+actionable next steps without printing the token or raw resolver errors.
+
+Manual provider configuration uses the existing plugin id:
+
+```json5
+{
+  plugins: {
+    entries: {
+      onepassword: { enabled: true },
+    },
+  },
+  secrets: {
+    providers: {
+      onepassword: {
+        source: "exec",
+        pluginIntegration: {
+          pluginId: "onepassword",
+          integrationId: "onepassword",
+        },
+      },
+    },
+  },
+  models: {
+    providers: {
+      openai: {
+        apiKey: {
+          source: "exec",
+          provider: "onepassword",
+          id: "op://Automation/OpenAI/credential",
+        },
+      },
+    },
+  },
+}
+```
+
+References use `op://<vault>/<item>/<field>` or
+`op://<vault>/<item>/<section>/<field>`. Vault, item, section, and field names
+may contain spaces. The setup command stores references that do not fit
+OpenClaw's shared exec-id grammar in a plugin-local opaque form and decodes them
+only inside the resolver. Very long references should use stable 1Password IDs;
+they are shorter and reduce the number of 1Password API requests.
+
+The SecretRef resolver runs at most four `op read` processes concurrently,
+disables the 1Password CLI cache so reloads observe rotated values, never uses
+desktop-app integration, and does not expose an agent tool for arbitrary reads.
+Before passing the service-account token, both plugin surfaces
+resolve the executable and reject paths that another local account can replace;
+Windows ACL verification must also succeed. Check provider wiring and local
+readiness with:
+
+```bash
+openclaw onepassword secretref status --json
+```
 
 ## Configure registered secrets
 
@@ -168,6 +255,11 @@ call through shared SQLite state, so the handoff also works when more than one
 plugin instance is active in the gateway process. Unused authorizations expire
 after the 600-second approval window.
 
+Pending authorization reads and writes run on the SQLite worker. Tool execution
+waits for an approval's pending write to finish before consuming it; a failed
+write fails the request without retrieving a secret. Existing pending rows and
+their expiry remain compatible across updates.
+
 The in-memory cache defaults to 300 seconds and is bounded by the configured
 slug registry. Set `cacheTtlSeconds` to `0` to disable it. Policy is evaluated
 before every cache lookup, and cache hits are audited. Runtime config reloads
@@ -199,6 +291,14 @@ when the attempt failed, and a truncated reason. The reason is stored as
 supplied; the broker never adds the fetched value to the audit log.
 
 ## 1Password CLI behavior
+
+The SecretRef resolver runs `op read`. On a nonzero exit, its protocol error
+includes up to 512 characters from the end of stderr after secret redaction.
+It removes the service-account token and any captured secret stdout from that
+detail. Both output streams are capped at 64 KiB; exceeding either cap stops
+the read and returns an output-limit error without child output. Gateway
+degradation warnings still use generic provider failure reasons. After fixing
+the underlying problem, run `openclaw secrets reload` to retry cold owners.
 
 Each cache miss runs `op item get` with the configured item, vault, and exact
 field selector, JSON output, a bounded timeout, and `--cache=false`. The child
@@ -238,3 +338,9 @@ Policy and validation errors:
 | `POLICY_CHANGED`                                   | Config changed between approval and execution                                |
 | `GRANT_EXPIRED`                                    | Standing grant lapsed before execution                                       |
 | `APPROVAL_CANCELLED`                               | The run was aborted while the approval was pending                           |
+
+## Related
+
+- [Secrets management](/gateway/secrets)
+- [1Password](/gateway/1password) — the built-in `op://` secret source, and how the plugin, skill, and MCP options compare
+- [`openclaw secrets`](/cli/secrets) — store, reload, audit, configure, and apply SecretRefs from the CLI

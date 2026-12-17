@@ -1,9 +1,3 @@
-// Surrogate-safe UTF-16 string slicing helpers.
-//
-// Kept dependency-free (no node: imports) so browser/UI bundles can import them
-// without dragging in filesystem/runtime code. See utils.ts, which re-exports
-// these for the broad runtime surface.
-
 function isHighSurrogate(codeUnit: number): boolean {
   return codeUnit >= 0xd800 && codeUnit <= 0xdbff;
 }
@@ -12,7 +6,6 @@ function isLowSurrogate(codeUnit: number): boolean {
   return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
 }
 
-/** Moves a chunk boundary away from the middle of a UTF-16 surrogate pair. */
 export function avoidTrailingHighSurrogateBreak(text: string, start: number, end: number): number {
   if (
     end <= start ||
@@ -26,7 +19,6 @@ export function avoidTrailingHighSurrogateBreak(text: string, start: number, end
   return adjusted > start ? adjusted : end + 1;
 }
 
-/** Slices a UTF-16 string without returning dangling surrogate halves at either edge. */
 export function sliceUtf16Safe(input: string, start: number, end?: number): string {
   const len = input.length;
 
@@ -54,11 +46,22 @@ export function sliceUtf16Safe(input: string, start: number, end?: number): stri
   return input.slice(from, to);
 }
 
-/** Truncates a UTF-16 string without cutting a surrogate pair in half. */
 export function truncateUtf16Safe(input: string, maxLen: number): string {
   const limit = Math.max(0, Math.floor(maxLen));
   if (input.length <= limit) {
     return input;
   }
   return sliceUtf16Safe(input, 0, limit);
+}
+
+export function truncateWithMarker(
+  value: string,
+  max: number,
+  options: { marker: string; reserve: number; trimEnd: boolean },
+): string {
+  if (value.length <= max) {
+    return value;
+  }
+  const prefix = truncateUtf16Safe(value, max - options.reserve);
+  return `${options.trimEnd ? prefix.trimEnd() : prefix}${options.marker}`;
 }

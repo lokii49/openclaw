@@ -1,9 +1,20 @@
-import { formatErrorMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
-
+import {
+  AgentHarnessPreflightError,
+  formatErrorMessage,
+} from "openclaw/plugin-sdk/agent-harness-runtime";
 export class CodexThreadStartRequestError extends Error {
   constructor(cause: unknown) {
-    super(formatErrorMessage(cause), { cause });
+    super(`thread/start: ${formatErrorMessage(cause)}`, { cause });
     this.name = "CodexThreadStartRequestError";
+  }
+}
+
+export class CodexThreadClientReplacementError extends AgentHarnessPreflightError {
+  constructor() {
+    super(
+      "Codex did not confirm unloading its previous configuration after a settled failure; a fresh client is required.",
+    );
+    this.name = "CodexThreadClientReplacementError";
   }
 }
 
@@ -14,18 +25,22 @@ export class CodexThreadBindingConflictError extends Error {
   }
 }
 
-export class CodexRingZeroAttestationError extends Error {
-  constructor(cause: unknown) {
-    super("Codex ring-zero MCP attestation failed", { cause });
-    this.name = "CodexRingZeroAttestationError";
-  }
+const NATIVE_THREAD_BUSY_CODE = "NATIVE_THREAD_BUSY";
+
+export class CodexThreadBusyError extends AgentHarnessPreflightError {
+  override readonly code = NATIVE_THREAD_BUSY_CODE;
 }
 
-export class CodexThreadBindingConflictAfterCleanupError extends CodexThreadBindingConflictError {}
+export class CodexAdoptedThreadActiveError extends AgentHarnessPreflightError {
+  override readonly code?: string;
 
-export class CodexAdoptedThreadActiveError extends Error {
-  constructor() {
-    super("Codex session became active in another runner; wait for it to finish before continuing");
+  constructor(message?: string, options?: { userMessage?: string }) {
+    super(
+      message ??
+        "Codex session became active in another runner; wait for it to finish before continuing",
+      options,
+    );
     this.name = "CodexAdoptedThreadActiveError";
+    this.code = message === undefined ? NATIVE_THREAD_BUSY_CODE : undefined;
   }
 }

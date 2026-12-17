@@ -1,20 +1,16 @@
-/** macOS Chrome-family cookie database decryption and Playwright mapping. */
 import crypto from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
 import { runCommandBuffered } from "openclaw/plugin-sdk/process-runtime";
+import { openNodeSqliteDatabase } from "openclaw/plugin-sdk/sqlite-runtime";
+import type { Cookie } from "playwright-core";
 
-export type SystemBrowser = "chrome" | "brave" | "edge" | "chromium";
+export const SUPPORTED_SYSTEM_BROWSERS = ["chrome", "brave", "edge", "chromium"] as const;
+export type SystemBrowser = (typeof SUPPORTED_SYSTEM_BROWSERS)[number];
 
-type PlaywrightCookie = {
-  name: string;
-  value: string;
-  domain: string;
-  path: string;
-  expires?: number;
-  httpOnly: boolean;
-  secure: boolean;
-  sameSite?: "Strict" | "Lax" | "None";
-};
+export type PlaywrightCookie = Pick<
+  Cookie,
+  "name" | "value" | "domain" | "path" | "httpOnly" | "secure"
+> &
+  Partial<Pick<Cookie, "expires" | "sameSite">>;
 
 type ChromeCookieRow = {
   host_key: string;
@@ -30,7 +26,7 @@ type ChromeCookieRow = {
   samesite: number | bigint;
 };
 
-type CookieImportCounts = {
+export type CookieImportCounts = {
   total: number;
   imported: number;
   failed: number;
@@ -66,7 +62,6 @@ function isAsciiWhitespace(value: number): boolean {
   );
 }
 
-/** Read the browser Safe Storage secret. The OS consent prompt is intentional. */
 async function readKeychainSecret(entry: KeychainEntry, signal?: AbortSignal): Promise<Buffer> {
   signal?.throwIfAborted();
   let stdout: Buffer;
@@ -110,7 +105,21 @@ async function readKeychainSecret(entry: KeychainEntry, signal?: AbortSignal): P
   return secret;
 }
 
-/** Convert Chromium's Windows-epoch microseconds to Unix seconds. */
+export async function cacheKeychainSecret(
+  browser: SystemBrowser,
+  signal?: AbortSignal,
+): Promise<KeychainSecretReader> {
+  const entry = KEYCHAIN_ENTRIES[browser];
+  const secret = await readKeychainSecret(entry, signal);
+  return async (requestedEntry, requestedSignal) => {
+    requestedSignal?.throwIfAborted();
+    if (requestedEntry.service !== entry.service || requestedEntry.account !== entry.account) {
+      throw new Error("cached Keychain secret does not match the selected system browser");
+    }
+    return Buffer.from(secret);
+  };
+}
+
 function chromeFiletimeToUnixSeconds(value: number | bigint): number | undefined {
   if (typeof value === "bigint") {
     const seconds = value / 1_000_000n - BigInt(CHROME_EPOCH_OFFSET_SECONDS);
@@ -123,7 +132,6 @@ function chromeFiletimeToUnixSeconds(value: number | bigint): number | undefined
   return seconds > 0 && seconds <= 9_999_999_999 ? seconds : undefined;
 }
 
-/** Map Chrome SameSite storage values to Playwright's cookie contract. */
 function mapChromeSameSite(
   value: number | bigint,
   secure: boolean,
@@ -141,8 +149,11 @@ function mapChromeSameSite(
   return undefined;
 }
 
-function decryptCookieValue(row: ChromeCookieRow, key: Buffer): string | undefined {
-  const encrypted = Buffer.from(row.encrypted_value);
+function decryptCookieValue(
+  row: ChromeCookieRow,
+  encrypted: Buffer,
+  key: Buffer,
+): string | undefined {
   if (encrypted.length === 0) {
     return row.value;
   }
@@ -193,7 +204,6 @@ function matchesDomain(hostKey: string, domains: readonly string[] | undefined):
   });
 }
 
-/** Decrypt and map cookie rows without exposing any cookie values in the result metadata. */
 async function decryptChromeCookieRows(params: {
   browser: SystemBrowser;
   rows: readonly ChromeCookieRow[];
@@ -213,7 +223,6 @@ async function decryptChromeCookieRows(params: {
       return false;
     }
     if (row.top_frame_site_key.trim().length > 0) {
-      // Never weaken a partitioned cookie into an ordinary cross-site cookie.
       counts.skipped += 1;
       return false;
     }
@@ -233,12 +242,8 @@ async function decryptChromeCookieRows(params: {
     for (const row of selected) {
       params.signal?.throwIfAborted();
       const encrypted = Buffer.from(row.encrypted_value);
-      if (encrypted.length > 0 && !encrypted.subarray(0, 3).equals(V10_PREFIX)) {
-        counts.skipped += 1;
-        continue;
-      }
       try {
-        const value = decryptCookieValue(row, decryptionKey);
+        const value = decryptCookieValue(row, encrypted, decryptionKey);
         if (value === undefined) {
           counts.skipped += 1;
           continue;
@@ -257,7 +262,6 @@ async function decryptChromeCookieRows(params: {
   return { cookies, counts, domains: importedDomains };
 }
 
-/** Read cookies from a copied Chromium SQLite database and decrypt them. */
 export async function readChromeCookiesDatabase(params: {
   browser: SystemBrowser;
   databasePath: string;
@@ -265,7 +269,7 @@ export async function readChromeCookiesDatabase(params: {
   readSecret?: KeychainSecretReader;
   signal?: AbortSignal;
 }) {
-  const database = new DatabaseSync(params.databasePath, { readOnly: true });
+  const database = openNodeSqliteDatabase(params.databasePath, { readOnly: true });
   try {
     const statement = database.prepare(COOKIE_QUERY);
     statement.setReadBigInts(true);

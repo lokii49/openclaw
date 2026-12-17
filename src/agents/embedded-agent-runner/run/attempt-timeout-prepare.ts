@@ -1,139 +1,173 @@
-/**
- * Owns the run deadline, compaction grace, and external abort listener.
- */
-import { isSignalTimeoutReason } from "../../failover-error.js";
+import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
+import { createChangeListeners } from "../../../shared/listeners.js";
+import { monotonicNow } from "../../../shared/monotonic-time.js";
+import { observeAgentRunApprovalWait } from "../../agent-run-approval-wait.js";
 import type { AgentSession } from "../../sessions/index.js";
 import { log } from "../logger.js";
+import { isAcceptedTurnHandoff } from "./attempt-sessions-yield.js";
 import {
   resolveRunTimeoutDuringCompaction,
   shouldFlagCompactionTimeout,
 } from "./compaction-timeout.js";
 import type { EmbeddedRunAttemptParams } from "./types.js";
 
-type AttemptCompactionState = {
-  isCompacting(): boolean;
-};
+type ExecutionDeadline =
+  | {
+      kind: "bounded";
+      deadlineAtMs: number;
+      monotonicDeadlineMs: number;
+      compactionGraceUsed: boolean;
+    }
+  | { kind: "paused"; remainingMs: number; compactionGraceUsed: boolean }
+  | { kind: "unlimited" }
+  | { kind: "closed" };
 
 type EmbeddedAttemptTimeoutParams = Pick<
   EmbeddedRunAttemptParams,
-  "abortSignal" | "onAttemptTimeoutArmed" | "runId" | "sessionId" | "timeoutMs"
+  | "abortSignal"
+  | "oneShotCliRun"
+  | "onAttemptDeadlineChanged"
+  | "onAttemptTimeoutArmed"
+  | "runId"
+  | "sessionId"
+  | "timeoutMs"
 >;
-
-function getAbortReason(signal: AbortSignal): unknown {
-  return "reason" in signal ? (signal as { reason?: unknown }).reason : undefined;
-}
 
 export function prepareEmbeddedAttemptTimeout(input: {
   attempt: EmbeddedAttemptTimeoutParams;
   activeSession: Pick<AgentSession, "isCompacting" | "isStreaming">;
-  compactionState: AttemptCompactionState;
+  compactionState: { isCompacting(): boolean };
   compactionTimeoutMs: number;
+  runAbortSignal: AbortSignal;
   isProbeSession: boolean;
   abortRun: (isTimeout?: boolean, reason?: unknown) => void;
-  markExternalAbort: () => void;
   markTimedOutDuringCompaction: () => void;
   markTimedOutByRunBudget: () => void;
 }) {
-  const { activeSession, attempt } = input;
-  let abortWarnTimer: NodeJS.Timeout | undefined;
+  const { activeSession, attempt, runAbortSignal } = input;
+  let deadline: ExecutionDeadline = { kind: "unlimited" };
   let abortTimer: NodeJS.Timeout | undefined;
-  let runAbortDeadlineAtMs = Date.now() + attempt.timeoutMs;
-  let compactionGraceUsed = false;
+  let abortWarnTimer: NodeJS.Timeout | undefined;
+  const deadlineChanged = createChangeListeners();
+  const approvalWait = observeAgentRunApprovalWait(attempt);
+  const oneShotStop = attempt.oneShotCliRun ? new AbortController() : undefined;
+  const isYieldHandoff = () => oneShotStop && isAcceptedTurnHandoff(runAbortSignal.reason);
+  const onRunAbort = () => {
+    if (isYieldHandoff()) {
+      return;
+    }
+    oneShotStop?.abort(runAbortSignal.reason);
+    clearTimers();
+  };
+  const clearTimers = () => {
+    deadline = { kind: "closed" };
+    approvalWait.dispose();
+    runAbortSignal.removeEventListener("abort", onRunAbort);
+    clearTimeout(abortTimer);
+    clearTimeout(abortWarnTimer);
+    deadlineChanged.publish();
+    deadlineChanged.clear();
+  };
+  const timeout = {
+    ...(oneShotStop && {
+      oneShotStopSignal: attempt.abortSignal
+        ? AbortSignal.any([oneShotStop.signal, attempt.abortSignal])
+        : oneShotStop.signal,
+    }),
+    getRunAbortDeadlineAtMs: () =>
+      deadline.kind === "bounded" ? deadline.deadlineAtMs : undefined,
+    onRunAbortDeadlineChanged: deadlineChanged.subscribe,
+    clearTimers,
+  };
+  if (runAbortSignal.aborted && !isYieldHandoff()) {
+    oneShotStop?.abort(runAbortSignal.reason);
+    clearTimers();
+    return timeout;
+  }
+  runAbortSignal.addEventListener("abort", onRunAbort, { once: true });
 
-  const scheduleAbortTimer = (delayMs: number, reason: "initial" | "compaction-grace") => {
-    runAbortDeadlineAtMs = Date.now() + Math.max(1, delayMs);
+  const scheduleAbortTimer = (delayMs: number, compactionGraceUsed: boolean) => {
+    const monotonicDeadlineMs = monotonicNow() + Math.max(1, delayMs);
+    const armed = {
+      kind: "bounded" as const,
+      deadlineAtMs: Date.now() + Math.max(1, delayMs),
+      monotonicDeadlineMs,
+      compactionGraceUsed,
+    };
+    deadline = armed;
     abortTimer = setTimeout(
       () => {
-        const timeoutAction = resolveRunTimeoutDuringCompaction({
+        if (deadline !== armed) {
+          return;
+        }
+        const compaction = {
           isCompactionPendingOrRetrying: input.compactionState.isCompacting(),
           isCompactionInFlight: activeSession.isCompacting,
-          graceAlreadyUsed: compactionGraceUsed,
+        };
+        const timeoutAction = resolveRunTimeoutDuringCompaction({
+          ...compaction,
+          graceAlreadyUsed: armed.compactionGraceUsed,
         });
         if (timeoutAction === "extend") {
-          compactionGraceUsed = true;
           if (!input.isProbeSession) {
             log.warn(
               `embedded run timeout reached during compaction; extending deadline: ` +
                 `runId=${attempt.runId} sessionId=${attempt.sessionId} extraMs=${input.compactionTimeoutMs}`,
             );
           }
-          scheduleAbortTimer(input.compactionTimeoutMs, "compaction-grace");
+          scheduleAbortTimer(input.compactionTimeoutMs, true);
           return;
         }
 
+        clearTimers();
+        abortWarnTimer = setTimeout(() => {
+          if (activeSession.isStreaming && !input.isProbeSession) {
+            log.warn(
+              `embedded run abort still streaming: runId=${attempt.runId} sessionId=${attempt.sessionId}`,
+            );
+          }
+        }, 10_000);
         if (!input.isProbeSession) {
           log.warn(
-            reason === "compaction-grace"
+            armed.compactionGraceUsed
               ? `embedded run timeout after compaction grace: runId=${attempt.runId} sessionId=${attempt.sessionId} timeoutMs=${attempt.timeoutMs} compactionGraceMs=${input.compactionTimeoutMs}`
               : `embedded run timeout: runId=${attempt.runId} sessionId=${attempt.sessionId} timeoutMs=${attempt.timeoutMs}`,
           );
         }
-        if (
-          shouldFlagCompactionTimeout({
-            isTimeout: true,
-            isCompactionPendingOrRetrying: input.compactionState.isCompacting(),
-            isCompactionInFlight: activeSession.isCompacting,
-          })
-        ) {
+        if (shouldFlagCompactionTimeout({ isTimeout: true, ...compaction })) {
           input.markTimedOutDuringCompaction();
         }
         input.markTimedOutByRunBudget();
+        oneShotStop?.abort();
         input.abortRun(true);
-        if (!abortWarnTimer) {
-          abortWarnTimer = setTimeout(() => {
-            if (!activeSession.isStreaming) {
-              return;
-            }
-            if (!input.isProbeSession) {
-              log.warn(
-                `embedded run abort still streaming: runId=${attempt.runId} sessionId=${attempt.sessionId}`,
-              );
-            }
-          }, 10_000);
-        }
       },
       Math.max(1, delayMs),
     );
+    attempt.onAttemptDeadlineChanged?.({ kind: "bounded", deadlineAtMs: armed.deadlineAtMs });
+    deadlineChanged.publish();
   };
 
-  scheduleAbortTimer(attempt.timeoutMs, "initial");
-  attempt.onAttemptTimeoutArmed?.();
-
-  const onAbort = () => {
-    input.markExternalAbort();
-    const reason = attempt.abortSignal ? getAbortReason(attempt.abortSignal) : undefined;
-    const timeout = reason ? isSignalTimeoutReason(reason) : false;
-    if (
-      shouldFlagCompactionTimeout({
-        isTimeout: timeout,
-        isCompactionPendingOrRetrying: input.compactionState.isCompacting(),
-        isCompactionInFlight: activeSession.isCompacting,
-      })
-    ) {
-      input.markTimedOutDuringCompaction();
+  approvalWait.onChange = (pending) => {
+    if (pending && deadline.kind === "bounded") {
+      deadline = {
+        kind: "paused",
+        remainingMs: Math.max(1, deadline.monotonicDeadlineMs - monotonicNow()),
+        compactionGraceUsed: deadline.compactionGraceUsed,
+      };
+      clearTimeout(abortTimer);
+      attempt.onAttemptDeadlineChanged?.({ kind: "unlimited" });
+      deadlineChanged.publish();
+    } else if (!pending && deadline.kind === "paused") {
+      scheduleAbortTimer(deadline.remainingMs, deadline.compactionGraceUsed);
     }
-    input.abortRun(timeout, reason);
   };
-  if (attempt.abortSignal) {
-    if (attempt.abortSignal.aborted) {
-      onAbort();
-    } else {
-      attempt.abortSignal.addEventListener("abort", onAbort, { once: true });
-    }
+  if (attempt.timeoutMs >= MAX_TIMER_TIMEOUT_MS) {
+    attempt.onAttemptDeadlineChanged?.({ kind: "unlimited" });
+  } else {
+    scheduleAbortTimer(attempt.timeoutMs, false);
   }
-
-  return {
-    getRunAbortDeadlineAtMs: () => runAbortDeadlineAtMs,
-    clearTimers: () => {
-      if (abortTimer) {
-        clearTimeout(abortTimer);
-      }
-      if (abortWarnTimer) {
-        clearTimeout(abortWarnTimer);
-      }
-    },
-    removeAbortSignalListener: () => {
-      attempt.abortSignal?.removeEventListener("abort", onAbort);
-    },
-  };
+  if (!runAbortSignal.aborted) {
+    attempt.onAttemptTimeoutArmed?.();
+  }
+  return timeout;
 }

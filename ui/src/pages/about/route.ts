@@ -1,12 +1,5 @@
-import { definePage } from "@openclaw/uirouter";
-import { html } from "lit";
+import { defineSolidPage } from "../../app-route-types.tsx";
 
-export const page = definePage({
-  id: "about",
-  path: "/settings/about",
-  component: () =>
-    import("./about-page.ts").then(() => ({
-      header: true,
-      render: () => html`<openclaw-about-page></openclaw-about-page>`,
-    })),
-});
+export const page = defineSolidPage("about", () =>
+  import("./about-page.tsx").then((module) => module.AboutPage),
+);

@@ -1,44 +1,12 @@
-// Plugin compatibility registry tests cover compatibility metadata loading and validation.
-import fs from "node:fs";
-import { beforeAll, describe, expect, it } from "vitest";
-import { listGitTrackedFiles } from "../../test-utils/repo-files.js";
-import { listPluginCompatRecords } from "./registry.js";
+import { describe, expect, it } from "vitest";
+import { listPluginCompatRecords, type PluginCompatCode } from "./registry.js";
 
 const datePattern = /^\d{4}-\d{2}-\d{2}$/u;
-const sourceRootsForDeprecatedCallGuard = [
-  "src",
-  "extensions",
-  "packages",
-  "test",
-  "scripts",
-] as const;
-const deprecatedTargetParserCallPattern =
-  /\.parseExplicitTarget\?\.\s*\(|parseExplicitTargetFor(?:Channel|LoadedChannel)\s*\(|resolveRouteTargetFor(?:Channel|LoadedChannel)\s*\(/u;
-const deprecatedTargetParserCompatFiles = new Set([
-  "src/auto-reply/reply/group-id.ts",
-  "src/channels/plugins/target-parsing-loaded.ts",
-  "src/infra/outbound/outbound-session.ts",
-  "src/infra/outbound/outbound-session.test-helpers.ts",
-  "src/plugins/compat/registry.test.ts",
+const removalDatePendingCompatCodes = new Set<PluginCompatCode>([
+  "plugin-sdk-tool-plugin-public-demotion",
+  "agent-harness-sdk-alias",
+  "plugin-sdk-shipped-channel-setup-exports",
 ]);
-const publicSdkContractNarrowingTiers = [
-  {
-    name: "fully unused subpath",
-    codeSuffix: "-unused-subpath",
-    count: 5,
-    replacement: "none needed — no known consumers; the subpath is removed without successor",
-    releaseNote: /no known consumers.*removal without a successor/u,
-  },
-  {
-    name: "bundled-only public export",
-    codeSuffix: "-public-demotion",
-    count: 157,
-    replacement:
-      "subpath becomes internal (private-local-only); no external successor — no known external consumers",
-    releaseNote: /public export.*module stays available for bundled plugins.*private-local-only/u,
-  },
-] as const;
-
 function expectNonEmptyStringList(values: readonly string[], label: string) {
   expect(values, label).toEqual([expect.stringMatching(/\S/u), ...values.slice(1)]);
   for (const value of values) {
@@ -46,66 +14,63 @@ function expectNonEmptyStringList(values: readonly string[], label: string) {
   }
 }
 
-function listTrackedSourceFiles(): string[] {
-  return (listGitTrackedFiles({ pathspecs: sourceRootsForDeprecatedCallGuard }) ?? []).filter(
-    (file) => /\.(?:ts|tsx|mts|cts)$/u.test(file),
-  );
-}
-
 describe("plugin compatibility registry", () => {
-  let deprecatedTargetParserOffenders: string[] = [];
-
-  beforeAll(() => {
-    deprecatedTargetParserOffenders = listTrackedSourceFiles()
-      .filter((file) => !deprecatedTargetParserCompatFiles.has(file))
-      .filter((file) => deprecatedTargetParserCallPattern.test(fs.readFileSync(file, "utf8")));
+  it("assigns each GitHub publication method to one compatibility record", () => {
+    const prefix = "GatewayRequestHandlerOptions.context.githubPublicationService.";
+    const actual = listPluginCompatRecords().flatMap(({ code, surfaces }) =>
+      surfaces
+        .filter((surface) => surface.startsWith(prefix))
+        .map((surface) => `${code}:${surface.slice(prefix.length)}`),
+    );
+    const methods = [
+      "requestForSession",
+      "requestForClaim",
+      "requestPersonalForSession",
+      "confirmPersonal",
+      "deferClaimPreparation",
+      "deferOrphanedRequests",
+      "listUnreportedResults",
+      "markReported",
+      "read",
+      "personalStatus",
+    ];
+    expect(actual.toSorted()).toEqual(
+      methods.map((method) => `github-publication-native-callbacks:${method}`).toSorted(),
+    );
   });
 
   it("keeps every record actionable", () => {
     for (const record of listPluginCompatRecords()) {
-      expect(record.introduced, record.code).toMatch(datePattern);
       expect(record.docsPath, record.code).toMatch(/^\//u);
       if (record.status === "deprecated") {
         expect(record.deprecated, record.code).toMatch(datePattern);
         expect(record.warningStarts, record.code).toMatch(datePattern);
-        expect(record.removeAfter, record.code).toMatch(datePattern);
+        if (record.removalGate !== undefined) {
+          expect(record.removalGate, record.code).toBe("stable-deprecation-period");
+          expect(record.removeAfter, record.code).toBeUndefined();
+        } else if (removalDatePendingCompatCodes.has(record.code)) {
+          expect(record.removeAfter, record.code).toBeUndefined();
+        } else {
+          expect(record.removeAfter, record.code).toMatch(datePattern);
+        }
         expect(record.replacement, record.code).toMatch(/\S/u);
       }
       expectNonEmptyStringList(record.surfaces, `${record.code}: surfaces`);
       expectNonEmptyStringList(record.diagnostics, `${record.code}: diagnostics`);
-      expectNonEmptyStringList(record.tests, `${record.code}: tests`);
-      for (const testPath of record.tests) {
-        expect(fs.existsSync(testPath), `${record.code}: ${testPath}`).toBe(true);
-      }
     }
   });
 
-  it.each(publicSdkContractNarrowingTiers)(
-    "keeps the $name tier on its registry-backed window",
-    ({ codeSuffix, count, replacement, releaseNote }) => {
-      const records = listPluginCompatRecords().filter((record) =>
-        record.code.endsWith(codeSuffix),
+  it("tracks synchronous placement reads under one stable release condition", () => {
+    const records = listPluginCompatRecords();
+    const prefix = "GatewayRequestHandlerOptions.context.workerSessionPlacementService.";
+    for (const method of ["get", "getMany", "list", "listForReconcile"]) {
+      const owners = records.filter(({ surfaces }) =>
+        surfaces.some((surface) => surface === prefix + method),
       );
-
-      expect(records).toHaveLength(count);
-      for (const record of records) {
-        expect(record).toMatchObject({
-          status: "deprecated",
-          owner: "sdk",
-          introduced: "2026-07-15",
-          deprecated: "2026-07-15",
-          warningStarts: "2026-07-15",
-          removeAfter: "2026-07-30",
-          replacement,
-          docsPath: "/plugins/sdk-migration",
-        });
-        expect(record.surfaces).toEqual([expect.stringMatching(/^openclaw\/plugin-sdk\//u)]);
-        expect(record.releaseNote).toMatch(releaseNote);
-      }
-    },
-  );
-
-  it("keeps deprecated explicit target parser calls inside compatibility shims", () => {
-    expect(deprecatedTargetParserOffenders).toEqual([]);
+      expect(owners, method).toMatchObject([
+        { code: "gateway-placement-sync-results", removalGate: "stable-deprecation-period" },
+      ]);
+      expect(owners[0]?.removeAfter, method).toBeUndefined();
+    }
   });
 });

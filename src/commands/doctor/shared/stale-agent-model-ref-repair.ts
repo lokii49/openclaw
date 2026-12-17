@@ -1,36 +1,46 @@
-// Doctor-only repair for agent model refs whose provider is no longer available.
 import fs from "node:fs";
 import path from "node:path";
+import { asOptionalRecord, isRecord } from "@openclaw/normalization-core/record-coerce";
 import {
+  listAgentEntries,
   resolveAgentDir,
   resolveAgentWorkspaceDir,
-  resolveDefaultAgentId,
+  tryResolveDefaultAgentId,
 } from "../../../agents/agent-scope.js";
-import { DEFAULT_MODEL, DEFAULT_PROVIDER } from "../../../agents/defaults.js";
+import { isCliRuntimeModelBackendForProvider } from "../../../agents/cli-backends.js";
+import { DEFAULT_PROVIDER } from "../../../agents/defaults.js";
+import { resolveAgentHarnessOwnerPluginIds } from "../../../agents/harness/runtime-plugin-load-plan.js";
+import { parseModelCatalogJson } from "../../../agents/model-catalog-json.js";
+import { splitTrailingAuthProfile } from "../../../agents/model-ref-profile.js";
+import { resolveModelRuntimePolicy } from "../../../agents/model-runtime-policy.js";
+import { isCliProvider } from "../../../agents/model-selection-cli.js";
 import { normalizeProviderId } from "../../../agents/model-selection.js";
-import type { AgentModelConfig } from "../../../config/types.agents-shared.js";
+import type { OpenClawConfigWithLegacyRoster } from "../../../config/legacy.roster.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+import { hasIncompletePluginDiscovery } from "../../../plugins/discovery-availability.js";
 import { resolvePluginMetadataSnapshot } from "../../../plugins/plugin-metadata-snapshot.js";
+import type { PluginMetadataSnapshot } from "../../../plugins/plugin-metadata-snapshot.types.js";
+import { resolveProviderInstallCatalogEntries } from "../../../plugins/provider-install-catalog.js";
+import { listMutableCodexRouteAgentEntries } from "./codex-route-agent-entries.js";
+import { collectConfiguredProviderSelectionIds } from "./configured-provider-selection-ids.js";
+import { prepareModelReplacementConfig } from "./model-replacement-config.js";
+import {
+  createRetiredModelRefRepairResolver,
+  repairRetiredConfigModelRefs,
+} from "./retired-model-ref-repair.js";
 
 type StaleAgentModelRefRepair = {
-  config: OpenClawConfig;
+  config: OpenClawConfigWithLegacyRoster;
   changes: string[];
   warnings: string[];
+  retiredModelRefConfig?: Record<string, unknown>;
 };
 
 type RepairOptions = {
   env?: NodeJS.ProcessEnv;
-  /** Test seam for the provider ids supplied by bundled or installed plugins. */
-  pluginProviderIds?: ReadonlySet<string>;
-  /** Test seam for provider ids already present in each agent's models.json. */
-  persistedProviderIdsByAgentId?: ReadonlyMap<string, ReadonlySet<string>>;
+  pluginMetadataSnapshot?: PluginMetadataSnapshot;
+  modelReplacements?: readonly import("./model-replacement.js").DoctorModelReplacement[];
 };
-
-const DEFAULT_MODEL_REF = `${DEFAULT_PROVIDER}/${DEFAULT_MODEL}`;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function providerFromModelRef(ref: string): string | undefined {
   const trimmed = ref.trim();
@@ -38,69 +48,61 @@ function providerFromModelRef(ref: string): string | undefined {
   if (slash <= 0 || slash === trimmed.length - 1) {
     return undefined;
   }
-  const provider = normalizeProviderId(trimmed.slice(0, slash));
-  return provider || undefined;
+  return normalizeProviderId(trimmed.slice(0, slash)) || undefined;
 }
 
 function collectPluginProviderIds(
   cfg: OpenClawConfig,
   options: RepairOptions,
-): { providerIds?: Set<string>; warnings: string[] } {
-  if (options.pluginProviderIds) {
-    return {
-      providerIds: new Set([...options.pluginProviderIds].map(normalizeProviderId).filter(Boolean)),
-      warnings: [],
-    };
-  }
-
-  const workspaceDir = resolveAgentWorkspaceDir(cfg, resolveDefaultAgentId(cfg));
-  const snapshot = resolvePluginMetadataSnapshot({
-    config: cfg,
-    workspaceDir: workspaceDir ?? undefined,
-    env: options.env ?? process.env,
-    allowWorkspaceScopedCurrent: true,
-  });
-  if (snapshot.diagnostics.some((diagnostic) => diagnostic.level === "error")) {
+): { providerIds?: Set<string>; snapshot?: PluginMetadataSnapshot; warnings: string[] } {
+  const defaultAgentId = tryResolveDefaultAgentId(cfg);
+  const workspaceDir = defaultAgentId ? resolveAgentWorkspaceDir(cfg, defaultAgentId) : undefined;
+  const snapshot =
+    options.pluginMetadataSnapshot ??
+    resolvePluginMetadataSnapshot({
+      config: cfg,
+      workspaceDir: workspaceDir ?? undefined,
+      env: options.env ?? process.env,
+      allowWorkspaceScopedCurrent: true,
+    });
+  if (hasIncompletePluginDiscovery(snapshot.diagnostics)) {
     return {
       warnings: [
-        "Skipped stale agent model reference repair because plugin discovery reported errors.",
+        "Skipped stale agent model reference repair because plugin discovery is incomplete; uninspected configuration is preserved.",
       ],
     };
   }
 
-  const providerIds = new Set<string>();
-  for (const owners of [
-    snapshot.owners.providers,
-    snapshot.owners.modelCatalogProviders,
-    snapshot.owners.setupProviders,
-    snapshot.owners.cliBackends,
-  ]) {
-    for (const providerId of owners.keys()) {
-      const normalized = normalizeProviderId(providerId);
-      if (normalized) {
-        providerIds.add(normalized);
-      }
+  const providerIds = new Set(
+    [
+      snapshot.owners.providers,
+      snapshot.owners.modelCatalogProviders,
+      snapshot.owners.setupProviders,
+      snapshot.owners.cliBackends,
+    ].flatMap((owners) => [...owners.keys()].map(normalizeProviderId).filter(Boolean)),
+  );
+  const selectedProviderIds = collectConfiguredProviderSelectionIds(cfg);
+  for (const entry of resolveProviderInstallCatalogEntries({
+    config: cfg,
+    env: options.env ?? process.env,
+    includeUntrustedWorkspacePlugins: false,
+  })) {
+    const entryProviderIds = [entry.providerId, ...(entry.providerAliases ?? [])];
+    if (!entryProviderIds.some((providerId) => selectedProviderIds.has(providerId.toLowerCase()))) {
+      continue;
+    }
+    for (const providerId of entryProviderIds.map(normalizeProviderId).filter(Boolean)) {
+      providerIds.add(providerId);
     }
   }
-  return { providerIds, warnings: [] };
+  return { providerIds, snapshot, warnings: [] };
 }
 
 function collectPersistedProviderIds(params: {
   cfg: OpenClawConfig;
   agentId: string;
   env: NodeJS.ProcessEnv;
-  injected?: ReadonlyMap<string, ReadonlySet<string>>;
 }): { providerIds?: Set<string>; warning?: string } {
-  const injected = params.injected?.get(params.agentId);
-  if (injected) {
-    return {
-      providerIds: new Set([...injected].map(normalizeProviderId).filter(Boolean)),
-    };
-  }
-  if (params.injected) {
-    return { providerIds: new Set() };
-  }
-
   const modelsPath = path.join(
     resolveAgentDir(params.cfg, params.agentId, params.env),
     "models.json",
@@ -117,16 +119,12 @@ function collectPersistedProviderIds(params: {
     };
   }
   try {
-    const parsed = JSON.parse(raw) as { providers?: unknown };
-    if (
-      !parsed.providers ||
-      typeof parsed.providers !== "object" ||
-      Array.isArray(parsed.providers)
-    ) {
+    const providers = asOptionalRecord(parseModelCatalogJson(raw))?.providers;
+    if (!isRecord(providers)) {
       return { providerIds: new Set() };
     }
     return {
-      providerIds: new Set(Object.keys(parsed.providers).map(normalizeProviderId).filter(Boolean)),
+      providerIds: new Set(Object.keys(providers).map(normalizeProviderId).filter(Boolean)),
     };
   } catch {
     return {
@@ -175,33 +173,6 @@ function repairModelMap(params: {
   }
 }
 
-function filterFallbacks(params: {
-  model: Exclude<AgentModelConfig, string>;
-  path: string;
-  isStale: (ref: string) => string | undefined;
-  changes: string[];
-}): void {
-  if (!Array.isArray(params.model.fallbacks)) {
-    return;
-  }
-  params.model.fallbacks = params.model.fallbacks.filter((ref) => {
-    if (typeof ref !== "string") {
-      return true;
-    }
-    const provider = params.isStale(ref);
-    if (!provider) {
-      return true;
-    }
-    params.changes.push(
-      `Removed stale ${params.path} fallback "${ref}" (provider "${provider}" is unavailable).`,
-    );
-    return false;
-  });
-  if (params.model.fallbacks.length === 0) {
-    delete params.model.fallbacks;
-  }
-}
-
 function firstExplicitModelRef(cfg: OpenClawConfig): string | undefined {
   if (!isRecord(cfg.models?.providers)) {
     return undefined;
@@ -222,233 +193,255 @@ function firstExplicitModelRef(cfg: OpenClawConfig): string | undefined {
 }
 
 function modelPrimaryRef(model: unknown): string | undefined {
-  if (typeof model === "string") {
-    return model;
-  }
-  return isRecord(model) && typeof model.primary === "string" ? model.primary : undefined;
+  const primary = typeof model === "string" ? model : asOptionalRecord(model)?.primary;
+  return typeof primary === "string" ? primary : undefined;
 }
 
 export function repairStaleAgentModelRefs(
-  cfg: OpenClawConfig,
+  cfg: unknown,
   options: RepairOptions = {},
 ): StaleAgentModelRefRepair {
-  const replaceMode = cfg.models?.mode === "replace";
+  if (!isRecord(cfg)) {
+    throw new TypeError("Stale agent model repair requires a config object");
+  }
+  const configuredModels = asOptionalRecord(cfg.models);
+  const replaceMode = configuredModels?.mode === "replace";
   const pluginProviders = replaceMode
-    ? { providerIds: new Set<string>(), warnings: [] }
+    ? { providerIds: new Set<string>(), snapshot: options.pluginMetadataSnapshot, warnings: [] }
     : collectPluginProviderIds(cfg, options);
   if (!pluginProviders.providerIds) {
     return { config: cfg, changes: [], warnings: pluginProviders.warnings };
   }
 
-  // Bundled core providers declare provider ownership in their plugin manifests,
-  // so the metadata snapshot is the canonical inventory for both core and plugins.
   const baseAvailableProviders = pluginProviders.providerIds;
   if (!replaceMode) {
     baseAvailableProviders.add(normalizeProviderId(DEFAULT_PROVIDER));
   }
-  for (const providerId of Object.keys(cfg.models?.providers ?? {})) {
-    const normalized = normalizeProviderId(providerId);
-    if (normalized) {
-      baseAvailableProviders.add(normalized);
-    }
+  for (const providerId of Object.keys(asOptionalRecord(configuredModels?.providers) ?? {})
+    .map(normalizeProviderId)
+    .filter(Boolean)) {
+    baseAvailableProviders.add(providerId);
   }
-  for (const backendId of Object.keys(
-    isRecord(cfg.agents?.defaults?.cliBackends) ? cfg.agents.defaults.cliBackends : {},
-  )) {
-    const normalized = normalizeProviderId(backendId);
-    if (normalized) {
-      baseAvailableProviders.add(normalized);
-    }
-  }
-
   const config = structuredClone(cfg);
   const changes: string[] = [];
   const warnings = [...pluginProviders.warnings];
   const env = options.env ?? process.env;
-  const persistedForAgent = (agentId: string): Set<string> | undefined => {
-    const persisted = collectPersistedProviderIds({
-      cfg,
-      agentId,
-      env,
-      injected: options.persistedProviderIdsByAgentId,
-    });
-    if (!persisted.providerIds) {
-      if (persisted.warning) {
-        warnings.push(persisted.warning);
-      }
-      return undefined;
-    }
-    return persisted.providerIds;
-  };
-  const availabilityForAgent = (agentId: string): Set<string> | undefined => {
+  const availabilityForAgents = (
+    agentIds: string[],
+    aggregation: "union" | "intersection",
+  ): Set<string> | undefined => {
     const available = new Set(baseAvailableProviders);
     if (replaceMode) {
       return available;
     }
-    const persisted = persistedForAgent(agentId);
-    if (!persisted) {
-      return undefined;
+    if (agentIds.length === 0) {
+      const defaultAgentId = tryResolveDefaultAgentId(cfg);
+      if (defaultAgentId) {
+        agentIds.push(defaultAgentId);
+      }
     }
-    for (const providerId of persisted) {
+    let combined: Set<string> | undefined;
+    for (const agentId of agentIds) {
+      const { providerIds, warning } = collectPersistedProviderIds({
+        cfg,
+        agentId,
+        env,
+      });
+      if (!providerIds) {
+        if (warning) {
+          warnings.push(warning);
+        }
+        return undefined;
+      }
+      combined =
+        combined && aggregation === "intersection"
+          ? new Set([...combined].filter((providerId) => providerIds.has(providerId)))
+          : new Set([...(combined ?? []), ...providerIds]);
+    }
+    for (const providerId of combined ?? []) {
       available.add(providerId);
     }
     return available;
   };
-  const availabilityForDefaults = (): Set<string> | undefined => {
-    const available = new Set(baseAvailableProviders);
+  const availabilityForAgent = (agentId: string) => availabilityForAgents([agentId], "union");
+  const availabilityForDefaults = (
+    aggregation: "union" | "intersection",
+    select: (agent: ReturnType<typeof listAgentEntries>[number]) => string | undefined,
+  ): Set<string> | undefined => {
     if (replaceMode) {
-      return available;
+      return new Set(baseAvailableProviders);
     }
-    const inheritingAgentIds: string[] = [];
-    for (const agent of Array.isArray(cfg.agents?.list) ? cfg.agents.list : []) {
-      if (!isRecord(agent) || typeof agent.id !== "string") {
-        continue;
-      }
-      const explicitPrimary = modelPrimaryRef(agent.model);
-      if (!explicitPrimary) {
-        inheritingAgentIds.push(agent.id);
-        continue;
-      }
-      const agentAvailability = availabilityForAgent(agent.id);
-      const provider = providerFromModelRef(explicitPrimary);
-      if (agentAvailability && provider && !agentAvailability.has(provider)) {
-        // This stale override will be removed or replaced later in the same repair.
-        inheritingAgentIds.push(agent.id);
-      }
-    }
-    if (inheritingAgentIds.length === 0) {
-      inheritingAgentIds.push(resolveDefaultAgentId(cfg));
-    }
-    let commonPersisted: Set<string> | undefined;
-    for (const agentId of inheritingAgentIds) {
-      const persisted = persistedForAgent(agentId);
-      if (!persisted) {
-        return undefined;
-      }
-      commonPersisted = commonPersisted
-        ? new Set([...commonPersisted].filter((providerId) => persisted.has(providerId)))
-        : new Set(persisted);
-    }
-    for (const providerId of commonPersisted ?? []) {
-      available.add(providerId);
-    }
-    return available;
+    return availabilityForAgents(
+      listAgentEntries(cfg)
+        .map(select)
+        .filter((agentId): agentId is string => agentId !== undefined),
+      aggregation,
+    );
   };
-  const availabilityForDefaultModelMap = (): Set<string> | undefined => {
-    const available = new Set(baseAvailableProviders);
-    if (replaceMode) {
-      return available;
-    }
-    const inheritingAgentIds = (Array.isArray(cfg.agents?.list) ? cfg.agents.list : [])
-      .filter((agent) => isRecord(agent) && typeof agent.id === "string" && !isRecord(agent.models))
-      .map((agent) => agent.id as string);
-    if (inheritingAgentIds.length === 0) {
-      inheritingAgentIds.push(resolveDefaultAgentId(cfg));
-    }
-    for (const agentId of inheritingAgentIds) {
-      const persisted = persistedForAgent(agentId);
-      if (!persisted) {
-        return undefined;
-      }
-      for (const providerId of persisted) {
-        available.add(providerId);
-      }
-    }
-    return available;
+  const defaultRuntimeConfig: OpenClawConfig = {
+    ...cfg,
+    agents: { defaults: asOptionalRecord(asOptionalRecord(cfg.agents)?.defaults) },
   };
-  const makeStaleChecker = (available: ReadonlySet<string>) => (ref: string) => {
+  const harnessAgentId = tryResolveDefaultAgentId(cfg);
+  const isPluginHarnessRuntime = (runtime: string, provider: string) =>
+    provider === runtime &&
+    resolveAgentHarnessOwnerPluginIds({
+      runtime,
+      provider,
+      config: cfg,
+      workspaceDir: harnessAgentId && resolveAgentWorkspaceDir(cfg, harnessAgentId),
+      metadataSnapshot: pluginProviders.snapshot,
+    }).length > 0;
+  const makeStaleChecker = (available: ReadonlySet<string>, agentId?: string) => (ref: string) => {
     const provider = providerFromModelRef(ref);
-    return provider && !available.has(provider) ? provider : undefined;
+    if (!provider || available.has(provider)) {
+      return undefined;
+    }
+    const runtime = resolveModelRuntimePolicy({
+      config: agentId === undefined ? defaultRuntimeConfig : cfg,
+      provider,
+      modelId: splitTrailingAuthProfile(ref).model,
+      agentId,
+    }).policy?.id;
+    return runtime &&
+      ((isCliProvider(runtime, cfg, options.pluginMetadataSnapshot) &&
+        isCliRuntimeModelBackendForProvider({ provider, runtime, config: cfg })) ||
+        isPluginHarnessRuntime(runtime, provider))
+      ? undefined
+      : provider;
   };
 
-  const defaults = config.agents?.defaults;
-  const defaultAvailability = availabilityForDefaults();
+  const defaults = asOptionalRecord(asOptionalRecord(config.agents)?.defaults);
+  const defaultAvailability = availabilityForDefaults("intersection", (agent) => {
+    if (typeof agent.id !== "string") {
+      return undefined;
+    }
+    const explicitPrimary = modelPrimaryRef(agent.model);
+    if (!explicitPrimary) {
+      return agent.id;
+    }
+    const agentAvailability = availabilityForAgent(agent.id);
+    return agentAvailability && makeStaleChecker(agentAvailability, agent.id)(explicitPrimary)
+      ? agent.id
+      : undefined;
+  });
   const configuredDefaultPrimary = modelPrimaryRef(defaults?.model);
   let repairedDefaultPrimary =
-    configuredDefaultPrimary ?? (replaceMode ? firstExplicitModelRef(cfg) : DEFAULT_MODEL_REF);
-  let defaultPrimaryChanged = false;
-  if (defaults && defaultAvailability) {
-    const isStale = makeStaleChecker(defaultAvailability);
-    const configuredReplacement = replaceMode ? firstExplicitModelRef(cfg) : DEFAULT_MODEL_REF;
-    if (defaults.model) {
-      if (typeof defaults.model === "string") {
-        const provider = isStale(defaults.model);
-        if (provider) {
-          const staleRef = defaults.model;
-          if (configuredReplacement) {
-            defaults.model = configuredReplacement;
-            defaultPrimaryChanged = true;
-            changes.push(
-              `Replaced stale agents.defaults.model "${staleRef}" with default "${configuredReplacement}" (provider "${provider}" is unavailable).`,
-            );
-          } else {
-            delete defaults.model;
-            defaultPrimaryChanged = true;
-            changes.push(
-              `Removed stale agents.defaults.model "${staleRef}" because provider "${provider}" is unavailable and no replacement model is configured.`,
-            );
-          }
-        }
-      } else if (isRecord(defaults.model)) {
-        const provider =
-          typeof defaults.model.primary === "string" ? isStale(defaults.model.primary) : undefined;
-        let replacement: string | undefined;
-        if (provider && typeof defaults.model.primary === "string") {
-          const staleRef = defaults.model.primary;
-          replacement = replaceMode
-            ? ((Array.isArray(defaults.model.fallbacks)
-                ? defaults.model.fallbacks.find(
-                    (fallback) => typeof fallback === "string" && !isStale(fallback),
-                  )
-                : undefined) ?? configuredReplacement)
-            : configuredReplacement;
-          if (replacement) {
-            defaults.model.primary = replacement;
-            defaultPrimaryChanged = true;
-            changes.push(
-              `Replaced stale agents.defaults.model primary "${staleRef}" with default "${replacement}" (provider "${provider}" is unavailable).`,
-            );
-          } else {
-            delete defaults.model.primary;
-            defaultPrimaryChanged = true;
-            changes.push(
-              `Removed stale agents.defaults.model primary "${staleRef}" because provider "${provider}" is unavailable and no replacement model is configured.`,
-            );
-          }
-        }
-        filterFallbacks({
-          model: defaults.model,
-          path: "agents.defaults.model",
-          isStale,
-          changes,
-        });
-        if (
-          replacement &&
-          Array.isArray(defaults.model.fallbacks) &&
-          defaults.model.fallbacks.includes(replacement)
-        ) {
-          defaults.model.fallbacks = defaults.model.fallbacks.filter(
-            (fallback) => fallback !== replacement,
-          );
+    configuredDefaultPrimary ?? (replaceMode ? firstExplicitModelRef(cfg) : undefined);
+  const repairModel = (
+    owner: Record<string, unknown>,
+    modelPath: string,
+    isStale: (ref: string) => string | undefined,
+    agentId?: string,
+  ): boolean => {
+    const isDefault = agentId === undefined;
+    const model = owner.model;
+    const selector = asOptionalRecord(model);
+    const primary = modelPrimaryRef(model);
+    const provider = primary === undefined ? undefined : isStale(primary);
+    let replacement: string | undefined;
+    let changed = false;
+    if (provider && primary !== undefined) {
+      const primaryPath = `${modelPath}${selector ? " primary" : ""}`;
+      const container = selector ?? owner;
+      const key = selector ? "primary" : "model";
+      const availableDefault =
+        repairedDefaultPrimary && !isStale(repairedDefaultPrimary)
+          ? repairedDefaultPrimary
+          : undefined;
+      if (
+        !isDefault &&
+        defaultAvailability &&
+        availableDefault &&
+        (!replaceMode || modelPrimaryRef(defaults?.model))
+      ) {
+        delete container[key];
+        replacement = selector ? repairedDefaultPrimary : undefined;
+        changed = true;
+        changes.push(
+          `Removed stale ${primaryPath} "${primary}" so agent "${agentId}" inherits the default model (provider "${provider}" is unavailable).`,
+        );
+      } else {
+        const configuredReplacement = isDefault
+          ? replaceMode
+            ? firstExplicitModelRef(cfg)
+            : undefined
+          : availableDefault;
+        const fallbacks: unknown[] = Array.isArray(selector?.fallbacks) ? selector.fallbacks : [];
+        replacement =
+          fallbacks.find(
+            (fallback): fallback is string => typeof fallback === "string" && !isStale(fallback),
+          ) ?? configuredReplacement;
+        if (replacement) {
+          container[key] = replacement;
+          changed = true;
           changes.push(
-            `Removed duplicate agents.defaults.model fallback "${replacement}" after selecting it as the default primary.`,
+            `Replaced stale ${primaryPath} "${primary}" with ${isDefault ? "default " : ""}"${replacement}" (provider "${provider}" is unavailable).`,
           );
-          if (defaults.model.fallbacks.length === 0) {
-            delete defaults.model.fallbacks;
-          }
-        }
-        if (!defaults.model.primary && !defaults.model.fallbacks) {
-          delete defaults.model;
+        } else if (isDefault && replaceMode) {
+          delete container[key];
+          changed = true;
+          changes.push(
+            `Removed stale ${primaryPath} "${primary}" because provider "${provider}" is unavailable and no replacement model is configured.`,
+          );
+        } else {
+          warnings.push(
+            `Skipped stale ${primaryPath} repair because no available inherited or replacement model is configured.`,
+          );
         }
       }
     }
+    if (selector) {
+      if (Array.isArray(selector.fallbacks)) {
+        const fallbacks: unknown[] = selector.fallbacks;
+        const filtered = fallbacks.filter((ref) => {
+          if (typeof ref !== "string") {
+            return true;
+          }
+          const fallbackProvider = isStale(ref);
+          if (!fallbackProvider) {
+            return true;
+          }
+          changes.push(
+            `Removed stale ${modelPath} fallback "${ref}" (provider "${fallbackProvider}" is unavailable).`,
+          );
+          return false;
+        });
+        selector.fallbacks = filtered;
+        if (replacement && filtered.includes(replacement)) {
+          const remaining = filtered.filter((ref) => ref !== replacement);
+          selector.fallbacks = remaining;
+          changes.push(
+            `Removed duplicate ${modelPath} fallback "${replacement}" after selecting it as the ${isDefault ? "default primary" : "primary"}.`,
+          );
+          if (remaining.length === 0) {
+            delete selector.fallbacks;
+          }
+        }
+      }
+      if (!selector.primary && !selector.fallbacks) {
+        delete owner.model;
+      }
+    }
+    return changed;
+  };
+  let defaultPrimaryChanged = false;
+  if (defaults && defaultAvailability) {
+    defaultPrimaryChanged = repairModel(
+      defaults,
+      "agents.defaults.model",
+      makeStaleChecker(defaultAvailability),
+    );
     repairedDefaultPrimary =
-      modelPrimaryRef(defaults.model) ??
-      (replaceMode ? firstExplicitModelRef(cfg) : DEFAULT_MODEL_REF);
-    const modelMapAvailability = availabilityForDefaultModelMap();
+      modelPrimaryRef(defaults.model) ?? (replaceMode ? firstExplicitModelRef(cfg) : undefined);
+    const modelMapAvailability = availabilityForDefaults("union", (agent) =>
+      isRecord(agent) && typeof agent.id === "string" && !isRecord(agent.models)
+        ? agent.id
+        : undefined,
+    );
     if (modelMapAvailability) {
       repairModelMap({
-        models: defaults.models,
+        models: asOptionalRecord(defaults.models),
         path: "agents.defaults.models",
         isStale: makeStaleChecker(modelMapAvailability),
         replacementRef: repairedDefaultPrimary,
@@ -459,108 +452,18 @@ export function repairStaleAgentModelRefs(
     }
   }
 
-  for (const [index, agent] of (Array.isArray(config.agents?.list)
-    ? config.agents.list
-    : []
-  ).entries()) {
-    if (!isRecord(agent) || typeof agent.id !== "string") {
-      continue;
-    }
-    const available = availabilityForAgent(agent.id);
+  for (const entry of listMutableCodexRouteAgentEntries(config)) {
+    const agent = entry.agent;
+    const available = availabilityForAgent(entry.agentId);
     if (!available) {
       continue;
     }
-    const isStale = makeStaleChecker(available);
-    const modelPath = `agents.list[${index}].model`;
-    const inheritedDefaultAvailable = Boolean(
-      defaultAvailability &&
-      repairedDefaultPrimary &&
-      (!replaceMode || modelPrimaryRef(defaults?.model)) &&
-      !isStale(repairedDefaultPrimary),
-    );
-    const canInheritDefault = inheritedDefaultAvailable;
-    let agentPrimaryChanged = false;
-    if (typeof agent.model === "string") {
-      const provider = isStale(agent.model);
-      if (provider) {
-        const staleRef = agent.model;
-        if (canInheritDefault) {
-          delete agent.model;
-          agentPrimaryChanged = true;
-          changes.push(
-            `Removed stale ${modelPath} "${staleRef}" so agent "${agent.id}" inherits the default model (provider "${provider}" is unavailable).`,
-          );
-        } else if (repairedDefaultPrimary && !isStale(repairedDefaultPrimary)) {
-          agent.model = repairedDefaultPrimary;
-          agentPrimaryChanged = true;
-          changes.push(
-            `Replaced stale ${modelPath} "${staleRef}" with "${repairedDefaultPrimary}" (provider "${provider}" is unavailable).`,
-          );
-        } else {
-          warnings.push(
-            `Skipped stale ${modelPath} repair because no available inherited or replacement model is configured.`,
-          );
-        }
-      }
-    } else if (isRecord(agent.model)) {
-      const provider =
-        typeof agent.model.primary === "string" ? isStale(agent.model.primary) : undefined;
-      let agentReplacement: string | undefined;
-      if (provider && typeof agent.model.primary === "string") {
-        const staleRef = agent.model.primary;
-        if (canInheritDefault) {
-          delete agent.model.primary;
-          agentPrimaryChanged = true;
-          agentReplacement = repairedDefaultPrimary;
-          changes.push(
-            `Removed stale ${modelPath} primary "${staleRef}" so agent "${agent.id}" inherits the default model (provider "${provider}" is unavailable).`,
-          );
-        } else if (
-          (agentReplacement =
-            (Array.isArray(agent.model.fallbacks)
-              ? agent.model.fallbacks.find(
-                  (fallback) => typeof fallback === "string" && !isStale(fallback),
-                )
-              : undefined) ??
-            (repairedDefaultPrimary && !isStale(repairedDefaultPrimary)
-              ? repairedDefaultPrimary
-              : undefined))
-        ) {
-          agent.model.primary = agentReplacement;
-          agentPrimaryChanged = true;
-          changes.push(
-            `Replaced stale ${modelPath} primary "${staleRef}" with "${agentReplacement}" (provider "${provider}" is unavailable).`,
-          );
-        } else {
-          warnings.push(
-            `Skipped stale ${modelPath} primary repair because no available inherited or replacement model is configured.`,
-          );
-        }
-      }
-      filterFallbacks({ model: agent.model, path: modelPath, isStale, changes });
-      if (
-        agentReplacement &&
-        Array.isArray(agent.model.fallbacks) &&
-        agent.model.fallbacks.includes(agentReplacement)
-      ) {
-        agent.model.fallbacks = agent.model.fallbacks.filter(
-          (fallback) => fallback !== agentReplacement,
-        );
-        changes.push(
-          `Removed duplicate ${modelPath} fallback "${agentReplacement}" after selecting it as the primary.`,
-        );
-        if (agent.model.fallbacks.length === 0) {
-          delete agent.model.fallbacks;
-        }
-      }
-      if (!agent.model.primary && !agent.model.fallbacks) {
-        delete agent.model;
-      }
-    }
+    const isStale = makeStaleChecker(available, entry.agentId);
+    const agentPrimaryChanged = repairModel(agent, `${entry.path}.model`, isStale, entry.agentId);
     const effectiveAgentPrimary = modelPrimaryRef(agent.model) ?? repairedDefaultPrimary;
     repairModelMap({
-      models: agent.models,
-      path: `agents.list[${index}].models`,
+      models: isRecord(agent.models) ? agent.models : undefined,
+      path: `${entry.path}.models`,
       isStale,
       replacementRef:
         effectiveAgentPrimary && !isStale(effectiveAgentPrimary)
@@ -573,5 +476,27 @@ export function repairStaleAgentModelRefs(
     });
   }
 
-  return { config: changes.length > 0 ? config : cfg, changes, warnings };
+  const prepared = prepareModelReplacementConfig(config, options.modelReplacements ?? []);
+  changes.push(...prepared.changes);
+  const retired = repairRetiredConfigModelRefs(
+    prepared.config,
+    createRetiredModelRefRepairResolver({
+      modelReplacements: options.modelReplacements,
+      cfg: prepared.config,
+      retiredModelRefConfig: config,
+      env,
+      metadataSnapshot: options.pluginMetadataSnapshot,
+      warnings,
+    }),
+    warnings,
+  );
+  changes.push(...retired.changes);
+  return {
+    config: changes.length > 0 ? retired.config : cfg,
+    changes,
+    warnings,
+    ...(retired.changes.length > 0 || prepared.changes.length > 0
+      ? { retiredModelRefConfig: { agents: config.agents, models: config.models } }
+      : {}),
+  };
 }

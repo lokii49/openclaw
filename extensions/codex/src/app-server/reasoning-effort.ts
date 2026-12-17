@@ -1,118 +1,77 @@
-import type { EmbeddedRunAttemptParams } from "openclaw/plugin-sdk/agent-harness-runtime";
+import { selectSupportedReasoningEffort } from "openclaw/plugin-sdk/agent-harness-attempt-runtime";
+import type { CodexRunAttemptParams } from "./attempt-params.js";
 
-const CODEX_REASONING_EFFORTS = [
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-  "ultra",
-] as const;
-export type CodexReasoningEffort = (typeof CODEX_REASONING_EFFORTS)[number];
+const CODEX_REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+type CodexReasoningEffort =
+  | (typeof CODEX_REASONING_EFFORTS)[number]
+  | "none"
+  | "ultra"
+  | "persistent";
 
-const GPT_56_MAX_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
-const GPT_56_ULTRA_REASONING_EFFORTS = [...GPT_56_MAX_REASONING_EFFORTS, "ultra"] as const;
-const GPT_5_PRO_REASONING_EFFORTS = ["medium", "high", "xhigh"] as const;
-const GPT_56_ULTRA_MODEL_IDS = new Set(["gpt-5.6-sol", "gpt-5.6-terra"]);
-const GPT_56_MAX_MODEL_IDS = new Set([...GPT_56_ULTRA_MODEL_IDS, "gpt-5.6-luna"]);
-const MODERN_CODEX_MODEL_IDS = new Set([
-  ...GPT_56_MAX_MODEL_IDS,
-  "gpt-5.5",
-  "gpt-5.5-pro",
-  "gpt-5.4",
-  "gpt-5.4-pro",
-  "gpt-5.4-mini",
-  "gpt-5.3-codex-spark",
-]);
+const LEGACY_PRO_REASONING_EFFORTS = ["medium", "high", "xhigh"] as const;
+const LEGACY_PRO_MODEL_ID_RE = /^gpt-5\.[45]-pro$/u;
+const MODERN_GPT_5_MODEL_ID_RE = /^gpt-5\.(?:[3-9]|[1-9]\d)(?:$|-)/u;
 
-function normalizeCodexReasoningEfforts(
-  efforts: readonly string[] | null | undefined,
-): CodexReasoningEffort[] {
-  if (!efforts) {
-    return [];
-  }
-  const supported = new Set(efforts.map((effort) => effort.trim().toLowerCase()));
-  return CODEX_REASONING_EFFORTS.filter((effort) => supported.has(effort));
+export function readCodexSupportedReasoningEfforts(
+  compat: CodexRunAttemptParams["model"]["compat"],
+): string[] | undefined {
+  return compat && "supportedReasoningEfforts" in compat
+    ? compat.supportedReasoningEfforts
+    : undefined;
 }
 
-/** Read reasoning metadata after the Codex app-server route has been selected. */
-export function readCodexSupportedReasoningEfforts(compat: unknown): string[] | undefined {
-  if (!compat || typeof compat !== "object" || Array.isArray(compat)) {
-    return undefined;
-  }
-  const efforts = (compat as { supportedReasoningEfforts?: unknown }).supportedReasoningEfforts;
-  if (!Array.isArray(efforts)) {
-    return undefined;
-  }
-  return efforts.filter((effort): effort is string => typeof effort === "string");
-}
-
-function resolveSupportedReasoningEffort(params: {
-  requested: CodexReasoningEffort;
-  supportedReasoningEfforts: readonly string[];
-}): CodexReasoningEffort | undefined {
-  const supported = normalizeCodexReasoningEfforts(params.supportedReasoningEfforts);
-  if (supported.includes(params.requested)) {
-    return params.requested;
-  }
-  // Ultra enables proactive multi-agent behavior, so it must be explicit.
-  // Lower-effort fallback may select Max or below, never Ultra.
-  const fallbackEfforts =
-    params.requested === "ultra" ? supported : supported.filter((effort) => effort !== "ultra");
-  const requestedRank = CODEX_REASONING_EFFORTS.indexOf(params.requested);
-  return (
-    fallbackEfforts.find((effort) => CODEX_REASONING_EFFORTS.indexOf(effort) >= requestedRank) ??
-    fallbackEfforts.at(-1)
-  );
-}
-
-function resolveFallbackReasoningEfforts(
-  modelId: string,
-): readonly CodexReasoningEffort[] | undefined {
-  const normalized = modelId.trim().toLowerCase();
-  if (GPT_56_ULTRA_MODEL_IDS.has(normalized)) {
-    return GPT_56_ULTRA_REASONING_EFFORTS;
-  }
-  if (normalized === "gpt-5.6-luna") {
-    return GPT_56_MAX_REASONING_EFFORTS;
-  }
-  if (normalized === "gpt-5.5-pro" || normalized === "gpt-5.4-pro") {
-    return GPT_5_PRO_REASONING_EFFORTS;
-  }
-  return undefined;
-}
-
-/** Resolve a turn effort from app-server metadata, with exact-name offline fallbacks. */
-export function resolveCodexAppServerReasoningEffort(params: {
-  thinkLevel: EmbeddedRunAttemptParams["thinkLevel"] | "ultra";
+type CodexReasoningEffortParams = {
+  thinkLevel: CodexRunAttemptParams["thinkLevel"];
   modelId: string;
   supportedReasoningEfforts?: readonly string[];
-}): CodexReasoningEffort | null {
-  if (params.thinkLevel === "off" || params.thinkLevel === "adaptive") {
+};
+
+export function resolveCodexAppServerReasoningEffort(
+  params: CodexReasoningEffortParams & {
+    thinkLevel: NonNullable<CodexRunAttemptParams["thinkLevel"]>;
+  },
+): CodexReasoningEffort | null;
+export function resolveCodexAppServerReasoningEffort(
+  params: CodexReasoningEffortParams,
+): CodexReasoningEffort | null | undefined;
+export function resolveCodexAppServerReasoningEffort(
+  params: CodexReasoningEffortParams,
+): CodexReasoningEffort | null | undefined {
+  if (params.thinkLevel === undefined) {
+    return undefined;
+  }
+  if (
+    params.thinkLevel === "persistent" &&
+    !params.supportedReasoningEfforts?.includes("persistent")
+  ) {
+    throw new Error(
+      "Codex does not list Persistent for this model. Choose another thinking level.",
+    );
+  }
+  if (params.thinkLevel === "ultra" || params.thinkLevel === "persistent") {
+    return params.thinkLevel;
+  }
+  if (params.thinkLevel === "off") {
+    return params.supportedReasoningEfforts?.includes("none") ? "none" : null;
+  }
+  if (params.thinkLevel === "adaptive") {
     return null;
   }
+  const modelId = params.modelId.trim().toLowerCase();
   const supportedReasoningEfforts =
-    params.supportedReasoningEfforts ?? resolveFallbackReasoningEfforts(params.modelId);
+    params.supportedReasoningEfforts ??
+    (LEGACY_PRO_MODEL_ID_RE.test(modelId) ? LEGACY_PRO_REASONING_EFFORTS : undefined);
   if (supportedReasoningEfforts) {
     return (
-      resolveSupportedReasoningEffort({
+      selectSupportedReasoningEffort({
         requested: params.thinkLevel,
-        supportedReasoningEfforts,
+        supportedEfforts: supportedReasoningEfforts.map((effort) => effort.trim().toLowerCase()),
+        effortOrder: CODEX_REASONING_EFFORTS,
       }) ?? null
     );
   }
-  const normalizedModelId = params.modelId.trim().toLowerCase();
-  if (params.thinkLevel === "minimal") {
-    return MODERN_CODEX_MODEL_IDS.has(normalizedModelId) ? "low" : "minimal";
+  if (params.thinkLevel === "minimal" && MODERN_GPT_5_MODEL_ID_RE.test(modelId)) {
+    return "low";
   }
-  if (
-    params.thinkLevel === "low" ||
-    params.thinkLevel === "medium" ||
-    params.thinkLevel === "high" ||
-    params.thinkLevel === "xhigh"
-  ) {
-    return params.thinkLevel;
-  }
-  return params.thinkLevel === "max" && GPT_56_MAX_MODEL_IDS.has(normalizedModelId) ? "max" : null;
+  return params.thinkLevel === "max" ? null : params.thinkLevel;
 }

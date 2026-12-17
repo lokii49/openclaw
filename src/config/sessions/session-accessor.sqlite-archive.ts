@@ -1,183 +1,510 @@
-import { randomUUID } from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
+import { isMainThread, threadId, type Worker } from "node:worker_threads";
+import { toStringifiedError } from "@openclaw/normalization-core/error-coercion";
+import { WorkerTaskError } from "@openclaw/worker-runtime";
 import {
-  encodeSessionArchiveContent,
-  readSessionArchiveContentSync,
-  SESSION_ARCHIVE_ZSTD_SUFFIX,
-} from "./archive-compression.js";
-import { formatSessionArchiveTimestamp } from "./artifacts.js";
-import type { SessionLifecycleArchivedTranscript } from "./session-accessor.sqlite-contract.js";
+  getDatabaseEngineInput,
+  getDatabaseEngineSelection,
+} from "../../infra/database-engine/context.js";
+import { captureStateDatabaseAccess } from "../../infra/gateway-state-owner.js";
+import {
+  createPostgresPoolEndpoints,
+  postgresPoolTransferList,
+} from "../../infra/postgres-sync/pool.js";
+import { runtimeProcessEntrypoints } from "../../infra/runtime-process-entrypoints.js";
+import {
+  resolveRuntimeWorkerThreadExecArgv,
+  resolveRuntimeWorkerUrl,
+} from "../../infra/runtime-worker-url.js";
+import { trackSqliteDatabaseAdmissionWorker } from "../../infra/sqlite-database-admission.js";
+import { createSqliteLifecycleAggregateError } from "../../infra/sqlite-lifecycle-errors.js";
+import { retainSqliteWriteAdmissionService } from "../../infra/sqlite-transaction.js";
+import { createSqliteDatabaseAdmissionRelay } from "../../infra/sqlite-worker-operation-admission.js";
+import { createCpuTrackedWorker, receiveWorkerMemoryPort } from "../../infra/worker-cpu.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { resolveQuarantineStorePath } from "../../state/openclaw-state-db.paths.js";
+import { captureOpenClawStateWorkerContext } from "../../state/openclaw-state-worker-context.js";
+import { runExclusiveSqliteTranscriptArchiveWorker } from "./session-accessor.sqlite-archive-queue.js";
+import {
+  runScopedSqliteArchiveOperation,
+  runScopedSqliteArchiveMutation,
+  withSqliteTranscriptArchiveSession,
+} from "./session-accessor.sqlite-archive-session.js";
+import type {
+  MaterializedSessionStateDeletePlan,
+  SqliteArchiveOperation,
+  SessionHistoryEvictionArchivePlan,
+  SessionStateDeletePlan,
+  SqliteArchiveOneShotWorkerData,
+  TranscriptArchivePagePlan,
+  TranscriptArchivePageResult,
+  TranscriptArchivePublishPlan,
+  TranscriptArchivePublishResult,
+  TranscriptArchiveReadPlan,
+  TranscriptArchiveReadResult,
+  TranscriptArchiveWorkerPlan,
+  TranscriptArchiveWorkerResult,
+} from "./session-accessor.sqlite-archive-types.js";
+import {
+  joinSqliteArchiveWorkerCleanup,
+  trackSqliteArchiveWorkerCleanup,
+  watchSqliteWorkerSettlement,
+  SQLITE_ARCHIVE_TASK_TIMEOUT_MS,
+} from "./session-accessor.sqlite-archive-worker-lifetime.js";
+import type { SqliteSessionReclamationDiagnostics } from "./session-accessor.sqlite-contract.js";
+import { sqliteSessionStateDeleteSnapshotsEqual } from "./session-accessor.sqlite-delete-snapshot.js";
+import { withSqliteMutationWorkerCoordination } from "./session-accessor.sqlite-worker-coordination.js";
+import {
+  runSqliteMutationWorkerRequest,
+  type SqliteMutationWorkerValidationOwner,
+  type SqliteWorkerWriteAdmission,
+} from "./session-accessor.sqlite-worker-request.js";
+import { prepareColdArchiveInProcess } from "./session-cold-storage-prepare-process.js";
+import type { SessionColdWorkerData } from "./session-cold-storage-worker.js";
+import { withSessionHistoryWorkerDatabase } from "./session-transcript-worker-runtime.js";
 
-export type SqliteSessionStateDeletePlan = {
-  archiveDirectory: string;
-  archiveTranscript: boolean;
-  content: string;
-  hadTranscriptState: boolean;
-  reason: "deleted" | "reset";
-  sessionId: string;
-};
+export { runExclusiveSqliteTranscriptArchiveWorker };
 
-export type MaterializedSqliteSessionStateDeletePlan = SqliteSessionStateDeletePlan & {
-  archivedTranscript: SessionLifecycleArchivedTranscript | null;
-};
-
-function resolveSqliteTranscriptArchivePath(params: {
-  archiveDirectory: string;
-  reason: "deleted" | "reset";
-  sessionId: string;
-  nowMs?: number;
-}): string {
-  const archiveDirectory = path.resolve(params.archiveDirectory);
-  const archivePath = path.resolve(
-    archiveDirectory,
-    `${params.sessionId}.jsonl.${params.reason}.${formatSessionArchiveTimestamp(params.nowMs)}`,
+export function createSqliteTranscriptArchiveWorker(
+  workerData: object,
+  nativeLocations: readonly string[] = [],
+): Worker {
+  const workerUrl = resolveRuntimeWorkerUrl(runtimeProcessEntrypoints.sessionTranscriptArchive);
+  let active = true;
+  const admission = createSqliteDatabaseAdmissionRelay(() => {
+    if (!active) {
+      throw new Error("SQLite archive database admission is closed");
+    }
+  });
+  const releaseService = retainSqliteWriteAdmissionService(nativeLocations, () =>
+    admission.service(),
   );
-  if (path.dirname(archivePath) !== archiveDirectory) {
-    throw new Error(`Cannot archive SQLite transcript outside ${archiveDirectory}`);
-  }
-  return archivePath;
-}
-
-function findMatchingSqliteTranscriptArchive(params: {
-  archiveDirectory: string;
-  content: string;
-  reason: "deleted" | "reset";
-  sessionId: string;
-}): string | null {
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(params.archiveDirectory);
-  } catch {
-    return null;
-  }
-  const prefix = `${params.sessionId}.jsonl.${params.reason}.`;
-  for (const entry of entries) {
-    if (!entry.startsWith(prefix)) {
-      continue;
-    }
-    const archivePath = path.join(params.archiveDirectory, entry);
-    const compressed = entry.endsWith(SESSION_ARCHIVE_ZSTD_SUFFIX);
+  const finish = async () => {
+    active = false;
     try {
-      const stat = fs.statSync(archivePath);
-      if (!stat.isFile()) {
-        continue;
-      }
-      if (!compressed && stat.size !== Buffer.byteLength(params.content, "utf8")) {
-        continue;
-      }
-      if (readSessionArchiveContentSync(archivePath) === params.content) {
-        return archivePath;
-      }
-    } catch {
-      continue;
+      await admission.finish();
+    } finally {
+      releaseService();
     }
-  }
-  return null;
-}
-
-function writeSqliteTranscriptArchive(params: {
-  archiveDirectory: string;
-  content: string;
-  reason: "deleted" | "reset";
-  sessionId: string;
-}): string {
-  fs.mkdirSync(params.archiveDirectory, { recursive: true });
-  const existing = findMatchingSqliteTranscriptArchive(params);
-  if (existing) {
-    return existing;
-  }
-  // Archives are the long-lived cold tier; compress when the runtime can so
-  // keep-forever retention stays cheap. Plain JSONL is the Bun/older fallback.
-  const encoded = encodeSessionArchiveContent(params.content);
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    const archivePath = `${resolveSqliteTranscriptArchivePath({
-      archiveDirectory: params.archiveDirectory,
-      reason: params.reason,
-      sessionId: params.sessionId,
-      nowMs: Date.now() + attempt,
-    })}${encoded.suffix}`;
-    if (fs.existsSync(archivePath)) {
-      continue;
-    }
-    const tempPath = `${archivePath}.${randomUUID()}.tmp`;
+  };
+  let worker: Worker;
+  const postgresPool = createPostgresPoolEndpoints();
+  try {
+    worker = createCpuTrackedWorker(workerUrl, {
+      resourceLimits: { maxOldGenerationSizeMb: 512 },
+      workerData: {
+        ...workerData,
+        postgresPool,
+        databaseAdmissionPort: admission.port,
+        databaseEngineSelection: getDatabaseEngineSelection(),
+      },
+      transferList: [admission.port, ...postgresPoolTransferList(postgresPool)],
+      execArgv: resolveRuntimeWorkerThreadExecArgv(workerUrl),
+    });
+  } catch (error) {
+    active = false;
     try {
-      writeDurableFileExclusive(tempPath, encoded.bytes);
-      fs.renameSync(tempPath, archivePath);
-      fsyncDirectory(params.archiveDirectory);
-      return archivePath;
-    } catch (error) {
-      fs.rmSync(tempPath, { force: true });
-      if ((error as { code?: unknown })?.code === "EEXIST") {
-        continue;
+      try {
+        admission.abortConstruction();
+      } finally {
+        releaseService();
       }
-      throw error;
+    } catch (cleanupError) {
+      throw createSqliteLifecycleAggregateError(
+        [error, cleanupError],
+        "SQLite archive worker construction cleanup failed",
+        error,
+      );
     }
+    throw error;
   }
-  throw new Error(`Could not create SQLite transcript archive for ${params.sessionId}`);
+  trackSqliteArchiveWorkerCleanup(worker, finish);
+  trackSqliteDatabaseAdmissionWorker(worker);
+  worker.on("message", (message: unknown) => receiveWorkerMemoryPort(worker, message));
+  return worker;
 }
 
-// Windows rejects fsync on read-only handles, so keep the exclusive writable
-// descriptor open through both the write and durability boundary.
-function writeDurableFileExclusive(filePath: string, content: Buffer): void {
-  const fd = fs.openSync(filePath, "wx", 0o600);
-  try {
-    fs.writeFileSync(fd, content);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function fsyncDirectory(dirPath: string): void {
-  let fd: number | undefined;
-  try {
-    fd = fs.openSync(dirPath, "r");
-    fs.fsyncSync(fd);
-  } catch {
-    // Directory fsync is not available on every supported platform/filesystem.
-  } finally {
-    if (fd !== undefined) {
-      fs.closeSync(fd);
+type TranscriptArchiveWorkerOperation<Result> = {
+  assertCurrent?: () => void;
+  signal?: AbortSignal;
+} & (
+  | {
+      expectedMessageType: "done" | "published" | "sized";
+      workerData: object;
+      nativeLocations?: readonly string[];
     }
-  }
-}
+  | {
+      expectedMessageType: "reclaimed";
+      workerData: SessionColdWorkerData;
+      diagnostics?: SqliteSessionReclamationDiagnostics;
+      onCommitRequest: () => void;
+      withWriteAdmission: SqliteWorkerWriteAdmission<Result>;
+      validationOwner?: SqliteMutationWorkerValidationOwner;
+    }
+);
 
-// Runs duplicate probing, archive write, rename, and fsync outside SQLite
-// write transactions; deletion later consumes this durable proof.
-export function materializeSqliteSessionStateDeletePlans(
-  plans: readonly SqliteSessionStateDeletePlan[],
-): MaterializedSqliteSessionStateDeletePlan[] {
-  return dedupeSqliteSessionStateDeletePlans(plans).map((plan) => {
-    const archivedTranscript =
-      plan.archiveTranscript && plan.content.length > 0
-        ? {
-            archivedPath: writeSqliteTranscriptArchive({
-              archiveDirectory: plan.archiveDirectory,
-              content: plan.content,
-              reason: plan.reason,
-              sessionId: plan.sessionId,
-            }),
-            sourcePath: path.join(plan.archiveDirectory, `${plan.sessionId}.jsonl`),
+function spawnSqliteTranscriptArchiveWorkerOperation<Result>(
+  params: Exclude<TranscriptArchiveWorkerOperation<Result>, { expectedMessageType: "reclaimed" }>,
+): Promise<Result[]> {
+  let worker: Worker;
+  try {
+    worker = createSqliteTranscriptArchiveWorker(params.workerData, params.nativeLocations);
+  } catch (error) {
+    return Promise.reject(toStringifiedError(error));
+  }
+
+  return new Promise((resolve, reject) => {
+    let results: Result[] | undefined;
+    let workerError: Error | undefined;
+    const deadline = setTimeout(() => {
+      workerError ??= new WorkerTaskError(
+        "Session archiving took longer than 3 minutes. Wait for it to stop, then retry; if it remains stuck, restart the Gateway.",
+        "timeout",
+      );
+      createSubsystemLogger("session-sqlite").warn(workerError.message);
+      watchSqliteWorkerSettlement(
+        new Promise<void>((done) => {
+          worker.once("exit", () => done());
+        }),
+      );
+      void worker.terminate().catch(() => {});
+    }, SQLITE_ARCHIVE_TASK_TIMEOUT_MS);
+    worker.on("message", (message: { results: Result[]; type: string }) => {
+      if (message.type === params.expectedMessageType) {
+        (results ??= []).push(...message.results);
+      }
+    });
+    worker.once("error", (error) => {
+      workerError ??= toStringifiedError(error);
+    });
+    worker.once("exit", (code) => {
+      clearTimeout(deadline);
+      worker.removeAllListeners();
+      void Promise.resolve(joinSqliteArchiveWorkerCleanup(worker)).then(
+        () => {
+          if (workerError) {
+            reject(workerError);
+            return;
           }
-        : null;
-    return Object.assign({}, plan, { archivedTranscript });
+          if (code !== 0) {
+            reject(new Error(`SQLite transcript archive worker exited with code ${code}`));
+            return;
+          }
+          if (!results) {
+            reject(new Error("SQLite transcript archive worker exited without results"));
+            return;
+          }
+          resolve(results);
+        },
+        (error: unknown) => reject(toStringifiedError(error)),
+      );
+    });
   });
 }
 
-// Multiple removed entries can point at one transcript session. If any owner
-// asked to keep an archive, the shared row gets exported once.
+function runSqliteColdMutation<Result>(
+  input: Extract<TranscriptArchiveWorkerOperation<Result>, { expectedMessageType: "reclaimed" }>,
+): Promise<Result[]> {
+  const params = {
+    ...input,
+    stateContext: captureOpenClawStateWorkerContext({
+      env: input.workerData.plan.databaseOptions.env,
+    }),
+  };
+  return withSqliteTranscriptArchiveSession(params.workerData.plan.databaseOptions, () =>
+    runExclusiveSqliteTranscriptArchiveWorker(async () => {
+      params.assertCurrent?.();
+      const stateAccess = await captureStateDatabaseAccess(
+        params.stateContext.admission.databasePath,
+      );
+      params.stateContext.admission.assertCurrent();
+      params.assertCurrent?.();
+      return runScopedSqliteArchiveMutation(
+        params.workerData,
+        createSqliteTranscriptArchiveWorker,
+        (transport) => {
+          const startedAt = performance.now();
+          const workerThreadId = transport.threadId;
+          let exitCode: number | undefined;
+          if (params.diagnostics) {
+            params.diagnostics.workerThreadId = workerThreadId;
+          }
+          const operation = withSqliteMutationWorkerCoordination(
+            params.stateContext,
+            transport,
+            transport.initialOperationId,
+            (coordination) =>
+              runSqliteMutationWorkerRequest<Result>({
+                transport,
+                operationId: transport.initialOperationId,
+                completion: "exit",
+                databaseAuthority: {
+                  stateAccess,
+                  maintenanceScope: params.stateContext.maintenanceScope,
+                  creationPaths: [
+                    params.workerData.plan.databaseOptions.path,
+                    params.stateContext.admission.databasePath,
+                    resolveQuarantineStorePath(params.stateContext.environment),
+                  ],
+                  assertCurrent() {
+                    params.stateContext.admission.assertCurrent();
+                    params.assertCurrent?.();
+                  },
+                },
+                onCommitRequest: params.onCommitRequest,
+                withWriteAdmission: params.withWriteAdmission,
+                validationOwner: params.validationOwner,
+                onExit: (code) => {
+                  exitCode = code;
+                },
+                dispatch: () =>
+                  transport.channel.postMessage(
+                    { type: "mutate", coordination },
+                    coordination.databaseAdmission ? [coordination.databaseAdmission] : [],
+                  ),
+              }),
+            () => {
+              params.stateContext.admission.assertCurrent();
+              params.assertCurrent?.();
+            },
+            [
+              params.workerData.plan.databaseOptions.path,
+              params.stateContext.admission.databasePath,
+            ],
+          ).then((result) => [result]);
+          const observe = (outcome: "resolved" | "rejected") => {
+            const elapsedMs = Math.round(performance.now() - startedAt);
+            if (elapsedMs >= 1_000) {
+              createSubsystemLogger("session-sqlite").warn(
+                "slow SQLite reclamation Worker operation",
+                {
+                  pid: process.pid,
+                  threadId,
+                  isMainThread,
+                  workerThreadId,
+                  reclamationKind: params.diagnostics?.kind ?? params.workerData.plan.kind,
+                  elapsedMs,
+                  outcome,
+                  exitCode,
+                },
+              );
+            }
+          };
+          void operation
+            .then(
+              () => observe("resolved"),
+              () => observe("rejected"),
+            )
+            .catch(() => {});
+          return operation;
+        },
+      );
+    }, params.signal),
+  );
+}
+
+export function runSqliteTranscriptArchiveWorkerOperation<Result>(
+  params: TranscriptArchiveWorkerOperation<Result>,
+): Promise<Result[]> {
+  if (params.expectedMessageType === "reclaimed") {
+    return runSqliteColdMutation(params);
+  }
+  return runExclusiveSqliteTranscriptArchiveWorker(() => {
+    params.assertCurrent?.();
+    return spawnSqliteTranscriptArchiveWorkerOperation<Result>(params);
+  }, params.signal);
+}
+
+export function prepareSqliteColdArchiveBatch(
+  input: Extract<SqliteArchiveOperation, { operation: "cold-prepare" }>["input"],
+  assertCurrent: () => void,
+  signal: AbortSignal,
+  commitGate: SharedArrayBuffer,
+) {
+  if (!getDatabaseEngineInput("agent")) {
+    return runExclusiveSqliteTranscriptArchiveWorker(async () => {
+      assertCurrent();
+      return prepareColdArchiveInProcess(input, signal);
+    }, signal);
+  }
+  return withSqliteTranscriptArchiveSession(input.databaseOptions, async () => {
+    const result = await runScopedSqliteArchiveOperation(
+      { operation: "cold-prepare", input, commitGate },
+      createSqliteTranscriptArchiveWorker,
+      (run) =>
+        runExclusiveSqliteTranscriptArchiveWorker(() => {
+          assertCurrent();
+          return run();
+        }, signal),
+    );
+    return result!.results;
+  });
+}
+
+function runSqliteTranscriptArchiveWorker(
+  plans: readonly TranscriptArchiveWorkerPlan[],
+): Promise<TranscriptArchiveWorkerResult[]> {
+  const scoped = runScopedSqliteArchiveOperation(
+    { operation: "materialize", plans },
+    createSqliteTranscriptArchiveWorker,
+    runExclusiveSqliteTranscriptArchiveWorker,
+  );
+  if (scoped) {
+    return scoped.then((result) => result.results);
+  }
+  return runSqliteTranscriptArchiveWorkerOperation<TranscriptArchiveWorkerResult>({
+    expectedMessageType: "done",
+    workerData: {
+      operation: "materialize",
+      type: "sqlite-transcript-archive-v2",
+      plans,
+    } satisfies SqliteArchiveOneShotWorkerData,
+  });
+}
+
+export function runSqliteTranscriptArchivePublishWorker(
+  plans: readonly TranscriptArchivePublishPlan[],
+  signal?: AbortSignal,
+): Promise<TranscriptArchivePublishResult[]> {
+  const scoped = runScopedSqliteArchiveOperation(
+    { operation: "publish", plans },
+    createSqliteTranscriptArchiveWorker,
+    (run) => runExclusiveSqliteTranscriptArchiveWorker(run, signal),
+  );
+  if (scoped) {
+    return scoped.then((result) => result.results);
+  }
+  return runSqliteTranscriptArchiveWorkerOperation<TranscriptArchivePublishResult>({
+    signal,
+    expectedMessageType: "published",
+    workerData: {
+      operation: "publish",
+      type: "sqlite-transcript-archive-v2",
+      plans,
+    } satisfies SqliteArchiveOneShotWorkerData,
+  });
+}
+
+export async function readPendingSqliteTranscriptArchivesInWorker(
+  plan: {
+    agentId: string;
+    databasePath: string;
+    env: NodeJS.ProcessEnv;
+  },
+  signal: AbortSignal,
+): Promise<boolean> {
+  signal.throwIfAborted();
+  return withSessionHistoryWorkerDatabase(
+    { agentId: plan.agentId, path: plan.databasePath, env: plan.env },
+    (reader) => reader.readPendingArchives({ env: plan.env }, signal),
+  );
+}
+
+export async function runSqliteTranscriptArchiveReadWorker(
+  plans: readonly TranscriptArchiveReadPlan[],
+): Promise<TranscriptArchiveReadResult[]> {
+  const scoped = runScopedSqliteArchiveOperation(
+    { operation: "read-final", plans },
+    createSqliteTranscriptArchiveWorker,
+    runExclusiveSqliteTranscriptArchiveWorker,
+  );
+  if (!scoped) {
+    throw new Error("SQLite archive reads require their captured database scope");
+  }
+  const result = await scoped;
+  return result.results;
+}
+
+export async function runSqliteTranscriptArchivePageWorker(
+  plans: readonly TranscriptArchivePagePlan[],
+): Promise<Array<TranscriptArchivePageResult | undefined>> {
+  const scoped = runScopedSqliteArchiveOperation(
+    { operation: "read-page", plans },
+    createSqliteTranscriptArchiveWorker,
+    runExclusiveSqliteTranscriptArchiveWorker,
+  );
+  if (!scoped) {
+    throw new Error("SQLite archive reads require their captured database scope");
+  }
+  const result = await scoped;
+  return result.results;
+}
+
+export async function materializeSessionStateDeletePlans(
+  plans: readonly SessionStateDeletePlan[],
+): Promise<MaterializedSessionStateDeletePlan[]> {
+  const deduped = dedupeSqliteSessionStateDeletePlans(plans);
+  const workerPlans = deduped.filter(
+    (plan) => plan.archiveTranscript && plan.snapshot.lastSeq !== null,
+  );
+  const workerResults =
+    workerPlans.length > 0 ? await runSqliteTranscriptArchiveWorker(workerPlans) : [];
+  const resultBySessionId = new Map(workerResults.map((result) => [result.sessionId, result]));
+
+  return deduped.map((plan) => {
+    if (!plan.archiveTranscript || plan.snapshot.lastSeq === null) {
+      return Object.assign({}, plan, { archive: null, archivedTranscript: null });
+    }
+    const result = resultBySessionId.get(plan.sessionId);
+    if (!result) {
+      throw new Error(`SQLite transcript archive worker omitted ${plan.sessionId}`);
+    }
+    return materializedSessionStateDeletePlan(plan, result);
+  });
+}
+
+export async function materializeSessionHistoryEvictionPlan(
+  input: SessionHistoryEvictionArchivePlan,
+): Promise<MaterializedSessionStateDeletePlan | null> {
+  const [result] = await runSqliteTranscriptArchiveWorker([input]);
+  if (!result || result.sessionId !== input.sessionId || result.preparedPlan === undefined) {
+    throw new Error(
+      `SQLite transcript archive worker omitted history planning for ${input.sessionId}`,
+    );
+  }
+  return result.preparedPlan
+    ? materializedSessionStateDeletePlan(result.preparedPlan, result)
+    : null;
+}
+
+function materializedSessionStateDeletePlan(
+  plan: SessionStateDeletePlan,
+  result: TranscriptArchiveWorkerResult,
+): MaterializedSessionStateDeletePlan {
+  const generation = plan.snapshot.generation;
+  if (result.archive && !generation) {
+    throw new Error(`Cannot archive SQLite transcript without a generation for ${plan.sessionId}`);
+  }
+  const archivedTranscript =
+    result.archive && generation
+      ? {
+          generation,
+          sessionId: plan.sessionId,
+          archivedPath: path.join(plan.archiveDirectory, result.archive.archiveName),
+          sourcePath: path.join(plan.archiveDirectory, `${plan.sessionId}.jsonl`),
+        }
+      : null;
+  return Object.assign({}, plan, { archive: result.archive, archivedTranscript });
+}
+
 function dedupeSqliteSessionStateDeletePlans(
-  plans: readonly SqliteSessionStateDeletePlan[],
-): SqliteSessionStateDeletePlan[] {
-  const deduped = new Map<string, SqliteSessionStateDeletePlan>();
+  plans: readonly SessionStateDeletePlan[],
+): SessionStateDeletePlan[] {
+  const deduped = new Map<string, SessionStateDeletePlan>();
   for (const plan of plans) {
     const existing = deduped.get(plan.sessionId);
     if (!existing) {
       deduped.set(plan.sessionId, plan);
       continue;
     }
-    if (existing.content !== plan.content || existing.reason !== plan.reason) {
+    if (
+      existing.agentId !== plan.agentId ||
+      existing.archiveDirectory !== plan.archiveDirectory ||
+      existing.databasePath !== plan.databasePath ||
+      existing.reason !== plan.reason ||
+      !sqliteSessionStateDeleteSnapshotsEqual(existing.snapshot, plan.snapshot)
+    ) {
       throw new Error(`Conflicting SQLite transcript archive plans for ${plan.sessionId}`);
     }
     if (!existing.archiveTranscript && plan.archiveTranscript) {

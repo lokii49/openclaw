@@ -1,668 +1,400 @@
-// Creates compact SQLite snapshots only after verifying both source and output.
-import { createHash, randomUUID } from "node:crypto";
 import fsSync, { type BigIntStats, type Stats } from "node:fs";
-import fs from "node:fs/promises";
-import type { FileHandle } from "node:fs/promises";
+import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { loadSqliteVecExtension } from "../../packages/memory-host-sdk/src/engine-storage.js";
-import { runExec } from "../process/exec.js";
+import { sameFileIdentity, type FileIdentityStat } from "@openclaw/fs-safe/advanced";
+import {
+  getPublishFileExclusiveFailureDetails,
+  isHardlinkFallbackError,
+  pinDirectory,
+  publishFileExclusive,
+  requireDirectorySync,
+  syncDirectory,
+} from "./directory-durability.js";
 import { formatErrorMessage } from "./errors.js";
-import { sameFileIdentity } from "./fs-safe-advanced.js";
-import { requireNodeSqlite } from "./node-sqlite.js";
-import { resolveSystemBin } from "./resolve-system-bin.js";
+import { openNodeSqliteDatabase, resolveSqliteFilesystemPath } from "./node-sqlite.js";
+import { copySqliteFile } from "./sqlite-file-copy.js";
 import { assertSqliteIntegrity } from "./sqlite-integrity.js";
+import { createSqliteLifecycleAggregateError } from "./sqlite-lifecycle-errors.js";
+import { captureSqliteMaintenanceIntegrity } from "./sqlite-maintenance-integrity.js";
+import { createPrivateSqliteTempDirectory } from "./sqlite-private-directory.js";
+import { captureSqlitePrivateSnapshotFamily } from "./sqlite-private-snapshot-fork.js";
+import { withPreparedSqliteSnapshot } from "./sqlite-readonly-location-cleanup.js";
+import {
+  createOnlineReadOnlyBackup,
+  prepareSqliteReadOnlyLocationInProcess,
+  prepareSqliteReadOnlyCopyInProcess,
+} from "./sqlite-readonly-location.js";
+import { copyFileExclusive } from "./sqlite-snapshot-exclusive-copy.js";
+import {
+  assertExpectedContent,
+  assertOpenFileIdentity,
+  assertOpenFileIdentitySync,
+  assertPublishedFileIdentitySync,
+  hashOpenPublishedFile,
+  hashPublishedFile,
+  hashPublishedFileSync,
+  removePublishedTargetIfOwned,
+  sameFileStatFingerprint,
+  type SqliteFileContent,
+} from "./sqlite-snapshot-file.js";
+import {
+  assertRegularSourceFile,
+  assertTargetAbsent,
+  assertSynchronousCallbackResult,
+} from "./sqlite-snapshot-preconditions.js";
+import { removePublicationStagingDirectory } from "./sqlite-snapshot-publication-cleanup.js";
+import {
+  prepareSqliteReadOnlyLocation,
+  withSqliteSnapshotSource,
+} from "./sqlite-snapshot-source.js";
+import type {
+  CreateVerifiedSqliteSnapshotOptions,
+  PublishedSqliteFileGuard,
+  PublishVerifiedSqliteFileOptions,
+  VerifiedSqliteSnapshot,
+} from "./sqlite-snapshot.types.js";
 import { readSqliteUserVersion } from "./sqlite-user-version.js";
+import { configureSqliteSnapshotPragmas } from "./sqlite-wal.js";
 
-const SQLITE_DIRECTORY_MODE = 0o700;
-const WINDOWS_DIRECTORY_EXISTS_MARKER = "OPENCLAW_SQLITE_DIRECTORY_EXISTS";
-// Managed directory creation accepts existing paths. CreateDirectoryW applies the
-// protected DACL atomically while preserving fail-if-exists semantics.
-const WINDOWS_PRIVATE_DIRECTORY_NATIVE_SOURCE = `
-using System;
-using System.Runtime.InteropServices;
+export type { SqliteSnapshotValidator } from "./sqlite-snapshot.types.js";
 
-public static class OpenClawPrivateDirectory
-{
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SecurityAttributes
-    {
-        public int Length;
-        public IntPtr SecurityDescriptor;
-        public int InheritHandle;
-    }
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        string securityDescriptor,
-        uint revision,
-        out IntPtr convertedSecurityDescriptor,
-        out uint convertedSecurityDescriptorSize);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool CreateDirectoryW(
-        string path,
-        ref SecurityAttributes securityAttributes);
-
-    [DllImport("kernel32.dll")]
-    private static extern IntPtr LocalFree(IntPtr memory);
-
-    public static int Create(string path, string securityDescriptor)
-    {
-        IntPtr descriptor;
-        uint descriptorSize;
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                securityDescriptor,
-                1,
-                out descriptor,
-                out descriptorSize))
-        {
-            return Marshal.GetLastWin32Error();
-        }
-
-        try
-        {
-            var attributes = new SecurityAttributes
-            {
-                Length = Marshal.SizeOf(typeof(SecurityAttributes)),
-                SecurityDescriptor = descriptor,
-                InheritHandle = 0,
-            };
-            return CreateDirectoryW(path, ref attributes) ? 0 : Marshal.GetLastWin32Error();
-        }
-        finally
-        {
-            LocalFree(descriptor);
-        }
-    }
+export function configureSqliteSnapshotReadCache(database: DatabaseSync): void {
+  database.exec("PRAGMA cache_size = -16384; PRAGMA mmap_size = 268435456;");
 }
-`;
 
-export type SqliteSnapshotValidator = (database: DatabaseSync, databaseLabel: string) => void;
-
-type CreateVerifiedSqliteSnapshotOptions = {
-  sourcePath: string;
+export type SqliteReplacementReceipt = SqliteFileContent & {
   targetPath: string;
-  /** Final caller checks around publication; failures remove only this helper's target. */
-  afterPublish?: (guard: PublishedSqliteFileGuard) => void;
-  beforePublish?: () => void | Promise<void>;
-  transform?: (database: DatabaseSync) => void | Promise<void>;
-  validate?: SqliteSnapshotValidator;
+  identity: FileIdentityStat;
 };
 
-type SqliteFileContent = {
-  sha256: string;
-  sizeBytes: number;
-};
-
-type PublishedSqliteFileGuard = {
-  assertTargetMatchesExpectedContent: (finalCheck?: () => void) => void;
-  assertTargetUnchanged: (finalCheck?: () => void) => void;
-};
-
-type PublishVerifiedSqliteFileOptions = {
-  sourceIdentity: Stats;
-  sourcePath: string;
-  targetPath: string;
-  expectedContent: SqliteFileContent;
-  requireAtomicPublication?: boolean;
-  beforePublish?: () => void | Promise<void>;
-  validatePublished?: (publishedPath: string) => void | Promise<void>;
-  /** Runs last. Call the supplied guard after any caller-specific checks. */
-  afterPublish?: (guard: PublishedSqliteFileGuard) => void;
-};
-
-type VerifiedSqliteSnapshot = {
-  path: string;
-  userVersion: number;
-};
-
-export async function createPrivateSqliteDirectory(directoryPath: string): Promise<void> {
-  if (process.platform !== "win32") {
-    await fs.mkdir(directoryPath, { mode: SQLITE_DIRECTORY_MODE });
-    return;
-  }
-  const encodedPath = Buffer.from(directoryPath, "utf8").toString("base64");
-  const encodedNativeSource = Buffer.from(WINDOWS_PRIVATE_DIRECTORY_NATIVE_SOURCE, "utf8").toString(
-    "base64",
-  );
-  const command = [
-    "$ErrorActionPreference = 'Stop'",
-    `$path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPath}'))`,
-    `$nativeSource = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedNativeSource}'))`,
-    "Add-Type -TypeDefinition $nativeSource -Language CSharp",
-    "$current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User",
-    "$security = New-Object System.Security.AccessControl.DirectorySecurity",
-    "$security.SetAccessRuleProtection($true, $false)",
-    "$security.SetOwner($current)",
-    "$inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit",
-    "$propagation = [System.Security.AccessControl.PropagationFlags]::None",
-    "foreach ($sidValue in @($current.Value, 'S-1-5-18', 'S-1-5-32-544')) { $sid = New-Object System.Security.Principal.SecurityIdentifier($sidValue); $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritance, $propagation, [System.Security.AccessControl.AccessControlType]::Allow); [void]$security.AddAccessRule($rule) }",
-    "$sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access",
-    "$sddl = $security.GetSecurityDescriptorSddlForm($sections)",
-    "$errorCode = [OpenClawPrivateDirectory]::Create($path, $sddl)",
-    `if ($errorCode -eq 80 -or $errorCode -eq 183) { throw '${WINDOWS_DIRECTORY_EXISTS_MARKER}' }`,
-    "if ($errorCode -ne 0) { $exception = New-Object System.ComponentModel.Win32Exception($errorCode); throw $exception }",
-  ].join("; ");
-  const powershell = resolveSystemBin("powershell");
-  if (!powershell) {
-    throw new Error("Unable to resolve PowerShell for private Windows SQLite staging.");
-  }
-  const encodedCommand = Buffer.from(command, "utf16le").toString("base64");
-  try {
-    await runExec(
-      powershell,
-      ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedCommand],
-      {
-        timeoutMs: 10_000,
-        maxBuffer: 64 * 1024,
-      },
-    );
-  } catch (error) {
-    if (String(error).includes(WINDOWS_DIRECTORY_EXISTS_MARKER)) {
-      const existsError = new Error(`Private SQLite directory already exists: ${directoryPath}`);
-      (existsError as NodeJS.ErrnoException).code = "EEXIST";
-      throw existsError;
-    }
-    throw new Error(`Unable to create private Windows SQLite directory: ${directoryPath}`, {
-      cause: error,
-    });
-  }
-}
-
-export async function createPrivateSqliteTempDirectory(
-  rootPath: string,
-  prefix: string,
-): Promise<string> {
-  if (process.platform !== "win32") {
-    return await fs.mkdtemp(path.join(rootPath, prefix));
-  }
-  const directoryPath = path.join(rootPath, `${prefix}${randomUUID()}`);
-  await createPrivateSqliteDirectory(directoryPath);
-  return directoryPath;
-}
-
-async function assertRegularSourceFile(sourcePath: string): Promise<void> {
-  const stat = await fs.lstat(sourcePath);
-  if (!stat.isFile()) {
-    throw new Error(`SQLite snapshot source must be a regular file: ${sourcePath}`);
-  }
-}
-
-async function assertTargetAbsent(targetPath: string): Promise<void> {
-  try {
-    await fs.lstat(targetPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return;
-    }
-    throw error;
-  }
-  throw new Error(`SQLite snapshot target already exists: ${targetPath}`);
-}
-
-async function copyFileExclusive(
-  source: FileHandle,
-  targetPath: string,
-): Promise<{ content: SqliteFileContent; identity: Stats }> {
-  const sourceFingerprint = await readMutationFingerprint(source);
-  let target: Awaited<ReturnType<typeof fs.open>> | undefined;
-  let targetIdentity: Stats | undefined;
-  try {
-    target = await fs.open(targetPath, "wx+", 0o600);
-    targetIdentity = await target.stat();
-    const buffer = Buffer.allocUnsafe(1024 * 1024);
-    const hash = createHash("sha256");
-    let offset = 0;
-    while (true) {
-      const { bytesRead } = await source.read(buffer, 0, buffer.length, offset);
-      if (bytesRead === 0) {
-        break;
-      }
-      hash.update(buffer.subarray(0, bytesRead));
-      let bytesWritten = 0;
-      while (bytesWritten < bytesRead) {
-        const result = await target.write(
-          buffer,
-          bytesWritten,
-          bytesRead - bytesWritten,
-          offset + bytesWritten,
-        );
-        if (result.bytesWritten === 0) {
-          throw new Error(`SQLite snapshot copy made no progress: ${targetPath}`);
-        }
-        bytesWritten += result.bytesWritten;
-      }
-      offset += bytesRead;
-    }
-    await assertMutationFingerprintUnchanged(source, sourceFingerprint, targetPath);
-    await target.sync();
-    const currentIdentity = await fs.lstat(targetPath);
-    if (!sameFileIdentity(targetIdentity, currentIdentity)) {
-      throw new Error(`SQLite snapshot target changed during publication: ${targetPath}`);
-    }
-    return {
-      content: { sha256: hash.digest("hex"), sizeBytes: offset },
-      identity: currentIdentity,
-    };
-  } catch (error) {
-    if (targetIdentity) {
-      await target?.close().catch(() => undefined);
-      target = undefined;
-      removePublishedTargetIfOwned(targetPath, targetIdentity);
-    }
-    throw error;
-  } finally {
-    await target?.close().catch(() => undefined);
-  }
-}
-
-type FileMutationFingerprint = Pick<
-  BigIntStats,
-  "birthtimeNs" | "ctimeNs" | "dev" | "ino" | "mtimeNs" | "size"
->;
-
-async function readMutationFingerprint(handle: FileHandle): Promise<FileMutationFingerprint> {
-  const stat = await handle.stat({ bigint: true });
-  return {
-    birthtimeNs: stat.birthtimeNs,
-    ctimeNs: stat.ctimeNs,
-    dev: stat.dev,
-    ino: stat.ino,
-    mtimeNs: stat.mtimeNs,
-    size: stat.size,
-  };
-}
-
-async function assertMutationFingerprintUnchanged(
-  handle: FileHandle,
-  expected: FileMutationFingerprint,
-  filePath: string,
-): Promise<void> {
-  const current = await readMutationFingerprint(handle);
-  if (
-    current.birthtimeNs !== expected.birthtimeNs ||
-    current.ctimeNs !== expected.ctimeNs ||
-    current.dev !== expected.dev ||
-    current.ino !== expected.ino ||
-    current.mtimeNs !== expected.mtimeNs ||
-    current.size !== expected.size
+export class SqliteReplacementOutcomeUnknownError extends Error {
+  constructor(
+    readonly receipt: SqliteReplacementReceipt,
+    cause: unknown,
   ) {
-    throw new Error(`SQLite snapshot file changed while reading: ${filePath}`);
+    super(
+      `SQLite replacement outcome is uncertain: ${receipt.targetPath}. Reconcile the target against the retained recovery manifest before retrying.`,
+      { cause },
+    );
+    this.name = "SqliteReplacementOutcomeUnknownError";
   }
-}
-
-function sameMutationFingerprint(
-  left: FileMutationFingerprint,
-  right: FileMutationFingerprint,
-): boolean {
-  return (
-    left.birthtimeNs === right.birthtimeNs &&
-    left.ctimeNs === right.ctimeNs &&
-    left.dev === right.dev &&
-    left.ino === right.ino &&
-    left.mtimeNs === right.mtimeNs &&
-    left.size === right.size
-  );
 }
 
 async function syncFile(filePath: string): Promise<void> {
-  const handle = await fs.open(filePath, "r+");
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
+  await using handle = await fs.open(filePath, "r+");
+  await handle.sync();
 }
 
-async function assertOpenFileIdentity(
-  handle: FileHandle,
-  filePath: string,
-  expectedIdentity: Stats,
-): Promise<void> {
-  const openedIdentity = await handle.stat();
-  const currentIdentity = await fs.lstat(filePath);
-  if (
-    !openedIdentity.isFile() ||
-    !currentIdentity.isFile() ||
-    !sameFileIdentity(expectedIdentity, openedIdentity) ||
-    !sameFileIdentity(expectedIdentity, currentIdentity)
-  ) {
-    throw new Error(`SQLite snapshot file changed: ${filePath}`);
+export async function createStoppedSqliteSnapshot(options: {
+  sourcePath: string;
+  targetPath: string;
+  sourceIdentity: BigIntStats;
+  integrity?: CreateVerifiedSqliteSnapshotOptions["integrity"];
+}): Promise<VerifiedSqliteSnapshot> {
+  if (options.sourceIdentity.size === 0n) {
+    throw new Error(`SQLite snapshot source must not be empty: ${options.sourcePath}`);
   }
-}
-
-async function hashPublishedFile(
-  filePath: string,
-  expectedIdentity: Stats,
-): Promise<SqliteFileContent> {
-  const handle = await fs.open(filePath, "r");
-  try {
-    return await hashOpenPublishedFile(handle, filePath, expectedIdentity);
-  } finally {
-    await handle.close();
-  }
-}
-
-async function hashOpenPublishedFile(
-  handle: FileHandle,
-  filePath: string,
-  expectedIdentity: Stats,
-): Promise<SqliteFileContent> {
-  await assertOpenFileIdentity(handle, filePath, expectedIdentity);
-  const fingerprint = await readMutationFingerprint(handle);
-  const buffer = Buffer.allocUnsafe(1024 * 1024);
-  const hash = createHash("sha256");
-  let offset = 0;
-  while (true) {
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
-    if (bytesRead === 0) {
-      break;
-    }
-    hash.update(buffer.subarray(0, bytesRead));
-    offset += bytesRead;
-  }
-  await assertMutationFingerprintUnchanged(handle, fingerprint, filePath);
-  await assertOpenFileIdentity(handle, filePath, expectedIdentity);
-  return { sha256: hash.digest("hex"), sizeBytes: offset };
-}
-
-function assertPublishedFileIdentitySync(filePath: string, expectedIdentity: Stats): void {
-  const currentIdentity = fsSync.lstatSync(filePath);
-  if (
-    !currentIdentity.isFile() ||
-    !sameFileIdentity(expectedIdentity, currentIdentity) ||
-    expectedIdentity.size !== currentIdentity.size ||
-    expectedIdentity.mtimeMs !== currentIdentity.mtimeMs ||
-    expectedIdentity.ctimeMs !== currentIdentity.ctimeMs ||
-    expectedIdentity.birthtimeMs !== currentIdentity.birthtimeMs
-  ) {
-    throw new Error(`SQLite snapshot file changed: ${filePath}`);
-  }
-}
-
-function assertOpenFileIdentitySync(
-  fileDescriptor: number,
-  filePath: string,
-  expectedIdentity: Stats,
-): void {
-  const openedIdentity = fsSync.fstatSync(fileDescriptor);
-  const currentIdentity = fsSync.lstatSync(filePath);
-  if (
-    !openedIdentity.isFile() ||
-    !currentIdentity.isFile() ||
-    !sameFileIdentity(expectedIdentity, openedIdentity) ||
-    !sameFileIdentity(expectedIdentity, currentIdentity)
-  ) {
-    throw new Error(`SQLite snapshot file changed: ${filePath}`);
-  }
-}
-
-function hashPublishedFileSync(filePath: string, expectedIdentity: Stats): SqliteFileContent {
-  const fileDescriptor = fsSync.openSync(filePath, "r");
-  try {
-    assertOpenFileIdentitySync(fileDescriptor, filePath, expectedIdentity);
-    const initialStat = fsSync.fstatSync(fileDescriptor, { bigint: true });
-    const initialFingerprint: FileMutationFingerprint = {
-      birthtimeNs: initialStat.birthtimeNs,
-      ctimeNs: initialStat.ctimeNs,
-      dev: initialStat.dev,
-      ino: initialStat.ino,
-      mtimeNs: initialStat.mtimeNs,
-      size: initialStat.size,
-    };
-    const hash = createHash("sha256");
-    const buffer = Buffer.allocUnsafe(1024 * 1024);
-    let offset = 0;
-    while (true) {
-      const bytesRead = fsSync.readSync(fileDescriptor, buffer, 0, buffer.length, offset);
-      if (bytesRead === 0) {
-        break;
-      }
-      hash.update(buffer.subarray(0, bytesRead));
-      offset += bytesRead;
-    }
-    const finalStat = fsSync.fstatSync(fileDescriptor, { bigint: true });
-    const finalFingerprint: FileMutationFingerprint = {
-      birthtimeNs: finalStat.birthtimeNs,
-      ctimeNs: finalStat.ctimeNs,
-      dev: finalStat.dev,
-      ino: finalStat.ino,
-      mtimeNs: finalStat.mtimeNs,
-      size: finalStat.size,
-    };
-    if (!sameMutationFingerprint(initialFingerprint, finalFingerprint)) {
-      throw new Error(`SQLite snapshot file changed while reading: ${filePath}`);
-    }
-    assertOpenFileIdentitySync(fileDescriptor, filePath, expectedIdentity);
-    return { sha256: hash.digest("hex"), sizeBytes: offset };
-  } finally {
-    fsSync.closeSync(fileDescriptor);
-  }
-}
-
-function assertExpectedContent(
-  actual: SqliteFileContent,
-  expected: SqliteFileContent,
-  filePath: string,
-): void {
-  if (actual.sizeBytes !== expected.sizeBytes) {
-    throw new Error(
-      `SQLite snapshot size mismatch for ${filePath}: expected ${expected.sizeBytes}, got ${actual.sizeBytes}`,
-    );
-  }
-  if (actual.sha256 !== expected.sha256) {
-    throw new Error(
-      `SQLite snapshot hash mismatch for ${filePath}: expected ${expected.sha256}, got ${actual.sha256}`,
-    );
-  }
-}
-
-function removePublishedTargetIfOwned(
-  filePath: string,
-  expectedIdentity: Stats,
-  requireFingerprint = false,
-): boolean {
-  let currentIdentity: Stats;
-  try {
-    currentIdentity = fsSync.lstatSync(filePath);
-  } catch {
-    return false;
-  }
-  const fingerprintMatches =
-    !requireFingerprint ||
-    (expectedIdentity.size === currentIdentity.size &&
-      expectedIdentity.mtimeMs === currentIdentity.mtimeMs &&
-      expectedIdentity.ctimeMs === currentIdentity.ctimeMs &&
-      expectedIdentity.birthtimeMs === currentIdentity.birthtimeMs);
-  if (!sameFileIdentity(expectedIdentity, currentIdentity) || !fingerprintMatches) {
-    return false;
-  }
-  // Node has no cross-platform unlink-by-inode primitive. Keep the ownership
-  // check and unlink synchronous so no in-process task can replace the path.
-  try {
-    fsSync.unlinkSync(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function assertSynchronousCallbackResult(result: unknown, label: string): void {
-  if (
-    result &&
-    (typeof result === "object" || typeof result === "function") &&
-    typeof (result as { then?: unknown }).then === "function"
-  ) {
-    void Promise.resolve(result).catch(() => undefined);
-    throw new Error(`${label} must be synchronous.`);
-  }
-}
-
-function isUnsupportedDirectorySyncError(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
-  return (
-    code === "EINVAL" ||
-    code === "ENOTSUP" ||
-    code === "ENOSYS" ||
-    (process.platform === "win32" && (code === "EISDIR" || code === "EPERM" || code === "EACCES"))
+  const publication = await copySqliteFile(
+    options.sourcePath,
+    options.targetPath,
+    options.sourceIdentity,
   );
-}
-
-export async function syncDirectoryBestEffort(directoryPath: string): Promise<void> {
-  const handle = await fs.open(directoryPath, "r").catch((error: unknown) => {
-    if (isUnsupportedDirectorySyncError(error)) {
-      return undefined;
-    }
-    throw error;
-  });
-  if (!handle) {
-    return;
-  }
+  const snapshot = openNodeSqliteDatabase(options.targetPath);
+  let userVersion: number;
   try {
-    await handle.sync();
-  } catch (error) {
-    if (!isUnsupportedDirectorySyncError(error)) {
-      throw error;
+    configureSqliteSnapshotPragmas(snapshot);
+    if (options.integrity) {
+      assertSqliteIntegrity(snapshot, options.targetPath, options.integrity);
     }
+    userVersion = readSqliteUserVersion(snapshot);
   } finally {
-    await handle.close();
+    snapshot.close();
   }
+  const identity = await fs.lstat(options.targetPath, { bigint: true });
+  if (!sameFileIdentity(publication, identity) || identity.size !== options.sourceIdentity.size) {
+    throw new Error(`SQLite snapshot file changed: ${options.targetPath}`);
+  }
+  await syncFile(options.targetPath);
+  const content = await hashPublishedFile(options.targetPath, identity);
+  return { path: options.targetPath, userVersion, ...content };
 }
 
-function isLinkFallbackError(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
-  return (
-    code === "EPERM" ||
-    code === "EXDEV" ||
-    code === "ENOTSUP" ||
-    code === "EOPNOTSUPP" ||
-    code === "ENOSYS"
-  );
-}
-
-/**
- * Publish the exact bytes of one already-verified SQLite file without reopening
- * its pathname during the copy. The target is always created exclusively.
- */
 export async function publishVerifiedSqliteFile(
   options: PublishVerifiedSqliteFileOptions,
-): Promise<void> {
-  await assertTargetAbsent(options.targetPath);
-  const targetDirectory = path.dirname(options.targetPath);
-  const stagingDir = await createPrivateSqliteTempDirectory(
-    targetDirectory,
-    `.sqlite-publish-${randomUUID()}-`,
+): Promise<void | SqliteReplacementReceipt> {
+  return publishSqliteFile(options, false);
+}
+
+export async function prepareVerifiedSqliteFile(options: PublishVerifiedSqliteFileOptions) {
+  const directory = await createPrivateSqliteTempDirectory(
+    path.dirname(options.targetPath),
+    ".sqlite-publish-prepared-",
   );
+  const directoryIdentity = await fs.lstat(directory, { bigint: true });
+  const sourcePath = path.join(directory, "database.sqlite");
+  const cleanup = () => removePublicationStagingDirectory(directory, directoryIdentity);
+  try {
+    let sourceIdentity: BigIntStats | undefined;
+    await publishVerifiedSqliteFile({
+      ...options,
+      targetPath: sourcePath,
+      replaceExisting: undefined,
+      afterPublish: (guard) => {
+        assertSynchronousCallbackResult(
+          options.afterPublish?.(guard),
+          "SQLite after-publication guard",
+        );
+        sourceIdentity = fsSync.lstatSync(sourcePath, { bigint: true });
+        guard.assertTargetUnchanged();
+      },
+    });
+    if (!sourceIdentity) {
+      throw new Error(`SQLite prepared image was not published: ${sourcePath}`);
+    }
+    const preparedIdentity = sourceIdentity;
+    return {
+      path: sourcePath,
+      cleanup,
+      publish: () =>
+        publishSqliteFile({ ...options, sourcePath, sourceIdentity: preparedIdentity }, "prepared"),
+    };
+  } catch (error) {
+    try {
+      await cleanup();
+    } catch (cleanupError) {
+      throw createSqliteLifecycleAggregateError(
+        [error, cleanupError],
+        "SQLite output preparation and cleanup both failed",
+        error,
+      );
+    }
+    throw error;
+  }
+}
+
+async function publishSqliteFile(
+  options: PublishVerifiedSqliteFileOptions,
+  consumeOwnedSource: boolean | "prepared",
+  deferral?: { deferredIdentity?: BigIntStats },
+): Promise<void | SqliteReplacementReceipt> {
+  const replacement = options.replaceExisting;
+  if (replacement) {
+    if (process.platform === "win32") {
+      throw new Error("Atomic SQLite replacement is unsupported on this platform");
+    }
+    assertExpectedContent(
+      hashPublishedFileSync(options.targetPath, replacement.expectedIdentity),
+      replacement.expectedContent,
+      options.targetPath,
+    );
+  } else {
+    await assertTargetAbsent(options.targetPath);
+  }
+  const targetDirectory = path.resolve(path.dirname(options.targetPath));
+  const targetDirectoryPin = await pinDirectory(targetDirectory, {
+    label: "SQLite publication directory",
+  });
+  const targetDirectoryReceipt = targetDirectoryPin.receipt;
+  let stagingDir: string;
+  try {
+    stagingDir =
+      consumeOwnedSource === "prepared"
+        ? path.dirname(options.sourcePath)
+        : await createPrivateSqliteTempDirectory(targetDirectory, ".sqlite-publish-");
+  } catch (error) {
+    await targetDirectoryPin.close().catch(() => undefined);
+    throw error;
+  }
   const stagedPath = path.join(stagingDir, "database.sqlite");
-  let stagingIdentity: Stats | undefined;
+  let stagingIdentity: BigIntStats | undefined;
   let source: FileHandle | undefined;
   let target: FileHandle | undefined;
   let targetPinFileDescriptor: number | undefined;
-  let verifiedStagedIdentity: Stats | undefined;
-  let linkedCandidateIdentity: Stats | undefined;
-  let publishedIdentity: Stats | undefined;
-  let ownershipPinned = false;
-  let hardLinkCreated = false;
+  let publishedIdentity: FileIdentityStat | undefined;
+  let publishedStat: Stats | BigIntStats | undefined;
+  let replacementAttempt: SqliteReplacementReceipt | undefined;
+  let publishedByHardlink = false;
   try {
-    stagingIdentity = await fs.lstat(stagingDir);
+    stagingIdentity = await fs.lstat(stagingDir, { bigint: true });
     await fs.chmod(stagingDir, 0o700);
     source = await fs.open(options.sourcePath, "r");
     await assertOpenFileIdentity(source, options.sourcePath, options.sourceIdentity);
-    const staged = await copyFileExclusive(source, stagedPath);
-    verifiedStagedIdentity = staged.identity;
+    const sourceIdentity = await source.stat({ bigint: true });
+    let staged: FileIdentityStat & { size: bigint };
+    let transferredOwnedImage = false;
+    if (consumeOwnedSource === "prepared") {
+      if (options.sourcePath !== stagedPath || sourceIdentity.dev !== stagingIdentity.dev) {
+        throw new Error(
+          `SQLite prepared image is not on its publication volume: ${options.sourcePath}`,
+        );
+      }
+      staged = sourceIdentity;
+    } else if (
+      consumeOwnedSource &&
+      sourceIdentity.dev !== 0n &&
+      sourceIdentity.ino !== 0n &&
+      sourceIdentity.dev === stagingIdentity.dev
+    ) {
+      const moved = await publishFileExclusive({
+        sourcePath: options.sourcePath,
+        targetPath: stagedPath,
+        expectedSourceIdentity: sourceIdentity,
+        strategy: "link-or-copy",
+      });
+      requireDirectorySync(moved.directorySync, "SQLite staging transfer directory");
+      const opened = fsSync.fstatSync(source.fd, { bigint: true });
+      const current = fsSync.lstatSync(options.sourcePath, { bigint: true });
+      if (
+        !current.isFile() ||
+        opened.dev === 0n ||
+        opened.ino === 0n ||
+        current.dev !== opened.dev ||
+        current.ino !== opened.ino
+      ) {
+        throw new Error(`SQLite snapshot source changed during transfer: ${options.sourcePath}`);
+      }
+      fsSync.unlinkSync(options.sourcePath);
+      const identity = await fs.lstat(stagedPath, { bigint: true });
+      if (
+        !sameFileIdentity(moved.exactIdentity, identity) ||
+        moved.identity.size !== Number(identity.size)
+      ) {
+        throw new Error(`SQLite snapshot staging file changed during transfer: ${stagedPath}`);
+      }
+      staged = { ...moved.exactIdentity, size: identity.size };
+      transferredOwnedImage = moved.method === "hardlink";
+    } else {
+      staged = await copyFileExclusive(
+        source,
+        options.sourcePath,
+        stagedPath,
+        options.expectedContent,
+        options.beforeByteCopy,
+      );
+    }
     const expectedContent = options.expectedContent;
-    assertExpectedContent(staged.content, expectedContent, options.targetPath);
     await source.close();
     source = undefined;
 
     await options.validatePublished?.(stagedPath);
-    const validatedContent = await hashPublishedFile(stagedPath, staged.identity);
-    assertExpectedContent(validatedContent, expectedContent, options.targetPath);
+    if (!transferredOwnedImage) {
+      const validatedContent = await hashPublishedFile(stagedPath, staged);
+      assertExpectedContent(validatedContent, expectedContent, options.targetPath);
+    }
     await options.beforePublish?.();
-    await assertTargetAbsent(options.targetPath);
-    let usedHardLink = false;
-    try {
-      await fs.link(stagedPath, options.targetPath);
-      usedHardLink = true;
-      hardLinkCreated = true;
-    } catch (error) {
-      if (!isLinkFallbackError(error)) {
+    if (!replacement) {
+      await assertTargetAbsent(options.targetPath);
+    }
+    const stagedStatOptions = { bigint: true } as const;
+    const currentStagedIdentity = await fs.lstat(stagedPath, stagedStatOptions);
+    if (!sameFileStatFingerprint(staged, currentStagedIdentity)) {
+      throw new Error(`SQLite snapshot staging file changed during publication: ${stagedPath}`);
+    }
+    if (replacement) {
+      const directoryIdentity = await fs.lstat(targetDirectory, { bigint: true });
+      if (directoryIdentity.dev !== currentStagedIdentity.dev) {
+        throw new Error("Atomic SQLite replacement requires a same-volume prepared image");
+      }
+      const durability = await syncDirectory(targetDirectoryReceipt);
+      if (durability.status !== "synced") {
+        throw new Error("Atomic SQLite replacement requires directory synchronization");
+      }
+      assertExpectedContent(
+        hashPublishedFileSync(options.targetPath, replacement.expectedIdentity),
+        replacement.expectedContent,
+        options.targetPath,
+      );
+      assertExpectedContent(
+        hashPublishedFileSync(stagedPath, currentStagedIdentity),
+        expectedContent,
+        stagedPath,
+      );
+      assertSynchronousCallbackResult(replacement.assertCustody(), "SQLite replacement custody");
+      replacementAttempt = {
+        targetPath: options.targetPath,
+        identity: currentStagedIdentity,
+        ...expectedContent,
+      };
+      fsSync.renameSync(stagedPath, options.targetPath);
+      publishedIdentity = currentStagedIdentity;
+      publishedStat = currentStagedIdentity;
+    } else {
+      try {
+        const publication = await publishFileExclusive({
+          sourcePath: stagedPath,
+          targetPath: options.targetPath,
+          expectedSourceIdentity: currentStagedIdentity,
+          strategy:
+            options.requireAtomicPublication || consumeOwnedSource === "prepared"
+              ? "link-required"
+              : "link-or-copy",
+        });
+        publishedByHardlink = publication.method === "hardlink";
+        publishedIdentity = publication.exactIdentity;
+        publishedStat = publication.identity;
+        requireDirectorySync(publication.directorySync, "File publication directory");
+      } catch (error) {
+        const details = getPublishFileExclusiveFailureDetails(error);
+        const stagedAfterFailure = details?.targetCreated
+          ? await fs.lstat(stagedPath, stagedStatOptions).catch(() => undefined)
+          : undefined;
+        const stagedPathChanged =
+          !stagedAfterFailure || !sameFileStatFingerprint(staged, stagedAfterFailure);
+        if (options.requireAtomicPublication && isHardlinkFallbackError(error)) {
+          throw new Error(
+            `Atomic SQLite publication requires hard-link support in ${targetDirectory}.`,
+            { cause: error },
+          );
+        }
+        if (details?.targetCreated) {
+          const changed = stagedPathChanged ? "staging file" : "target";
+          throw new Error(
+            `SQLite snapshot ${changed} changed during publication: ${options.targetPath}`,
+            { cause: error },
+          );
+        }
         throw error;
       }
-      if (options.requireAtomicPublication) {
-        throw new Error(
-          `Atomic SQLite publication requires hard-link support in ${targetDirectory}.`,
-          { cause: error },
-        );
-      }
-      const stagedSource = await fs.open(stagedPath, "r");
-      try {
-        const copied = await copyFileExclusive(stagedSource, options.targetPath);
-        publishedIdentity = copied.identity;
-        assertExpectedContent(copied.content, expectedContent, options.targetPath);
-      } finally {
-        await stagedSource.close();
-      }
-    }
-    if (usedHardLink) {
-      target = await fs.open(options.targetPath, "r");
-      const linkedIdentity = await target.stat();
-      linkedCandidateIdentity = linkedIdentity;
-      const currentTargetIdentity = await fs.lstat(options.targetPath);
-      const currentStagedIdentity = await fs.lstat(stagedPath);
-      if (!sameFileIdentity(linkedIdentity, currentTargetIdentity)) {
-        throw new Error(`SQLite snapshot target changed during publication: ${options.targetPath}`);
-      }
-      const matchesVerifiedStaging = sameFileIdentity(staged.identity, linkedIdentity);
-      const matchesCurrentStaging = sameFileIdentity(currentStagedIdentity, linkedIdentity);
-      if (matchesVerifiedStaging || matchesCurrentStaging) {
-        // The target handle pins exactly what link() published for ownership-safe cleanup.
-        publishedIdentity = linkedIdentity;
-        ownershipPinned = true;
-      }
-      if (!matchesCurrentStaging) {
-        throw new Error(`SQLite snapshot staging path changed after publication: ${stagedPath}`);
-      }
-      if (!matchesVerifiedStaging) {
-        throw new Error(
-          `SQLite snapshot staging file changed during publication: ${options.targetPath}`,
-        );
-      }
-    }
-    if (!publishedIdentity) {
-      throw new Error(`SQLite snapshot target was not published: ${options.targetPath}`);
     }
     const initialPublishedIdentity = publishedIdentity;
-    target ??= await fs.open(options.targetPath, "r");
+    target = await fs.open(options.targetPath, "r");
     await assertOpenFileIdentity(target, options.targetPath, initialPublishedIdentity);
-    ownershipPinned = true;
-    await syncDirectoryBestEffort(targetDirectory);
-    await fs.unlink(stagedPath);
-    const expectedIdentity = await target.stat();
+    if (!replacement) {
+      await fs.unlink(stagedPath);
+    }
+    const expectedIdentity = await target.stat({ bigint: true });
     publishedIdentity = expectedIdentity;
-    await fs.rmdir(stagingDir);
-    await syncDirectoryBestEffort(targetDirectory);
-    const linkedContent = await hashOpenPublishedFile(target, options.targetPath, expectedIdentity);
-    assertExpectedContent(linkedContent, expectedContent, options.targetPath);
+    publishedStat = expectedIdentity;
+    const hardlinkOnly = transferredOwnedImage && publishedByHardlink && !replacement;
+    const deferContentCheck = deferral !== undefined && hardlinkOnly && !options.afterPublish;
+    let publishedContent = expectedContent;
+    if (!deferContentCheck) {
+      publishedContent = await hashOpenPublishedFile(target, options.targetPath, expectedIdentity);
+      assertExpectedContent(publishedContent, expectedContent, options.targetPath);
+    }
     await target.close();
     target = undefined;
-    ownershipPinned = false;
+    await removePublicationStagingDirectory(stagingDir, stagingIdentity);
+    requireDirectorySync(
+      await syncDirectory(targetDirectoryReceipt),
+      "SQLite publication directory",
+    );
     targetPinFileDescriptor = fsSync.openSync(options.targetPath, "r");
     assertOpenFileIdentitySync(targetPinFileDescriptor, options.targetPath, expectedIdentity);
-    ownershipPinned = true;
 
     const guard: PublishedSqliteFileGuard = {
       assertTargetMatchesExpectedContent: (finalCheck) => {
         const content = hashPublishedFileSync(options.targetPath, expectedIdentity);
         assertExpectedContent(content, expectedContent, options.targetPath);
         assertSynchronousCallbackResult(finalCheck?.(), "SQLite publication final check");
-        assertPublishedFileIdentitySync(options.targetPath, expectedIdentity);
+        assertPublishedFileIdentitySync(options.targetPath, expectedIdentity, expectedContent);
       },
       assertTargetUnchanged: (finalCheck) => {
-        assertPublishedFileIdentitySync(options.targetPath, expectedIdentity);
+        assertPublishedFileIdentitySync(options.targetPath, expectedIdentity, expectedContent);
         assertSynchronousCallbackResult(finalCheck?.(), "SQLite publication final check");
-        assertPublishedFileIdentitySync(options.targetPath, expectedIdentity);
+        assertPublishedFileIdentitySync(options.targetPath, expectedIdentity, expectedContent);
+        return { stat: expectedIdentity, content: publishedContent };
       },
     };
     if (options.afterPublish) {
@@ -675,57 +407,39 @@ export async function publishVerifiedSqliteFile(
     }
     fsSync.closeSync(targetPinFileDescriptor);
     targetPinFileDescriptor = undefined;
-    ownershipPinned = false;
-  } catch (error) {
-    if (!publishedIdentity && hardLinkCreated && verifiedStagedIdentity) {
-      const currentTargetIdentity = await fs.lstat(options.targetPath).catch(() => undefined);
-      const currentStagedIdentity = await fs.lstat(stagedPath).catch(() => undefined);
-      const targetMatchesStaging =
-        currentTargetIdentity &&
-        currentStagedIdentity &&
-        sameFileIdentity(currentTargetIdentity, currentStagedIdentity);
-      const targetMatchesVerified =
-        currentTargetIdentity && sameFileIdentity(currentTargetIdentity, verifiedStagedIdentity);
-      if (targetMatchesStaging || targetMatchesVerified) {
-        publishedIdentity = currentTargetIdentity;
-        ownershipPinned = Boolean(targetMatchesStaging);
-      }
+    if (deferral && deferContentCheck) {
+      deferral.deferredIdentity = expectedIdentity;
     }
-    if (!publishedIdentity && target && linkedCandidateIdentity && verifiedStagedIdentity) {
-      const currentTargetIdentity = await fs.lstat(options.targetPath).catch(() => undefined);
-      const currentStagedIdentity = await fs.lstat(stagedPath).catch(() => undefined);
-      const targetStillMatches =
-        currentTargetIdentity && sameFileIdentity(currentTargetIdentity, linkedCandidateIdentity);
-      const targetCameFromStaging =
-        (currentStagedIdentity &&
-          sameFileIdentity(currentStagedIdentity, linkedCandidateIdentity)) ||
-        sameFileIdentity(verifiedStagedIdentity, linkedCandidateIdentity);
-      if (targetStillMatches && targetCameFromStaging) {
-        publishedIdentity = linkedCandidateIdentity;
-        ownershipPinned = true;
-      }
+    if (replacementAttempt) {
+      return { ...replacementAttempt, identity: expectedIdentity };
+    }
+  } catch (error) {
+    if (replacementAttempt) {
+      throw new SqliteReplacementOutcomeUnknownError(replacementAttempt, error);
     }
     if (target && publishedIdentity) {
-      const openedIdentity = await target.stat().catch(() => undefined);
+      const openedIdentity = await target.stat({ bigint: true }).catch(() => undefined);
       if (openedIdentity && sameFileIdentity(openedIdentity, publishedIdentity)) {
         publishedIdentity = openedIdentity;
-        ownershipPinned = true;
+        publishedStat = openedIdentity;
       }
     }
-    if (publishedIdentity) {
+    if (publishedIdentity && publishedStat && consumeOwnedSource !== "prepared") {
       const removed = removePublishedTargetIfOwned(
         options.targetPath,
         publishedIdentity,
-        !ownershipPinned,
+        publishedStat,
       );
       if (removed) {
-        await syncDirectoryBestEffort(targetDirectory).catch(() => undefined);
+        await syncDirectory(targetDirectoryReceipt).catch(() => undefined);
       }
     }
-    if (stagingIdentity) {
-      await removePublicationStagingDirectory(stagingDir, stagingIdentity).catch(() => undefined);
-    } else {
-      await fs.rmdir(stagingDir).catch(() => undefined);
+    if (consumeOwnedSource !== "prepared") {
+      if (stagingIdentity) {
+        await removePublicationStagingDirectory(stagingDir, stagingIdentity).catch(() => undefined);
+      } else {
+        await fs.rmdir(stagingDir).catch(() => undefined);
+      }
     }
     throw error;
   } finally {
@@ -738,116 +452,220 @@ export async function publishVerifiedSqliteFile(
     if (source) {
       await source.close().catch(() => undefined);
     }
+    await targetDirectoryPin.close().catch(() => undefined);
   }
 }
 
-async function removePublicationStagingDirectory(
-  stagingDir: string,
-  expectedIdentity: Stats,
-): Promise<void> {
-  const currentIdentity = await fs.lstat(stagingDir).catch(() => undefined);
-  if (!currentIdentity) {
-    return;
-  }
-  if (!currentIdentity.isDirectory() || !sameFileIdentity(expectedIdentity, currentIdentity)) {
-    throw new Error(`SQLite publication staging directory changed: ${stagingDir}`);
-  }
-  const entries = await fs.readdir(stagingDir, { withFileTypes: true });
-  if (
-    entries.length > 1 ||
-    entries.some((entry) => entry.name !== "database.sqlite" || !entry.isFile())
-  ) {
-    throw new Error(`SQLite publication staging directory has unexpected contents: ${stagingDir}`);
-  }
-  const stagedEntry = entries[0];
-  if (stagedEntry) {
-    await fs.unlink(path.join(stagingDir, stagedEntry.name));
-  }
-  await fs.rmdir(stagingDir);
-}
-
-/**
- * Compact one SQLite database into a fresh private file and verify the result.
- *
- * The source and output both receive full structural, index, and foreign-key
- * checks. Only a fully verified, synced snapshot is published to the target.
- */
 export async function createVerifiedSqliteSnapshot(
   options: CreateVerifiedSqliteSnapshotOptions,
 ): Promise<VerifiedSqliteSnapshot> {
-  await assertRegularSourceFile(options.sourcePath);
-  await assertTargetAbsent(options.targetPath);
+  const retained = options.sourceAcquisition?.preparedSource;
+  const cleanupOptions = { cleanupFailure: options.sourceAcquisition?.cleanupFailure };
+  const create = async () => {
+    const sourcePath = options.sourceAcquisition
+      ? await fs.realpath(options.sourcePath)
+      : options.sourcePath;
+    await assertRegularSourceFile(sourcePath, options.requireNonEmptySource === true);
+    await assertTargetAbsent(options.targetPath);
+    const acquireSource = async <T>(prepare: () => Promise<T>): Promise<T> => {
+      const sourceBytes = options.onStage ? (await fs.stat(sourcePath)).size : 0;
+      options.onStage?.("source-acquisition", "start", sourceBytes);
+      return await prepare();
+    };
+    const reportAcquired = async (privateSourcePath: string) => {
+      if (options.onStage) {
+        options.onStage("source-acquisition", "done", (await fs.stat(privateSourcePath)).size);
+      }
+    };
 
-  const stagingDir = await createPrivateSqliteTempDirectory(
-    path.dirname(options.targetPath),
-    ".sqlite-snapshot-",
-  );
-  await fs.chmod(stagingDir, 0o700);
-  const stagedPath = path.join(stagingDir, "database.sqlite");
-  const sqlite = requireNodeSqlite();
-  let stagedIdentity: Stats | undefined;
-  try {
-    const source = new sqlite.DatabaseSync(options.sourcePath, {
-      allowExtension: true,
-      readOnly: true,
-    });
-    try {
-      source.exec("PRAGMA busy_timeout = 30000; PRAGMA trusted_schema = OFF;");
-      await loadSqliteVecExtension({ db: source });
-      assertSqliteIntegrity(source, options.sourcePath);
-      options.validate?.(source, options.sourcePath);
-      source.prepare("VACUUM INTO ?").run(stagedPath);
-    } finally {
-      source.close();
+    if (retained) {
+      const current = captureSqlitePrivateSnapshotFamily(
+        retained.prepared.location,
+        retained.family.root,
+      );
+      if (
+        sourcePath !== retained.sourcePath ||
+        current?.main !== retained.family.main ||
+        current?.wal !== retained.family.wal
+      ) {
+        throw new Error("SQLite snapshot prepared source changed before transfer");
+      }
+      return verifyAndPublishSqliteSnapshot(options, retained.prepared.location);
     }
 
+    if (options.preserveRowIds && !options.sourceAcquisition) {
+      const recordSourceIntegrity = captureSqliteMaintenanceIntegrity(
+        sourcePath,
+        options.integrity,
+      );
+      const prepared = await acquireSource(() =>
+        prepareSqliteReadOnlyLocation(sourcePath, { preserveSourceArtifacts: true }),
+      );
+      return withPreparedSqliteSnapshot(prepared, async (privateSourcePath) => {
+        await reportAcquired(privateSourcePath);
+        return verifyAndPublishSqliteSnapshot(options, privateSourcePath, recordSourceIntegrity);
+      });
+    }
+    if (options.sourceAcquisition) {
+      const acquisition = options.sourceAcquisition;
+      const prepared = await acquireSource(() =>
+        acquisition.preserveSourceArtifacts
+          ? prepareSqliteReadOnlyCopyInProcess(sourcePath, acquisition.stagingRoot)
+          : prepareSqliteReadOnlyLocationInProcess(
+              sourcePath,
+              acquisition.stagingRoot,
+              undefined,
+              options.onProgress,
+            ),
+      );
+      return withPreparedSqliteSnapshot(
+        prepared,
+        async (privateSourcePath) => {
+          await reportAcquired(privateSourcePath);
+          return verifyAndPublishSqliteSnapshot(options, privateSourcePath);
+        },
+        cleanupOptions,
+      );
+    }
+    const prepared = await acquireSource(() =>
+      withSqliteSnapshotSource(sourcePath, async (snapshotSourcePath) => {
+        const sourceBytes = options.onStage ? (await fs.stat(snapshotSourcePath)).size : 0;
+        options.onStage?.("online-copy", "start", sourceBytes);
+        return createOnlineReadOnlyBackup(
+          snapshotSourcePath,
+          path.dirname(options.targetPath),
+          undefined,
+          options.onProgress,
+        );
+      }),
+    ).catch((error: unknown) => {
+      throw new Error(
+        `SQLite database cannot be snapshotted safely: ${options.sourcePath}. ${formatErrorMessage(error)}`,
+        { cause: error },
+      );
+    });
+    return withPreparedSqliteSnapshot(prepared, async (privateSourcePath) => {
+      if (options.onStage) {
+        options.onStage("online-copy", "done", (await fs.stat(privateSourcePath)).size);
+      }
+      await reportAcquired(privateSourcePath);
+      return verifyAndPublishSqliteSnapshot(options, privateSourcePath);
+    });
+  };
+  return retained
+    ? withPreparedSqliteSnapshot(retained.prepared, create, cleanupOptions)
+    : create();
+}
+
+async function verifyAndPublishSqliteSnapshot(
+  options: CreateVerifiedSqliteSnapshotOptions,
+  privateSourcePath: string,
+  recordSourceIntegrity?: () => void,
+): Promise<VerifiedSqliteSnapshot> {
+  const stagingDir = path.dirname(privateSourcePath);
+  await fs.chmod(stagingDir, 0o700);
+  const stagedPath = privateSourcePath;
+  let outputPath = stagedPath;
+  let sourceBytes = 0;
+  let stagedIdentity: BigIntStats | undefined;
+  try {
+    await withSqliteSnapshotSource(
+      privateSourcePath,
+      async (snapshotSourcePath) => {
+        if (options.onStage) {
+          sourceBytes = (await fs.stat(snapshotSourcePath)).size;
+        }
+        const source = openNodeSqliteDatabase(snapshotSourcePath, {
+          readOnly: true,
+        });
+        try {
+          source.exec("PRAGMA busy_timeout = 30000; PRAGMA trusted_schema = OFF; BEGIN;");
+          try {
+            const autoVacuum =
+              options.preserveRowIds === true && !options.transform && !options.validate
+                ? source.prepare("PRAGMA auto_vacuum;").get()?.auto_vacuum
+                : undefined;
+            if (autoVacuum !== 0 && autoVacuum !== 2) {
+              options.onStage?.("source-integrity", "start", sourceBytes);
+              const { staleFts } = assertSqliteIntegrity(
+                source,
+                options.sourcePath,
+                options.integrity,
+              );
+              options.onStage?.("source-integrity", "done", sourceBytes);
+              if (!staleFts) {
+                recordSourceIntegrity?.();
+              }
+            }
+            options.validate?.(source, options.sourcePath);
+          } finally {
+            source.exec("ROLLBACK;");
+          }
+        } finally {
+          if (source.isOpen) {
+            source.close();
+          }
+        }
+      },
+      options.onStage
+        ? (phase, bytes) => options.onStage?.("source-acquisition", phase, bytes)
+        : undefined,
+    );
+
     await fs.chmod(stagedPath, 0o600);
-    const snapshot = new sqlite.DatabaseSync(stagedPath, { allowExtension: true });
+    const snapshot = openNodeSqliteDatabase(stagedPath);
     try {
-      snapshot.exec("PRAGMA busy_timeout = 30000; PRAGMA trusted_schema = OFF;");
-      await loadSqliteVecExtension({ db: snapshot });
+      configureSqliteSnapshotPragmas(snapshot);
       if (options.transform) {
         await options.transform(snapshot);
-        // A transform may delete sensitive rows. Compact again so the
-        // published artifact cannot retain their bytes in free pages.
-        snapshot.exec("VACUUM;");
       }
-      assertSqliteIntegrity(snapshot, options.targetPath);
-      options.validate?.(snapshot, options.targetPath);
+      if (!options.preserveRowIds) {
+        options.onStage?.("vacuum", "start", sourceBytes);
+        const compactedPath = path.join(stagingDir, "database.sqlite.partial");
+        snapshot.prepare("VACUUM INTO ?;").run(resolveSqliteFilesystemPath(compactedPath));
+        outputPath = compactedPath;
+        await fs.chmod(outputPath, 0o600);
+        options.onStage?.("vacuum", "done", (await fs.stat(outputPath)).size);
+      }
       const userVersion = readSqliteUserVersion(snapshot);
       snapshot.close();
-      await syncFile(stagedPath);
-      stagedIdentity = await fs.lstat(stagedPath);
-      const expectedContent = await hashPublishedFile(stagedPath, stagedIdentity);
-      await publishVerifiedSqliteFile({
-        sourceIdentity: stagedIdentity,
-        sourcePath: stagedPath,
-        targetPath: options.targetPath,
-        expectedContent,
-        beforePublish: options.beforePublish,
-        afterPublish: options.afterPublish,
-        validatePublished: async (publishedPath) => {
-          const published = new sqlite.DatabaseSync(publishedPath, {
-            allowExtension: true,
-            readOnly: true,
-          });
-          try {
-            published.exec("PRAGMA busy_timeout = 30000; PRAGMA trusted_schema = OFF;");
-            await loadSqliteVecExtension({ db: published });
-            assertSqliteIntegrity(published, options.targetPath);
-            options.validate?.(published, options.targetPath);
-            const publishedUserVersion = readSqliteUserVersion(published);
-            if (publishedUserVersion !== userVersion) {
-              throw new Error(
-                `SQLite snapshot user_version changed during publication: expected ${userVersion}, got ${publishedUserVersion}`,
-              );
+      await syncFile(outputPath);
+      stagedIdentity = await fs.lstat(outputPath, { bigint: true });
+      const publishedBytes = Number(stagedIdentity.size);
+      options.onStage?.("hash", "start", publishedBytes);
+      const expectedContent = await hashPublishedFile(outputPath, stagedIdentity);
+      options.onStage?.("hash", "done", publishedBytes);
+      const deferral: { deferredIdentity?: BigIntStats } | undefined =
+        options.deferPublishedContentCheck ? {} : undefined;
+      await publishSqliteFile(
+        {
+          sourceIdentity: stagedIdentity,
+          sourcePath: outputPath,
+          targetPath: options.targetPath,
+          expectedContent,
+          beforePublish: options.beforePublish,
+          afterPublish: options.afterPublish,
+          validatePublished: (publishedPath) => {
+            const published = openNodeSqliteDatabase(publishedPath, {
+              readOnly: true,
+            });
+            try {
+              published.exec("PRAGMA busy_timeout = 30000; PRAGMA trusted_schema = OFF;");
+              options.onStage?.("published-integrity", "start", publishedBytes);
+              assertSqliteIntegrity(published, options.targetPath, options.integrity);
+              options.onStage?.("published-integrity", "done", publishedBytes);
+              options.validate?.(published, options.targetPath);
+            } finally {
+              published.close();
             }
-          } finally {
-            published.close();
-          }
+          },
         },
-      });
-      return { path: options.targetPath, userVersion };
+        true,
+        deferral,
+      );
+      const receipt = { path: options.targetPath, userVersion, ...expectedContent };
+      const identity = deferral?.deferredIdentity;
+      return identity ? { ...receipt, deferredContentCheck: { identity } } : receipt;
     } finally {
       if (snapshot.isOpen) {
         snapshot.close();
@@ -858,8 +676,5 @@ export async function createVerifiedSqliteSnapshot(
       `SQLite database cannot be snapshotted safely: ${options.sourcePath}. ${formatErrorMessage(error)}`,
       { cause: error },
     );
-  } finally {
-    await fs.rm(stagingDir, { force: true, recursive: true }).catch(() => undefined);
   }
 }
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

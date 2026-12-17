@@ -1,162 +1,189 @@
-// Control UI module implements app scroll behavior.
+import { pruneMapToMaxSize } from "../../../../src/infra/map-size.ts";
+import { resolveScrollBehavior } from "../../lib/scroll-behavior.ts";
+import { normalizeDefaultMainSessionAliasForUi } from "../../lib/sessions/session-key.ts";
+import {
+  CHAT_TRANSCRIPT_END_THRESHOLD_PX,
+  type ChatSessionScrollPosition,
+} from "./components/chat-transcript-scroll-events.ts";
 import type { RenderLifecycle } from "./render-lifecycle.ts";
+import { getSessionCacheValue, setSessionCacheValue } from "./session-cache.ts";
 
-/** Distance (px) from the bottom within which we consider the user "near bottom". */
-const NEAR_BOTTOM_THRESHOLD = 450;
-const LATEST_MESSAGE_THRESHOLD = 1;
-const FOLLOW_REACQUIRE_THRESHOLD = 8;
+const MAX_CACHED_TRANSCRIPT_SCROLL_PANES = 8;
 
-type ChatScrollHost = {
-  renderLifecycle: RenderLifecycle;
-  querySelector: (selectors: string) => Element | null;
-  chatScrollCommitCleanup: (() => void) | null;
-  chatScrollFrame: number | null;
-  chatScrollGuardFrame: number | null;
-  chatScrollGeneration: number;
+const transcriptScrollTopByPane = new Map<string, Map<string, ChatSessionScrollPosition>>();
+
+function getPaneScrollTops(paneId: string): Map<string, ChatSessionScrollPosition> {
+  const existing = getSessionCacheValue(transcriptScrollTopByPane, paneId);
+  if (existing) {
+    return existing;
+  }
+  const created = new Map<string, ChatSessionScrollPosition>();
+  transcriptScrollTopByPane.set(paneId, created);
+  pruneMapToMaxSize(transcriptScrollTopByPane, MAX_CACHED_TRANSCRIPT_SCROLL_PANES);
+  return created;
+}
+
+export function getChatSessionScrollPosition(
+  paneId: string,
+  sessionKey: string,
+): ChatSessionScrollPosition | undefined {
+  return getSessionCacheValue(
+    getPaneScrollTops(paneId),
+    normalizeDefaultMainSessionAliasForUi(sessionKey) || sessionKey,
+  );
+}
+
+export function saveChatSessionScrollPosition(
+  paneId: string,
+  sessionKey: string,
+  position: ChatSessionScrollPosition,
+): void {
+  setSessionCacheValue(
+    getPaneScrollTops(paneId),
+    normalizeDefaultMainSessionAliasForUi(sessionKey) || sessionKey,
+    {
+      scrollTop: Math.max(0, position.scrollTop),
+      anchorToEnd: position.anchorToEnd,
+    },
+  );
+}
+
+export type ChatScrollHost = {
+  renderLifecycle: Pick<RenderLifecycle, "afterCommit">;
   chatLastScrollTop: number;
   chatLastScrollHeight?: number;
   chatHasAutoScrolled: boolean;
-  chatUserNearBottom: boolean;
   chatFollowLocked: boolean;
+  chatReadingHistory: boolean;
   chatNewMessagesBelow: boolean;
-  chatIsProgrammaticScroll: boolean;
-  chatProgrammaticScrollTarget: number;
-  chatScrollToEnd?: (options: { behavior?: ScrollBehavior }) => void;
+  chatIsProgrammaticScroll?: () => boolean;
+  chatIsMaintenanceScroll?: () => boolean;
+  chatIsTranscriptFiltered?: () => boolean;
+  chatScrollElement?: () => HTMLElement | null;
+  chatScrollToEnd?: (options: ChatScrollToEndOptions) => boolean;
+  chatCancelScroll?: () => void;
 };
 
-function queryHost(host: Partial<ChatScrollHost>, selectors: string): Element | null {
-  return typeof host.querySelector === "function" ? host.querySelector(selectors) : null;
-}
+export type ChatScrollToEndOptions = {
+  behavior?: ScrollBehavior;
+  source?: "auto" | "manual";
+};
 
 type ChatScrollOptions = {
   contentChanged?: boolean;
   source?: "auto" | "manual" | "resize";
 };
 
-function cancelCommittedChatScroll(host: ChatScrollHost): void {
-  if (host.chatScrollFrame != null) {
-    cancelAnimationFrame(host.chatScrollFrame);
-    host.chatScrollFrame = null;
-  }
-  if (host.chatScrollGuardFrame != null) {
-    cancelAnimationFrame(host.chatScrollGuardFrame);
-    host.chatScrollGuardFrame = null;
-  }
-  host.chatIsProgrammaticScroll = false;
+type PendingChatScroll = { manual: boolean; cancel: () => void };
+const pendingChatScrolls = new WeakMap<ChatScrollHost, PendingChatScroll>();
+
+export function hasPendingManualChatScroll(host: ChatScrollHost): boolean {
+  return pendingChatScrolls.get(host)?.manual ?? false;
+}
+
+export function canAutoFollowChat(host: ChatScrollHost): boolean {
+  return !host.chatFollowLocked && !hasPendingManualChatScroll(host);
 }
 
 export function cancelChatScroll(host: ChatScrollHost): void {
-  host.chatScrollGeneration += 1;
-  host.chatScrollCommitCleanup?.();
-  host.chatScrollCommitCleanup = null;
-  cancelCommittedChatScroll(host);
+  pendingChatScrolls.get(host)?.cancel();
 }
 
-function setNewMessagesBelow(host: ChatScrollHost, next: boolean): void {
-  if (host.chatNewMessagesBelow === next) {
+function queueChatScroll(
+  host: ChatScrollHost,
+  force: boolean,
+  smooth: boolean,
+  options: ChatScrollOptions,
+  committed: boolean,
+): void {
+  if (options.source !== "manual" && pendingChatScrolls.get(host)?.manual) {
     return;
   }
-  host.chatNewMessagesBelow = next;
-  // Scroll effects run after the render that caused them. Publish the semantic
-  // state transition so the indicator cannot wait for an unrelated update.
-  host.renderLifecycle.invalidate();
-}
-
-function scheduleProgrammaticScrollGuardClear(
-  host: ChatScrollHost,
-  generation: number,
-  target: HTMLElement,
-  waitForTarget: boolean,
-): void {
-  if (host.chatScrollGuardFrame != null) {
-    cancelAnimationFrame(host.chatScrollGuardFrame);
-  }
-  const check = () => {
-    host.chatScrollGuardFrame = null;
-    if (generation !== host.chatScrollGeneration) {
-      return;
-    }
-    const distanceFromBottom = target.scrollHeight - target.scrollTop - target.clientHeight;
-    if (waitForTarget && distanceFromBottom > LATEST_MESSAGE_THRESHOLD) {
-      host.chatScrollGuardFrame = requestAnimationFrame(check);
-      return;
-    }
-    host.chatIsProgrammaticScroll = false;
+  cancelChatScroll(host);
+  let frame: number | null = null;
+  let cancelCommit: (() => void) | undefined;
+  const request: PendingChatScroll = {
+    manual: options.source === "manual",
+    cancel: () => {
+      if (pendingChatScrolls.get(host) !== request) {
+        return;
+      }
+      pendingChatScrolls.delete(host);
+      cancelCommit?.();
+      if (frame !== null) {
+        cancelAnimationFrame(frame);
+      }
+    },
   };
-  host.chatScrollGuardFrame = requestAnimationFrame(check);
+  pendingChatScrolls.set(host, request);
+  const enqueue = (complete?: () => void) => {
+    const apply = () => {
+      if (pendingChatScrolls.get(host) !== request) {
+        return;
+      }
+      pendingChatScrolls.delete(host);
+      complete?.();
+      const target = host.chatScrollElement?.();
+      if (!target) {
+        return;
+      }
+      const scrollHeight = target.scrollHeight;
+      const distanceFromBottom = scrollHeight - target.scrollTop - target.clientHeight;
+      const contentGrew = scrollHeight > (host.chatLastScrollHeight ?? 0) + 1;
+      host.chatLastScrollHeight = scrollHeight;
+      const contentChanged = options.contentChanged ?? options.source !== "resize";
+      const manualScroll = options.source === "manual";
+
+      const effectiveForce = force && !host.chatHasAutoScrolled;
+      const shouldStick = manualScroll || effectiveForce || !host.chatFollowLocked;
+
+      if (!shouldStick) {
+        if (contentChanged || (options.source === "resize" && contentGrew)) {
+          host.chatNewMessagesBelow = true;
+        }
+        return;
+      }
+      const behavior = resolveScrollBehavior(smooth ? "smooth" : "auto");
+      if (
+        !host.chatScrollToEnd?.({
+          behavior,
+          source: manualScroll ? "manual" : "auto",
+        })
+      ) {
+        return;
+      }
+      if (effectiveForce) {
+        host.chatHasAutoScrolled = true;
+      }
+      host.chatFollowLocked = false;
+      host.chatNewMessagesBelow = false;
+      if (manualScroll && distanceFromBottom <= CHAT_TRANSCRIPT_END_THRESHOLD_PX) {
+        updateChatScrollPosition(host, target, true);
+      }
+    };
+    frame = requestAnimationFrame(() => {
+      if (request.manual && smooth && resolveScrollBehavior() === "smooth") {
+        frame = requestAnimationFrame(apply);
+      } else {
+        apply();
+      }
+    });
+    return request.cancel;
+  };
+  if (committed) {
+    enqueue();
+  } else {
+    cancelCommit = host.renderLifecycle.afterCommit(enqueue, request.cancel);
+  }
 }
 
-function pickScrollTarget(host: ChatScrollHost): HTMLElement | null {
-  return queryHost(host, ".chat-thread") as HTMLElement | null;
-}
-
-/** Schedule layout work when the caller already runs after the DOM commit. */
 export function scheduleCommittedChatScroll(
   host: ChatScrollHost,
   force = false,
   smooth = false,
   options: ChatScrollOptions = {},
 ): void {
-  cancelCommittedChatScroll(host);
-  const generation = host.chatScrollGeneration;
-  host.chatScrollFrame = requestAnimationFrame(() => {
-    host.chatScrollFrame = null;
-    if (generation !== host.chatScrollGeneration) {
-      return;
-    }
-    const target = pickScrollTarget(host);
-    if (!target) {
-      return;
-    }
-    const distanceFromBottom = target.scrollHeight - target.scrollTop - target.clientHeight;
-    const contentGrew = target.scrollHeight > (host.chatLastScrollHeight ?? 0) + 1;
-    host.chatLastScrollHeight = target.scrollHeight;
-    const contentChanged = options.contentChanged ?? options.source !== "resize";
-    const manualScroll = options.source === "manual";
-
-    // force=true only overrides when we haven't auto-scrolled yet (initial load).
-    // After initial load, respect the user's scroll position.
-    const effectiveForce = force && !host.chatHasAutoScrolled;
-    const shouldStick =
-      manualScroll ||
-      effectiveForce ||
-      (!host.chatFollowLocked &&
-        (host.chatUserNearBottom || distanceFromBottom < NEAR_BOTTOM_THRESHOLD));
-
-    if (!shouldStick) {
-      if (contentChanged || (options.source === "resize" && contentGrew)) {
-        setNewMessagesBelow(host, true);
-      }
-      return;
-    }
-    if (effectiveForce) {
-      host.chatHasAutoScrolled = true;
-    }
-    host.chatFollowLocked = false;
-    const smoothEnabled =
-      smooth &&
-      (typeof window === "undefined" ||
-        typeof window.matchMedia !== "function" ||
-        !window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-    const scrollTop = target.scrollHeight;
-    host.chatProgrammaticScrollTarget = scrollTop;
-    host.chatIsProgrammaticScroll = true;
-    if (host.chatScrollToEnd) {
-      host.chatScrollToEnd({ behavior: smoothEnabled ? "smooth" : "auto" });
-    } else if (typeof target.scrollTo === "function") {
-      target.scrollTo({ top: scrollTop, behavior: smoothEnabled ? "smooth" : "auto" });
-    } else {
-      target.scrollTop = scrollTop;
-    }
-    scheduleProgrammaticScrollGuardClear(
-      host,
-      generation,
-      target,
-      smoothEnabled || Boolean(host.chatScrollToEnd),
-    );
-    host.chatUserNearBottom = true;
-    setNewMessagesBelow(host, false);
-  });
+  queueChatScroll(host, force, smooth, options, true);
 }
 
 export function scheduleChatScroll(
@@ -165,20 +192,7 @@ export function scheduleChatScroll(
   smooth = false,
   options: ChatScrollOptions = {},
 ): void {
-  cancelChatScroll(host);
-  const generation = host.chatScrollGeneration;
-  let committed = false;
-  const cancelCommit = host.renderLifecycle.afterCommit(() => {
-    committed = true;
-    if (generation !== host.chatScrollGeneration) {
-      return;
-    }
-    host.chatScrollCommitCleanup = null;
-    scheduleCommittedChatScroll(host, force, smooth, options);
-  });
-  if (!committed) {
-    host.chatScrollCommitCleanup = cancelCommit;
-  }
+  queueChatScroll(host, force, smooth, options, false);
 }
 
 export function handleChatScroll(host: ChatScrollHost, event: Event): void {
@@ -186,47 +200,67 @@ export function handleChatScroll(host: ChatScrollHost, event: Event): void {
   if (!container) {
     return;
   }
+  updateChatScrollPosition(host, container);
+}
+
+export function handleChatScrollTakeover(host: ChatScrollHost, towardEnd?: boolean): void {
+  cancelChatScroll(host);
+  const container = host.chatScrollElement?.();
+  if (container) {
+    updateChatScrollPosition(host, container, towardEnd ?? "reader");
+  }
+}
+
+export function lockChatScroll(host: ChatScrollHost): void {
+  cancelChatScroll(host);
+  host.chatHasAutoScrolled = true;
+  host.chatFollowLocked = true;
+  host.chatCancelScroll?.();
+}
+
+function updateChatScrollPosition(
+  host: ChatScrollHost,
+  container: HTMLElement,
+  takeover?: boolean | "reader",
+): void {
   const scrollTop = Math.max(0, container.scrollTop);
   const delta = scrollTop - host.chatLastScrollTop;
   host.chatLastScrollTop = scrollTop;
   host.chatLastScrollHeight = container.scrollHeight;
-  // Ignore downward scroll events that we triggered, including intermediate
-  // smooth-scroll frames. A real user scroll-up must still pass through so
-  // streaming stops pinning them back to the bottom.
-  const isUserScrollUp = delta < 0;
-  if (host.chatIsProgrammaticScroll) {
-    if (!isUserScrollUp) {
-      return;
-    }
-    if (host.chatScrollGuardFrame != null) {
-      cancelAnimationFrame(host.chatScrollGuardFrame);
-      host.chatScrollGuardFrame = null;
-    }
-    host.chatIsProgrammaticScroll = false;
-  }
+  const isUserScrollUp = takeover !== undefined || (delta < 0 && !host.chatIsMaintenanceScroll?.());
   const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
-  if (isUserScrollUp && distanceFromBottom > FOLLOW_REACQUIRE_THRESHOLD) {
-    host.chatFollowLocked = true;
-  } else if (distanceFromBottom <= FOLLOW_REACQUIRE_THRESHOLD) {
-    host.chatFollowLocked = false;
+  if ((host.chatIsProgrammaticScroll?.() || host.chatIsMaintenanceScroll?.()) && !isUserScrollUp) {
+    if (distanceFromBottom <= CHAT_TRANSCRIPT_END_THRESHOLD_PX) {
+      host.chatNewMessagesBelow = false;
+    }
+    return;
   }
-  host.chatUserNearBottom = !host.chatFollowLocked && distanceFromBottom < NEAR_BOTTOM_THRESHOLD;
-
-  setNewMessagesBelow(
-    host,
-    container.scrollHeight - container.clientHeight > LATEST_MESSAGE_THRESHOLD &&
-      distanceFromBottom > LATEST_MESSAGE_THRESHOLD,
-  );
+  if (
+    (takeover === false && scrollTop > 0) ||
+    (isUserScrollUp && distanceFromBottom > CHAT_TRANSCRIPT_END_THRESHOLD_PX)
+  ) {
+    host.chatHasAutoScrolled = true;
+    host.chatFollowLocked = true;
+    host.chatReadingHistory = true;
+  } else if (
+    distanceFromBottom <= CHAT_TRANSCRIPT_END_THRESHOLD_PX &&
+    (delta > 0 || takeover === true) &&
+    !host.chatIsTranscriptFiltered?.()
+  ) {
+    host.chatFollowLocked = false;
+    host.chatReadingHistory = false;
+  }
+  host.chatNewMessagesBelow =
+    container.scrollHeight - container.clientHeight > CHAT_TRANSCRIPT_END_THRESHOLD_PX &&
+    distanceFromBottom > CHAT_TRANSCRIPT_END_THRESHOLD_PX;
 }
 
 export function resetChatScroll(host: ChatScrollHost): void {
   cancelChatScroll(host);
   host.chatHasAutoScrolled = false;
-  host.chatUserNearBottom = true;
   host.chatFollowLocked = false;
+  host.chatReadingHistory = false;
   host.chatLastScrollTop = 0;
   host.chatLastScrollHeight = 0;
   host.chatNewMessagesBelow = false;
-  host.chatIsProgrammaticScroll = false;
-  host.chatProgrammaticScrollTarget = 0;
 }

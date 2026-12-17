@@ -4,16 +4,39 @@ import {
   type ParsedIpAddress,
 } from "@openclaw/net-policy/ip";
 
-export function normalizeLowercaseStringOrEmpty(value: unknown): string {
-  return typeof value === "string" ? value.trim().toLowerCase() : "";
+export { normalizeLowercaseStringOrEmpty as normalizeGatewayErrorText } from "@openclaw/normalization-core/string-coerce";
+
+export function isGatewayClientStoppedError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return message === "gateway client stopped" || message === "Error: gateway client stopped";
 }
 
-export function isSensitiveUrlQueryParamName(key: string): boolean {
-  return /(?:token|password|secret|key|auth|credential)/iu.test(key);
+export function formatGatewayClientErrorForLog(err: unknown): string {
+  return String(err)
+    .replace(/\/\/([^@/?#\s]+)@/g, "//***:***@")
+    .replace(/(Authorization:\s*Bearer\s+)[^\s]+/giu, "$1***")
+    .replace(/([?&])([^=&\s]+)=([^&#\s"'<>)]*)/g, (match, prefix: string, key: string) =>
+      /(?:token|password|secret|key|auth|credential)/iu.test(key) ? `${prefix}${key}=***` : match,
+    );
 }
 
-export function normalizeFingerprint(fingerprint: string | undefined): string {
-  return (fingerprint ?? "").replaceAll(":", "").trim().toLowerCase();
+const SHA256_HEX_FINGERPRINT = /^[a-fA-F0-9]{64}$/u;
+const SHA256_COLON_FINGERPRINT = /^(?:[a-fA-F0-9]{2}:){31}[a-fA-F0-9]{2}$/u;
+
+export function normalizeTlsFingerprint(fingerprint: string | undefined): string {
+  const value = (fingerprint ?? "").trim().replace(/^sha256:/iu, "");
+  if (SHA256_HEX_FINGERPRINT.test(value)) {
+    return value.toLowerCase();
+  }
+  return SHA256_COLON_FINGERPRINT.test(value) ? value.replaceAll(":", "").toLowerCase() : "";
+}
+
+export function requireTlsFingerprint(fingerprint: string): string {
+  const normalized = normalizeTlsFingerprint(fingerprint);
+  if (!normalized) {
+    throw new Error("Invalid TLS fingerprint; expected a SHA-256 certificate fingerprint.");
+  }
+  return normalized;
 }
 
 export function parseHostForAddressChecks(
@@ -23,14 +46,16 @@ export function parseHostForAddressChecks(
     return null;
   }
   const normalizedHost = host.toLowerCase().trim();
-  const canonicalHost = normalizedHost.replace(/\.+$/, "");
+  let end = normalizedHost.length;
+  while (end > 0 && normalizedHost[end - 1] === ".") {
+    end -= 1;
+  }
+  const canonicalHost = normalizedHost.slice(0, end);
   if (canonicalHost === "localhost") {
     return { isLocalhost: true, unbracketedHost: canonicalHost };
   }
   return {
     isLocalhost: false,
-    // URL.hostname canonicalizes IPv6 with brackets in some call sites. Strip
-    // them before net.isIP so address checks do not fall back to hostname rules.
     unbracketedHost:
       normalizedHost.startsWith("[") && normalizedHost.endsWith("]")
         ? normalizedHost.slice(1, -1)

@@ -1,29 +1,31 @@
-// Public operation dispatcher. Parsing and mutation helpers live in focused modules.
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
-import { createAgent } from "../agents/agent-create.js";
 import { buildAgentMainSessionKey, normalizeAgentId } from "../routing/session-key.js";
 import type { RuntimeEnv } from "../runtime.js";
+import type { TuiBoundGateway } from "../tui/tui-types.js";
 import { resolveUserPath, shortenHomePath } from "../utils.js";
 import { t } from "../wizard/i18n/index.js";
-import { isReservedSystemAgentId } from "./agent-id.js";
+import { isReservedSystemAgentId, SYSTEM_AGENT_ID } from "./agent-id.js";
 import { SYSTEM_AGENT_AUDIT_STORE_LABEL } from "./audit.js";
+import {
+  redactSystemAgentConfig,
+  redactSystemAgentConfigPath,
+  resolveSystemAgentConfigSchema,
+} from "./config-redaction.js";
 import {
   CONFIG_GET_OUTPUT_MAX_CHARS,
   CONFIG_SCHEMA_CHILDREN_MAX,
   applyPersistentOperation,
-  assertConfigWriteDoesNotBypassInferenceVerification,
   createNoExitRuntime,
-  executePluginInstall,
   executeSetDefaultModel,
   executeSetup,
   formatChannelDocsUrl,
   formatConfigValidationLine,
   formatGatewayStatusLine,
+  getRegularAgentSetupNotice,
   isPluginBackingDefaultInferenceRoute,
   loadOverviewForOperation,
   readConfigFileSnapshotLazy,
   readConfigValueAtPath,
-  redactConfigValue,
   resolveChannelSetupState,
   resolveTuiAgentId,
   runConfigSetOperation,
@@ -32,26 +34,73 @@ import {
 } from "./operations-execution-helpers.js";
 import type { SystemAgentOperation, SystemAgentOperationResult } from "./operations-parse.js";
 
-const loadOverviewModule = async () => await import("./overview.js");
+const INTERACTIVE_SETUP_GUIDANCE = {
+  "skills-setup": [
+    "Skills setup needs an interactive session.",
+    "Run `openclaw setup` and say `configure skills`,",
+    "or run `openclaw configure --section skills` for the terminal wizard.",
+  ],
+  "search-setup": [
+    "Web search setup needs an interactive session.",
+    "Run `openclaw setup` and say `configure search`,",
+    "or run `openclaw configure --section web` for the masked terminal wizard.",
+  ],
+  "gateway-config-setup": [
+    "Gateway configuration needs an interactive session.",
+    "Run `openclaw setup` and say `configure gateway`,",
+    "or run `openclaw configure --section gateway` for the masked terminal wizard.",
+  ],
+  "memory-import": [
+    "Memory import needs an interactive session.",
+    "Open the Memory page in the Control UI,",
+    "or run `openclaw onboard` for the terminal wizard.",
+  ],
+};
 
-/** Execute a parsed OpenClaw operation after applying approval gates and audit logging. */
+function boundedPluginReadRuntime(runtime: RuntimeEnv): RuntimeEnv {
+  let remaining = CONFIG_GET_OUTPUT_MAX_CHARS;
+  const write = (sink: RuntimeEnv["log"], args: unknown[]) => {
+    if (remaining <= 0) {
+      return;
+    }
+    const text = args.join(" ");
+    const clipped = text.length >= remaining;
+    sink(
+      clipped
+        ? `${truncateUtf16Safe(text, remaining)}\n… (output limit reached; narrow the plugin search)`
+        : text,
+    );
+    remaining -= text.length + 1;
+  };
+  return {
+    ...runtime,
+    log: (...args) => write(runtime.log, args),
+    error: (...args) => write(runtime.error, args),
+  };
+}
+
 export async function executeSystemAgentOperation(
   operation: SystemAgentOperation,
   runtime: RuntimeEnv,
   opts: ExecuteOptions = {},
 ): Promise<SystemAgentOperationResult> {
+  const apply = (
+    auditOperation: string,
+    run: Parameters<typeof applyPersistentOperation>[0]["run"],
+  ) => applyPersistentOperation({ auditOperation, operation, runtime, opts, run });
   switch (operation.kind) {
+    case "template-review":
+    case "template-install": {
+      const { executeSystemAgentTemplateOperation } = await import("./template-operations.js");
+      return await executeSystemAgentTemplateOperation(operation, runtime, opts);
+    }
     case "none":
       runtime.log(operation.message);
       return { applied: false, exitsInteractive: operation.message.includes("Bye.") };
     case "overview": {
       const overview = await loadOverviewForOperation(opts.deps);
-      if (opts.deps?.formatOverview) {
-        runtime.log(opts.deps.formatOverview(overview));
-      } else {
-        const { formatSystemAgentOverview } = await loadOverviewModule();
-        runtime.log(formatSystemAgentOverview(overview));
-      }
+      const { formatSystemAgentOverview } = await import("./overview.js");
+      runtime.log(formatSystemAgentOverview(overview));
       return { applied: false };
     }
     case "agents": {
@@ -64,6 +113,8 @@ export async function executeSystemAgentOperation(
               agent.id,
               agent.isDefault ? "default" : undefined,
               agent.name ? `name=${agent.name}` : undefined,
+              `model=${agent.model ?? "not configured"}`,
+              agent.utilityModel ? `utility=${agent.utilityModel}` : undefined,
               agent.workspace
                 ? `workspace=${shortenHomePath(resolveUserPath(agent.workspace))}`
                 : undefined,
@@ -79,6 +130,8 @@ export async function executeSystemAgentOperation(
       runtime.log(
         [
           `Default model: ${overview.defaultModel ?? "not configured"}`,
+          ...(overview.setupModel ? [`Setup model: ${overview.setupModel}`] : []),
+          ...(overview.utilityModel ? [`Utility model: ${overview.utilityModel}`] : []),
           `Codex: ${overview.tools.codex.found ? "found" : "not found"}`,
           `Claude Code: ${overview.tools.claude.found ? "found" : "not found"}`,
           `Gemini CLI: ${overview.tools.gemini.found ? "found" : "not found"}`,
@@ -89,23 +142,15 @@ export async function executeSystemAgentOperation(
       return { applied: false };
     }
     case "plugin-list": {
-      const runPluginsList =
-        opts.deps?.runPluginsList ??
-        (async (pluginRuntime: RuntimeEnv) => {
-          const { runPluginsListCommand } = await import("../cli/plugins-list-command.js");
-          await runPluginsListCommand({}, pluginRuntime);
-        });
-      await runPluginsList(runtime);
+      const boundedRuntime = boundedPluginReadRuntime(runtime);
+      const { runPluginsListCommand } = await import("../cli/plugins-list-command.js");
+      await runPluginsListCommand({}, boundedRuntime);
       return { applied: false };
     }
     case "plugin-search": {
-      const runPluginsSearch =
-        opts.deps?.runPluginsSearch ??
-        (async (query: string, pluginRuntime: RuntimeEnv) => {
-          const { runPluginsSearchCommand } = await import("../cli/plugins-search-command.js");
-          await runPluginsSearchCommand(query, {}, pluginRuntime);
-        });
-      await runPluginsSearch(operation.query, runtime);
+      const boundedRuntime = boundedPluginReadRuntime(runtime);
+      const { runPluginsSearchCommand } = await import("../cli/plugins-search-command.js");
+      await runPluginsSearchCommand(operation.query, {}, boundedRuntime);
       return { applied: false };
     }
     case "audit":
@@ -118,37 +163,41 @@ export async function executeSystemAgentOperation(
       return { applied: false };
     }
     case "config-get": {
+      const displayPath = redactSystemAgentConfigPath(operation.path);
       const snapshot = await readConfigFileSnapshotLazy();
       if (!snapshot.exists) {
         runtime.log(`Config missing: ${shortenHomePath(snapshot.path)}`);
         return { applied: false };
       }
-      const cfg = snapshot.valid
-        ? (snapshot.sourceConfig ?? snapshot.config)
-        : snapshot.sourceConfig;
-      const lookup = readConfigValueAtPath(cfg ?? {}, operation.path);
+      const cfg = snapshot.sourceConfig;
+      const lookup = readConfigValueAtPath(
+        redactSystemAgentConfig(cfg, { config: cfg, valid: snapshot.valid }),
+        operation.path,
+      );
       if (!lookup.found) {
         runtime.log(
-          `${operation.path}: not set. Use \`config schema ${operation.path}\` to see what is allowed.`,
+          `${displayPath}: not set. Use \`config schema ${displayPath}\` to see what is allowed.`,
         );
         return { applied: false };
       }
-      const redacted = redactConfigValue(lookup.value, operation.path);
-      const rendered = JSON.stringify(redacted, null, 2) ?? "null";
+      const rendered = JSON.stringify(lookup.value, null, 2) ?? "null";
       runtime.log(
         rendered.length > CONFIG_GET_OUTPUT_MAX_CHARS
-          ? `${operation.path} = ${truncateUtf16Safe(rendered, CONFIG_GET_OUTPUT_MAX_CHARS)}\n… (truncated)`
-          : `${operation.path} = ${rendered}`,
+          ? `${displayPath} = ${truncateUtf16Safe(rendered, CONFIG_GET_OUTPUT_MAX_CHARS)}\n… (truncated)`
+          : `${displayPath} = ${rendered}`,
       );
       return { applied: false };
     }
     case "config-schema": {
-      const { buildConfigSchema, lookupConfigSchema } = await import("../config/schema.js");
-      const response = buildConfigSchema();
+      const { lookupConfigSchema } = await import("../config/schema.js");
+      const response = resolveSystemAgentConfigSchema();
       const path = operation.path ?? ".";
+      const displayPath = path === "." ? path : redactSystemAgentConfigPath(path);
       const result = lookupConfigSchema(response, path);
       if (!result) {
-        runtime.log(`No config schema at "${path}". Try \`config schema .\` for the root keys.`);
+        runtime.log(
+          `No config schema at "${displayPath}". Try \`config schema .\` for the root keys.`,
+        );
         return { applied: false };
       }
       const schema = result.schema as {
@@ -166,34 +215,36 @@ export async function executeSystemAgentOperation(
         ]
           .filter(Boolean)
           .join(", ");
-        return `  - ${child.path} (${bits})`;
+        return `  - ${redactSystemAgentConfigPath(child.path)} (${bits})`;
       });
+      const output = [
+        `Schema for ${result.path === "" || result.path === "." ? "." : redactSystemAgentConfigPath(result.path)}:`,
+        schema.type
+          ? `type: ${Array.isArray(schema.type) ? schema.type.join("|") : schema.type}`
+          : undefined,
+        result.hint?.label ? `label: ${result.hint.label}` : undefined,
+        result.hint?.help ? `help: ${result.hint.help}` : undefined,
+        schema.description ? `description: ${schema.description}` : undefined,
+        schema.enum
+          ? `allowed values: ${schema.enum.map((v) => JSON.stringify(v)).join(", ")}`
+          : undefined,
+        schema.default !== undefined ? `default: ${JSON.stringify(schema.default)}` : undefined,
+        ...(childLines.length > 0 ? ["keys:", ...childLines] : []),
+        result.children.length > CONFIG_SCHEMA_CHILDREN_MAX
+          ? `… +${result.children.length - CONFIG_SCHEMA_CHILDREN_MAX} more keys`
+          : undefined,
+      ]
+        .filter((line): line is string => line !== undefined)
+        .join("\n");
       runtime.log(
-        [
-          `Schema for ${result.path === "" ? "." : result.path}:`,
-          schema.type
-            ? `type: ${Array.isArray(schema.type) ? schema.type.join("|") : schema.type}`
-            : undefined,
-          schema.description ? `description: ${schema.description}` : undefined,
-          schema.enum
-            ? `allowed values: ${schema.enum.map((v) => JSON.stringify(v)).join(", ")}`
-            : undefined,
-          schema.default !== undefined ? `default: ${JSON.stringify(schema.default)}` : undefined,
-          ...(childLines.length > 0 ? ["keys:", ...childLines] : []),
-          result.children.length > CONFIG_SCHEMA_CHILDREN_MAX
-            ? `… +${result.children.length - CONFIG_SCHEMA_CHILDREN_MAX} more keys`
-            : undefined,
-        ]
-          .filter((line): line is string => line !== undefined)
-          .join("\n"),
+        output.length > CONFIG_GET_OUTPUT_MAX_CHARS
+          ? `${truncateUtf16Safe(output, CONFIG_GET_OUTPUT_MAX_CHARS)}\n… (truncated; request a specific setting path)`
+          : output,
       );
       return { applied: false };
     }
     case "channel-list": {
-      // Use the same discovery as channel setup (bundled plugins + trusted
-      // catalog), so the listing matches what `connect <channel>` can configure
-      // even before any plugin registry is active.
-      const { resolved } = await resolveChannelSetupState(opts.deps);
+      const { resolved } = await resolveChannelSetupState();
       const entries = resolved.entries.toSorted((a, b) => a.id.localeCompare(b.id));
       runtime.log(
         [
@@ -208,9 +259,7 @@ export async function executeSystemAgentOperation(
       return { applied: false };
     }
     case "channel-info": {
-      const { cfg, installedPlugins, resolved, isConfigured } = await resolveChannelSetupState(
-        opts.deps,
-      );
+      const { cfg, installedPlugins, resolved, isConfigured } = await resolveChannelSetupState();
       const channel = operation.channel.toLowerCase();
       const entry = resolved.entries.find((candidate) => candidate.id === channel);
       if (!entry) {
@@ -240,9 +289,6 @@ export async function executeSystemAgentOperation(
       return { applied: false };
     }
     case "channel-setup":
-      // Channel setup is a multi-step wizard; only interactive OpenClaw (TUI
-      // chat bridge or the gateway chat) can host it. One-shot mode points at
-      // the guided paths.
       runtime.log(
         [
           `Connecting ${operation.channel} needs an interactive session.`,
@@ -251,12 +297,20 @@ export async function executeSystemAgentOperation(
         ].join("\n"),
       );
       return { applied: false };
+    case "skills-setup":
+    case "search-setup":
+    case "gateway-config-setup":
+    case "memory-import":
+      runtime.log(INTERACTIVE_SETUP_GUIDANCE[operation.kind].join("\n"));
+      return { applied: false };
     case "model-setup":
       runtime.log(
-        [
-          "Changing model providers must happen outside the inference session that powers OpenClaw.",
-          "Exit OpenClaw and run `openclaw onboard`; it stages credentials, live-tests the candidate route, and saves only a passing setup.",
-        ].join("\n"),
+        "Open Settings → Models → Connect provider. Check the connected Gateway and the selected System or agent scope in Settings before signing in. Connecting another provider does not select it as the active model or require stopping the host. Model selection is separate; replacing credentials for a provider already in use can affect current work. Nothing has changed.",
+      );
+      return { applied: false };
+    case "model-accounts":
+      runtime.log(
+        "Manage your personal accounts in Settings → Profile → Connected accounts, or run `openclaw models accounts list` / `openclaw models accounts login <provider>`. Check the Gateway, person, and Personal scope before signing in. Nothing has changed.",
       );
       return { applied: false };
     case "open-setup": {
@@ -265,85 +319,92 @@ export async function executeSystemAgentOperation(
           ? "openclaw onboard"
           : operation.target === "classic"
             ? "openclaw onboard --classic"
-            : `openclaw channels add${operation.channel ? ` --channel ${operation.channel}` : ""}`;
+            : operation.target === "channels"
+              ? `openclaw channels add${operation.channel ? ` --channel ${operation.channel}` : ""}`
+              : operation.target === "search"
+                ? "openclaw configure --section web"
+                : "openclaw configure --section gateway";
       runtime.log(
-        `One-shot mode cannot open an interactive wizard. Run \`${command}\` in a terminal.`,
+        `This session cannot host an interactive wizard. Run \`${command}\` on the machine running OpenClaw.`,
       );
       return { applied: false };
     }
     case "setup":
       return await executeSetup(operation, runtime, opts);
-    case "config-set":
-      await assertConfigWriteDoesNotBypassInferenceVerification(operation);
-      return await applyPersistentOperation({
-        auditOperation: "config.set",
-        operation,
-        runtime,
-        opts,
-        run: async (ctx) => {
-          await runConfigSetOperation({ operation, ctx });
-          return { summary: `Set config ${operation.path}`, details: { path: operation.path } };
-        },
+    case "config-unset":
+      return await apply("config.unset", async (ctx) => {
+        const { runConfigUnset } = await import("../cli/config-cli.js");
+        await ctx.commit(() =>
+          runConfigUnset({
+            path: operation.path,
+            runtime: createNoExitRuntime(ctx.runtime),
+            ...(ctx.assertPersistentApply
+              ? { beforePersistentApply: ctx.assertPersistentApply }
+              : {}),
+          }),
+        );
+        return { summary: `Removed config ${operation.path}`, details: { path: operation.path } };
       });
+    case "config-set":
     case "config-set-ref":
-      await assertConfigWriteDoesNotBypassInferenceVerification(operation);
-      return await applyPersistentOperation({
-        auditOperation: "config.setRef",
-        operation,
-        runtime,
-        opts,
-        run: async (ctx) => {
-          await runConfigSetOperation({ operation, ctx });
+      return await apply(
+        operation.kind === "config-set" ? "config.set" : "config.setRef",
+        async (ctx) => {
+          const { storeEntry, storeProvider } = await runConfigSetOperation({ operation, ctx });
+          if (operation.kind === "config-set") {
+            return { summary: `Set config ${operation.path}`, details: { path: operation.path } };
+          }
           return {
-            summary: `Set config ${operation.path} SecretRef`,
+            summary: storeEntry
+              ? `Saved the secret as ${storeEntry} and set config ${operation.path} SecretRef`
+              : `Set config ${operation.path} SecretRef`,
             details: {
               path: operation.path,
               source: operation.source,
-              provider: operation.provider ?? "default",
+              provider: storeProvider ?? operation.provider ?? "default",
+              ...(storeEntry ? { storeEntry } : {}),
             },
           };
         },
-      });
-    case "plugin-install":
-      return await executePluginInstall(operation, runtime, opts);
+      );
+    case "plugin-install": {
+      const { executeSystemAgentPluginInstall } = await import("./plugin-install.js");
+      return await executeSystemAgentPluginInstall(operation, runtime, opts);
+    }
+    case "plugin-activate-artifact": {
+      const { executePluginArtifactActivation } = await import("./plugin-artifact.js");
+      return await executePluginArtifactActivation(operation, runtime, opts);
+    }
     case "plugin-uninstall": {
       if (await isPluginBackingDefaultInferenceRoute(operation.pluginId)) {
         const message = [
           `Uninstalling ${operation.pluginId} could remove the provider behind OpenClaw's own active inference route.`,
-          `Exit OpenClaw and run \`openclaw plugins uninstall ${operation.pluginId}\` from a terminal.`,
+          `Removing it has to happen with OpenClaw stopped: run \`openclaw plugins uninstall ${operation.pluginId}\` on the machine running it.`,
         ].join("\n");
         runtime.log(message);
         return { applied: false, message };
       }
-      const result = await applyPersistentOperation({
-        auditOperation: "plugin.uninstall",
-        operation,
-        runtime,
-        opts,
-        run: async (ctx) => {
-          const runPluginUninstall =
-            ctx.deps?.runPluginUninstall ??
-            (async (pluginId: string, pluginRuntime: RuntimeEnv) => {
-              const { runPluginUninstallCommand } =
-                await import("../cli/plugins-uninstall-command.js");
-              await runPluginUninstallCommand(pluginId, {}, pluginRuntime);
-            });
-          await ctx.commit(async () => {
-            // A concurrent config write can retarget the default route between
-            // the pre-approval check and this commit; re-verify at the last
-            // moment so the destructive removal never hits the active route.
-            if (await isPluginBackingDefaultInferenceRoute(operation.pluginId)) {
-              throw new Error(
-                `Uninstall aborted: ${operation.pluginId} now backs the active inference route. Exit OpenClaw and run \`openclaw plugins uninstall ${operation.pluginId}\` from a terminal.`,
-              );
-            }
-            await runPluginUninstall(operation.pluginId, createNoExitRuntime(ctx.runtime));
-          });
-          return {
-            summary: `Uninstalled plugin ${operation.pluginId}`,
-            details: { pluginId: operation.pluginId },
-          };
-        },
+      const result = await apply("plugin.uninstall", async (ctx) => {
+        const { runPluginUninstallCommand } = await import("../cli/plugins-uninstall-command.js");
+        if (await isPluginBackingDefaultInferenceRoute(operation.pluginId)) {
+          throw new Error(
+            `Uninstall aborted: ${operation.pluginId} now backs the active inference route. Removing it has to happen with OpenClaw stopped: run \`openclaw plugins uninstall ${operation.pluginId}\` on the machine running it.`,
+          );
+        }
+        await ctx.commit(() =>
+          runPluginUninstallCommand(
+            [operation.pluginId],
+            {
+              approvedPluginId: operation.pluginId,
+              beforePersistentApply: ctx.assertPersistentApply,
+            },
+            createNoExitRuntime(ctx.runtime),
+          ),
+        );
+        return {
+          summary: `Uninstalled plugin ${operation.pluginId}`,
+          details: { pluginId: operation.pluginId },
+        };
       });
       if (result.applied) {
         runtime.log("Restart the Gateway to apply plugin changes.");
@@ -361,42 +422,95 @@ export async function executeSystemAgentOperation(
           "OpenClaw cannot save an explicit per-agent model until that new route can be live-tested. Retry without `model`; the new agent inherits the verified default, then use `set_default_model` with agentId to live-test and save its own model.",
         );
       }
-      return await applyPersistentOperation({
-        auditOperation: "agents.create",
-        operation,
-        runtime,
-        opts,
-        run: async (ctx) => {
-          const result = await ctx.commit(async () => {
-            return await (ctx.deps?.createAgent ?? createAgent)({
-              name: operation.agentId,
-              ...(operation.workspace ? { workspace: operation.workspace } : {}),
-            });
-          });
-          if (result.status === "error") {
-            throw new Error(result.message);
-          }
-          return {
-            summary: `Created agent ${result.agentId}`,
-            bootstrapPending: result.bootstrapPending,
-            agentId: result.agentId,
-            details: {
-              agentId: result.agentId,
-              workspace: result.workspace,
+      return await apply("agents.create", async (ctx) => {
+        const { createAgent } = await import("../agents/agent-create.js");
+        const { createAgentIdentityConfig } = await import("../agents/identity-file.js");
+        const result = await ctx.commit(() =>
+          createAgent({
+            entry: {
+              id: operation.agentId,
+              ...(operation.name
+                ? {
+                    name: operation.name,
+                    identity: createAgentIdentityConfig({ name: operation.name }),
+                  }
+                : {}),
             },
-          };
-        },
+            ...(operation.role ? { role: operation.role } : {}),
+            ...(operation.purpose ? { purpose: operation.purpose } : {}),
+            ...(operation.workspace ? { workspace: operation.workspace } : {}),
+            ...(ctx.assertPersistentApply
+              ? { beforePersistentApply: ctx.assertPersistentApply }
+              : {}),
+            provenance: {
+              createdVia: "agent",
+              creatorAgentId: operation.requesterAgentId ?? SYSTEM_AGENT_ID,
+            },
+          }),
+        );
+        if (result.status === "error") {
+          throw new Error(result.message);
+        }
+        const name = result.config.agents?.entries?.[result.agentId]?.identity?.name ?? result.name;
+        ctx.runtime.log(
+          `Created agent ${name} (${result.agentId}). It now appears in the Agents home and the agent switcher; select it to start chatting.`,
+        );
+        return {
+          summary: `Created agent ${result.agentId}`,
+          bootstrapPending: result.bootstrapPending,
+          agentId: result.agentId,
+          details: {
+            agentId: result.agentId,
+            workspace: result.workspace,
+          },
+        };
       });
     }
+    case "create-team":
+      return await apply("agents.createTeam", async (ctx) => {
+        const { createAgentTeam } = await import("../agents/agent-team.js");
+        const result = await ctx.commit(() =>
+          createAgentTeam({
+            coordinator: operation.coordinatorId,
+            prefix: operation.prefix,
+            workspaceRoot: operation.workspaceRoot,
+            beforePersistentApply: ctx.assertPersistentApply,
+            provenance: {
+              createdVia: "agent",
+              creatorAgentId: opts.requesterAgentId ?? SYSTEM_AGENT_ID,
+            },
+          }),
+        );
+        if (result.status === "error") {
+          if (result.retainedAgents?.length) {
+            const summary = `Team creation incomplete. ${result.message}`;
+            ctx.runtime.error(
+              `${summary} Retained agents appear in the Agents home and the agent switcher. Resolve the failure before creating the missing agents.`,
+            );
+            return {
+              summary,
+              details: { retainedAgentIds: result.retainedAgents.map(({ agentId }) => agentId) },
+            };
+          }
+          throw new Error(result.message);
+        }
+        ctx.runtime.log(
+          `Created team: ${result.agents.map(({ agentId }) => agentId).join(", ")}. Select chief of staff ${result.coordinatorId} in the Agents home or the agent switcher to start chatting; all four agents now appear there.`,
+        );
+        return {
+          summary: `Created team with chief of staff ${result.coordinatorId}`,
+          agentId: result.coordinatorId,
+          bootstrapPending: false,
+        };
+      });
     case "doctor": {
-      const runDoctor =
-        opts.deps?.runDoctor ?? (await import("../commands/doctor.js")).doctorCommand;
-      await runDoctor(runtime, { nonInteractive: true });
+      const { runDoctorProcess } = await import("../commands/doctor.js");
+      await runDoctorProcess(runtime);
       return { applied: false };
     }
     case "doctor-fix":
       runtime.log(
-        "Doctor repairs can change the inference route that powers this session. Exit OpenClaw and run `openclaw doctor --fix` in a terminal.",
+        "Doctor repairs can change the inference route that powers this session, so they run with OpenClaw stopped: `openclaw doctor --fix` on the machine running it.",
       );
       return { applied: false };
     case "status": {
@@ -415,59 +529,101 @@ export async function executeSystemAgentOperation(
       return { applied: false };
     }
     case "gateway-start":
-      return await applyPersistentOperation({
-        auditOperation: "gateway.start",
-        operation,
-        runtime,
-        opts,
-        run: async (ctx) => {
-          const runGatewayStart = ctx.deps?.runGatewayStart ?? (() => runGatewayLifecycle("start"));
-          await ctx.commit(runGatewayStart);
-          return { summary: "Started Gateway" };
-        },
-      });
     case "gateway-stop":
-      return await applyPersistentOperation({
-        auditOperation: "gateway.stop",
-        operation,
-        runtime,
-        opts,
-        run: async (ctx) => {
-          const runGatewayStop = ctx.deps?.runGatewayStop ?? (() => runGatewayLifecycle("stop"));
-          await ctx.commit(runGatewayStop);
-          return { summary: "Stopped Gateway" };
-        },
-      });
     case "gateway-restart":
-      return await applyPersistentOperation({
-        auditOperation: "gateway.restart",
-        operation,
-        runtime,
-        opts,
-        run: async (ctx) => {
-          const runGatewayRestart =
-            ctx.deps?.runGatewayRestart ?? (() => runGatewayLifecycle("restart"));
-          const restarted = await ctx.commit(runGatewayRestart);
-          if (restarted === false) {
-            throw new Error("Gateway restart did not complete");
+      return await apply(operation.kind.replace("-", "."), async (ctx) => {
+        const action =
+          operation.kind === "gateway-start"
+            ? "start"
+            : operation.kind === "gateway-stop"
+              ? "stop"
+              : "restart";
+        if (ctx.deps?.setupSurface === "gateway") {
+          const host = ctx.deps.gatewayHostLifecycle;
+          if (!host) {
+            throw new Error(
+              "Gateway host lifecycle is unavailable. Use the service manager on the Gateway host.",
+            );
           }
-          return { summary: "Restarted Gateway" };
-        },
+          const result = await host.request(action, () => ctx.assertPersistentApply?.());
+          if (!result.ok) {
+            throw new Error(result.error);
+          }
+          const summary =
+            result.value.outcome === "already-running"
+              ? "Gateway already running"
+              : `Scheduled Gateway ${action}`;
+          ctx.runtime.log(summary);
+          return { summary };
+        }
+        const result = await ctx.commit(() => runGatewayLifecycle(action));
+        if (result === false) {
+          throw new Error("Gateway restart did not complete");
+        }
+        return {
+          summary:
+            action === "start"
+              ? "Started Gateway"
+              : action === "stop"
+                ? "Stopped Gateway"
+                : "Restarted Gateway",
+        };
       });
     case "open-tui": {
-      const agentId = await resolveTuiAgentId({
+      const overview = await loadOverviewForOperation(opts.deps);
+      const agentId = resolveTuiAgentId({
         requestedAgentId: operation.agentId,
         requestedWorkspace: operation.workspace,
-        deps: opts.deps,
+        overview,
       });
+      const setupNotice = getRegularAgentSetupNotice(overview, agentId);
+      if (setupNotice) {
+        runtime.log(setupNotice);
+        return { applied: false, message: setupNotice };
+      }
       const session = agentId ? buildAgentMainSessionKey({ agentId }) : undefined;
-      const runTui = opts.deps?.runTui ?? (await import("../tui/tui.js")).runTui;
+      const { runTui } = await import("../tui/tui.js");
+      const useEmbeddedTui = !overview.gateway.reachable;
+      let welcome: { session: string; boundGateway: TuiBoundGateway } | undefined;
+      if (opts.onboarding && !useEmbeddedTui) {
+        const [{ requestOnboardingWelcome }, { resolveGatewayCredentialsWithSecretInputs }] =
+          await Promise.all([
+            import("../commands/onboard-welcome.js"),
+            import("../gateway/credentials-secret-inputs.js"),
+          ]);
+        const { config } = await readConfigFileSnapshotLazy();
+        const auth = await resolveGatewayCredentialsWithSecretInputs({ config }).catch(
+          () => undefined,
+        );
+        if (auth) {
+          const key = await requestOnboardingWelcome(config, {
+            ...auth,
+            expectUrl: overview.gateway.url,
+          });
+          if (key) {
+            welcome = {
+              session: key,
+              boundGateway: {
+                url: overview.gateway.url,
+                ...auth,
+                ...(config.gateway?.mode === "remote"
+                  ? {
+                      configuredRemote: true,
+                      tlsFingerprint: config.gateway.remote?.tlsFingerprint,
+                    }
+                  : {}),
+              },
+            };
+          }
+        }
+      }
       const result = await runTui({
-        local: true,
+        local: useEmbeddedTui,
         session,
+        ...welcome,
         deliver: false,
         historyLimit: 200,
-        ...(operation.agentDraft === "hatch"
+        ...(operation.agentDraft === "hatch" && !welcome
           ? { message: t("wizard.finalize.bootstrapHatchMessage") }
           : {}),
       });

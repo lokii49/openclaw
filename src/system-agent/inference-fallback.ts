@@ -1,74 +1,70 @@
-// Provider-neutral live inference ladder for delegated OpenClaw sessions.
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
-import { resolveDefaultAgentId } from "../agents/agent-scope.js";
+import { resolveAmbientOwnerAgentId } from "../agents/agent-scope-config.js";
+import { listAgentIds } from "../agents/agent-scope.js";
 import { hasAvailableAuthForProvider } from "../agents/model-auth.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { normalizeAgentId } from "../routing/session-key.js";
 import type { RuntimeEnv } from "../runtime.js";
 import {
   resolveSystemAgentConfiguredRouteFromConfig,
   type SystemAgentConfiguredRoute,
 } from "./inference-route.js";
-import { verifySetupInference, type BoundVerifySetupInferenceResult } from "./setup-inference.js";
+import {
+  verifySetupInference,
+  type BoundVerifySetupInferenceResult,
+  type VerifySetupInferenceResult,
+} from "./setup-inference.js";
 
 const RETRYABLE_INFERENCE_STATUSES = new Set([
   "auth",
   "rate_limit",
   "billing",
   "timeout",
+  "format",
   "unavailable",
 ]);
 
-// auth/billing/rate_limit failures commonly apply to one key/account/project,
-// so another credential owner of the same provider may still work. Everything
-// else retryable (timeout, unavailable) is provider-wide, so its whole provider
-// is skipped for the rest of the ladder.
-const CREDENTIAL_SCOPED_FAILURE_STATUSES = new Set(["auth", "billing", "rate_limit"]);
+const PROVIDER_WIDE_FAILURE_STATUSES = new Set(["timeout", "unavailable"]);
 
-type InferenceFallbackDeps = {
-  readConfig?: () => Promise<OpenClawConfig>;
-  resolveRoute?: (
-    config: OpenClawConfig,
-    agentId: string,
-  ) => Promise<SystemAgentConfiguredRoute | null>;
-  hasAuth?: typeof hasAvailableAuthForProvider;
-  verify?: (params: {
-    runtime: RuntimeEnv;
-    bindSession: true;
-    agentId: string;
-  }) => Promise<BoundVerifySetupInferenceResult>;
-};
-
-async function readCurrentConfig(): Promise<OpenClawConfig> {
-  const { readConfigFileSnapshot } = await import("../config/config.js");
-  const snapshot = await readConfigFileSnapshot();
-  if (!snapshot.exists || !snapshot.valid) {
-    return {};
-  }
-  return snapshot.runtimeConfig ?? snapshot.config;
-}
-
-/** Requester first. Other configured, authenticated providers: provider-id order. */
-export async function verifySystemAgentInferenceWithFallback(params: {
+type InferenceFallbackParams = {
   requestingAgentId?: string;
   runtime: RuntimeEnv;
-  deps?: InferenceFallbackDeps;
-}): Promise<BoundVerifySetupInferenceResult> {
-  const deps = params.deps ?? {};
-  const config = await (deps.readConfig ?? readCurrentConfig)();
-  const requestedAgentId = normalizeAgentId(
-    params.requestingAgentId ?? resolveDefaultAgentId(config),
-  );
-  const candidateAgentIds = [
-    requestedAgentId,
-    ...(config.agents?.list ?? []).map((agent) => normalizeAgentId(agent.id)),
-    normalizeAgentId(resolveDefaultAgentId(config)),
-  ];
-  const resolveRoute = deps.resolveRoute ?? resolveSystemAgentConfiguredRouteFromConfig;
+  config?: OpenClawConfig;
+};
+
+type ConfiguredRoutePolicy = {
+  expand: (route: SystemAgentConfiguredRoute) => Promise<SystemAgentConfiguredRoute[]>;
+  accept: (route: SystemAgentConfiguredRoute) => Promise<boolean>;
+  verify: (route: SystemAgentConfiguredRoute) => Promise<VerifySetupInferenceResult>;
+};
+
+type ConfiguredRouteResult =
+  | { ok: true; route: SystemAgentConfiguredRoute }
+  | Extract<VerifySetupInferenceResult, { ok: false }>;
+
+export function verifySystemAgentInferenceWithFallback(
+  params: InferenceFallbackParams & { routePolicy: ConfiguredRoutePolicy },
+): Promise<ConfiguredRouteResult>;
+export function verifySystemAgentInferenceWithFallback(
+  params: InferenceFallbackParams,
+): Promise<BoundVerifySetupInferenceResult>;
+
+export async function verifySystemAgentInferenceWithFallback(
+  params: InferenceFallbackParams & { routePolicy?: ConfiguredRoutePolicy },
+): Promise<BoundVerifySetupInferenceResult | ConfiguredRouteResult> {
+  const { config: suppliedConfig, routePolicy } = params;
+  const snapshot =
+    suppliedConfig === undefined
+      ? await (await import("../config/config.js")).readConfigFileSnapshot()
+      : undefined;
+  const config =
+    suppliedConfig ??
+    (snapshot?.exists && snapshot.valid ? (snapshot.runtimeConfig ?? snapshot.config) : {});
+  const requestedAgentId = resolveAmbientOwnerAgentId(config, params.requestingAgentId);
+  const candidateAgentIds = new Set([requestedAgentId, ...listAgentIds(config)]);
   const routes: Array<{ agentId: string; provider: string; route: SystemAgentConfiguredRoute }> =
     [];
   for (const agentId of candidateAgentIds) {
-    const route = await resolveRoute(config, agentId);
+    const route = await resolveSystemAgentConfiguredRouteFromConfig(config, agentId, {}, snapshot);
     if (!route) {
       continue;
     }
@@ -79,7 +75,7 @@ export async function verifySystemAgentInferenceWithFallback(params: {
     routes.push({ agentId, provider, route });
   }
   const first = routes.find((candidate) => candidate.agentId === requestedAgentId);
-  const ordered = [
+  const orderedOwners = [
     ...(first ? [first] : []),
     ...routes
       .filter((candidate) => candidate !== first)
@@ -88,31 +84,44 @@ export async function verifySystemAgentInferenceWithFallback(params: {
           left.provider.localeCompare(right.provider) || left.agentId.localeCompare(right.agentId),
       ),
   ];
-  const hasAuth = deps.hasAuth ?? hasAvailableAuthForProvider;
-  const verify = deps.verify ?? verifySetupInference;
-  let lastFailure: BoundVerifySetupInferenceResult | undefined;
+  const ordered = routePolicy
+    ? (
+        await Promise.all(
+          orderedOwners.map(async ({ route }) =>
+            (await routePolicy.expand(route)).map((expanded) => ({
+              agentId: expanded.agentId,
+              provider: normalizeProviderId(expanded.provider),
+              route: expanded,
+            })),
+          ),
+        )
+      ).flat()
+    : orderedOwners;
+  let lastFailure: Extract<VerifySetupInferenceResult, { ok: false }> | undefined;
   const failedProviders = new Set<string>();
   const attemptedOwners = new Set<string>();
   for (const candidate of ordered) {
     if (failedProviders.has(candidate.provider)) {
       continue;
     }
-    // Dedup by credential owner (provider + auth profile + agent dir), not just
-    // provider, so distinct credential owners of one provider are each tried.
-    // JSON-encode the tuple so unrestricted field values cannot collide.
     const ownerKey = JSON.stringify([
       candidate.provider,
       candidate.route.authProfileId ?? null,
       candidate.route.agentDir ?? null,
+      ...(routePolicy ? [candidate.route.model] : []),
     ]);
     if (attemptedOwners.has(ownerKey)) {
       continue;
     }
+    if (routePolicy && !(await routePolicy.accept(candidate.route))) {
+      continue;
+    }
     if (
+      !routePolicy &&
       candidate !== first &&
-      !(await hasAuth({
+      !(await hasAvailableAuthForProvider({
         provider: candidate.provider,
-        cfg: config,
+        cfg: candidate.route.runConfig,
         preferredProfile: candidate.route.authProfileId,
         agentDir: candidate.route.agentDir,
         modelId: candidate.route.model,
@@ -121,30 +130,35 @@ export async function verifySystemAgentInferenceWithFallback(params: {
       continue;
     }
     attemptedOwners.add(ownerKey);
-    const result = await verify({
-      runtime: params.runtime,
-      bindSession: true,
-      agentId: candidate.agentId,
-    });
-    if (result.ok) {
-      return result;
+    if (routePolicy) {
+      const result = await routePolicy.verify(candidate.route);
+      if (result.ok) {
+        return { ok: true, route: candidate.route };
+      }
+      lastFailure = result;
+    } else {
+      const result = await verifySetupInference({
+        runtime: params.runtime,
+        bindSession: true,
+        agentId: candidate.agentId,
+      });
+      if (result.ok) {
+        return result;
+      }
+      lastFailure = result;
     }
-    lastFailure = result;
-    // Bad/empty answers and owner-integrity failures are not availability failover.
-    if (!RETRYABLE_INFERENCE_STATUSES.has(result.status)) {
-      return result;
+    if (!RETRYABLE_INFERENCE_STATUSES.has(lastFailure.status)) {
+      return lastFailure;
     }
-    // A provider-wide failure applies to all of its routes; a credential-scoped
-    // one may not, so only the former retires the whole provider.
-    if (!CREDENTIAL_SCOPED_FAILURE_STATUSES.has(result.status)) {
+    if (!routePolicy && PROVIDER_WIDE_FAILURE_STATUSES.has(lastFailure.status)) {
       failedProviders.add(candidate.provider);
     }
   }
   return (
     lastFailure ?? {
       ok: false,
-      status: "unavailable",
-      error: "No configured authenticated inference provider is available.",
+      status: "unknown",
+      error: "OpenClaw could not verify a usable inference route. Check model setup and try again.",
     }
   );
 }

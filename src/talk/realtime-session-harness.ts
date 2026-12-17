@@ -1,5 +1,6 @@
-import type { RealtimeVoiceAgentTalkbackQueue } from "./agent-talkback-runtime.js";
+import { rememberBoundedKey } from "../infra/dedupe.js";
 import {
+  type RealtimeVoiceAgentTalkbackQueue,
   createRealtimeVoiceAgentTalkbackQueue,
   type RealtimeVoiceAgentTalkbackQueueParams,
 } from "./agent-talkback-runtime.js";
@@ -14,7 +15,13 @@ import {
   type RealtimeVoiceOutputActivityDelta,
   type RealtimeVoiceOutputActivityTracker,
 } from "./output-activity-tracker.js";
-import type { RealtimeVoiceBargeInOptions, RealtimeVoiceRole } from "./provider-types.js";
+import type {
+  RealtimeVoiceBargeInOptions,
+  RealtimeVoiceBridgeEvent,
+  RealtimeVoiceResponseOutcome,
+  RealtimeVoiceRole,
+} from "./provider-types.js";
+import { resolveRealtimeVoiceBargeIn } from "./realtime-session-policy.js";
 import {
   extendRealtimeVoiceOutputEchoSuppression,
   getRealtimeVoiceBridgeEventHealth,
@@ -35,7 +42,29 @@ import {
   createTalkSessionController,
   type TalkSessionController,
   type TalkSessionControllerParams,
+  type TalkTurnResult,
 } from "./talk-session-controller.js";
+
+const MAX_SETTLED_RESPONSE_IDS = 64;
+
+type RealtimeVoiceHarnessResponseOwner = {
+  claimResponseEvent(event: RealtimeVoiceBridgeEvent): void;
+  finishLegacyEvent(event: RealtimeVoiceBridgeEvent): RealtimeVoiceResponseOutcome | undefined;
+};
+
+const harnessResponseOwners = new WeakMap<
+  RealtimeVoiceSessionHarness,
+  RealtimeVoiceHarnessResponseOwner
+>();
+
+export function handleRealtimeVoiceHarnessBridgeEvent(
+  harness: RealtimeVoiceSessionHarness,
+  event: RealtimeVoiceBridgeEvent,
+): RealtimeVoiceResponseOutcome | undefined {
+  const owner = harnessResponseOwners.get(harness);
+  owner?.claimResponseEvent(event);
+  return owner?.finishLegacyEvent(event);
+}
 
 type RealtimeVoiceSessionHarnessTalkPayloads = {
   turnStarted: () => unknown;
@@ -64,15 +93,9 @@ type RealtimeVoiceSessionHarnessHealth = ReturnType<typeof getRealtimeVoiceTrans
     lastInputBytes: number;
     lastOutputBytes: number;
     suppressedInputBytes: number;
-    recentTalkEvents: Array<{
-      id: string;
-      type: TalkEvent["type"];
-      sessionId: string;
-      turnId?: string;
-      seq: number;
-      timestamp: string;
-      final?: boolean;
-    }>;
+    recentTalkEvents: Array<
+      Pick<TalkEvent, "id" | "type" | "sessionId" | "turnId" | "seq" | "timestamp" | "final">
+    >;
   };
 
 export type RealtimeVoiceSessionHarness<TForcedConsultContext = unknown> = {
@@ -86,6 +109,7 @@ export type RealtimeVoiceSessionHarness<TForcedConsultContext = unknown> = {
   emit<TPayload>(input: TalkEventInput<TPayload>): TalkEvent<TPayload>;
   ensureTurn(): string;
   endTurn(reason?: string): void;
+  finishResponse(outcome: RealtimeVoiceResponseOutcome): TalkTurnResult;
   finishOutputAudio(reason: string): void;
   flushOutput(flush: () => void): void;
   getHealth(params: {
@@ -107,9 +131,12 @@ export function createRealtimeVoiceSessionHarness<TForcedConsultContext = unknow
   talkback?: Omit<RealtimeVoiceAgentTalkbackQueueParams, "isStopped">;
   forcedConsults?: RealtimeVoiceForcedConsultCoordinatorOptions;
   echoSuppression?: RealtimeVoiceSessionHarnessEchoSuppression;
+  transcriptLookbackMs?: number;
+  captureBridgeEvents?: boolean;
 }): RealtimeVoiceSessionHarness<TForcedConsultContext> {
   let closed = false;
   let bridge: RealtimeVoiceBridgeSession | undefined;
+  let bridgeCapabilities: RealtimeVoiceBridgeSessionParams["capabilities"];
   let lastInputAt: string | undefined;
   let lastOutputAt: string | undefined;
   let lastSuppressedInputAt: string | undefined;
@@ -118,14 +145,20 @@ export function createRealtimeVoiceSessionHarness<TForcedConsultContext = unknow
   let suppressInputUntilMs = 0;
   let lastOutputPlayableUntilMs = 0;
   let outputFlushGeneration = 0;
+  let responseOwnerTurnId: string | undefined;
+  let responseOwnerId: string | undefined;
+  let suppressNextUnkeyedLegacyTerminal = false;
+  const settledResponseIds = new Set<string>();
   const transcript: RealtimeVoiceTranscriptEntry[] = [];
   const bridgeEvents: RealtimeVoiceBridgeEventLogEntry[] = [];
   const outputActivity = createRealtimeVoiceOutputActivityTracker();
+  const transcriptLookbackMs =
+    params.transcriptLookbackMs ?? params.echoSuppression?.transcriptLookbackMs;
   const forcedConsults = createRealtimeVoiceForcedConsultCoordinator<TForcedConsultContext>(
     params.forcedConsults,
   );
   const talk = createTalkSessionController(
-    { ...params.talk, maxRecentEvents: 40 },
+    { maxRecentEvents: 40, ...params.talk },
     {
       onEvent: (event) => {
         recordTalkObservabilityEvent(event);
@@ -140,7 +173,110 @@ export function createRealtimeVoiceSessionHarness<TForcedConsultContext = unknow
       })
     : undefined;
 
-  const ensureTurn = () => talk.ensureTurn({ payload: params.talkPayloads.turnStarted() }).turnId;
+  const ensureTurn = () => {
+    const turnId = talk.ensureTurn({ payload: params.talkPayloads.turnStarted() }).turnId;
+    responseOwnerTurnId ??= turnId;
+    return turnId;
+  };
+
+  const claimResponseEvent = (event: RealtimeVoiceBridgeEvent): void => {
+    if (event.direction === "client" && event.type === "session.continuity.reset") {
+      responseOwnerTurnId = undefined;
+      responseOwnerId = undefined;
+      suppressNextUnkeyedLegacyTerminal = false;
+      settledResponseIds.clear();
+      return;
+    }
+    if (event.direction === "client" && event.type === "response.create") {
+      responseOwnerTurnId = ensureTurn();
+      return;
+    }
+    if (event.direction !== "server" || event.type !== "response.created") {
+      return;
+    }
+    responseOwnerTurnId = ensureTurn();
+    responseOwnerId = event.responseId;
+    suppressNextUnkeyedLegacyTerminal = false;
+  };
+
+  const finishResponse = (
+    outcome: RealtimeVoiceResponseOutcome,
+    source: "typed" | "legacy",
+  ): TalkTurnResult => {
+    if (outcome.responseId && settledResponseIds.has(outcome.responseId)) {
+      return { ok: false, reason: "no_active_turn" };
+    }
+    if (outcome.responseId && responseOwnerId && outcome.responseId !== responseOwnerId) {
+      return { ok: false, reason: "stale_turn" };
+    }
+    const turnId = responseOwnerTurnId ?? talk.activeTurnId;
+    if (!turnId) {
+      return { ok: false, reason: "no_active_turn" };
+    }
+    if (talk.activeTurnId !== turnId) {
+      if (
+        !outcome.responseId &&
+        !responseOwnerId &&
+        bridge?.bridge.announcesResponseStart === false
+      ) {
+        responseOwnerTurnId = undefined;
+      }
+      return { ok: false, reason: "stale_turn" };
+    }
+    talk.finishOutputAudio({
+      turnId,
+      payload: params.talkPayloads.outputAudioDone(outcome.status),
+    });
+    if (outcome.status === "failed" || outcome.status === "incomplete") {
+      talk.emit({
+        type: "session.error",
+        turnId,
+        payload: outcome,
+        final: true,
+      });
+    }
+    const payload = params.talkPayloads.turnEnded(outcome.status);
+    const result =
+      outcome.status === "cancelled"
+        ? talk.cancelTurn({ turnId, payload })
+        : talk.endTurn({ turnId, payload });
+    if (result.ok) {
+      if (outcome.responseId) {
+        rememberBoundedKey(settledResponseIds, outcome.responseId, MAX_SETTLED_RESPONSE_IDS);
+      }
+      if (!outcome.responseId && source === "typed") {
+        suppressNextUnkeyedLegacyTerminal = true;
+      }
+      if (!responseOwnerId || !outcome.responseId || responseOwnerId === outcome.responseId) {
+        responseOwnerTurnId = undefined;
+        responseOwnerId = undefined;
+      }
+    }
+    return result;
+  };
+
+  const finishLegacyEvent = (
+    event: RealtimeVoiceBridgeEvent,
+  ): RealtimeVoiceResponseOutcome | undefined => {
+    if (
+      event.direction !== "server" ||
+      (event.type !== "response.done" && event.type !== "response.cancelled")
+    ) {
+      return undefined;
+    }
+    if (event.responseId && settledResponseIds.has(event.responseId)) {
+      return undefined;
+    }
+    if (!event.responseId && suppressNextUnkeyedLegacyTerminal) {
+      suppressNextUnkeyedLegacyTerminal = false;
+      return undefined;
+    }
+    const outcome: RealtimeVoiceResponseOutcome = {
+      status: event.type === "response.cancelled" ? "cancelled" : "completed",
+      ...(event.responseId ? { responseId: event.responseId } : {}),
+    };
+    return finishResponse(outcome, "legacy").ok ? outcome : undefined;
+  };
 
   const flushOutput = (flush: () => void): void => {
     outputFlushGeneration += 1;
@@ -156,25 +292,42 @@ export function createRealtimeVoiceSessionHarness<TForcedConsultContext = unknow
     talkback,
     transcript,
     close() {
-      if (closed) {
-        return;
-      }
       closed = true;
       talkback?.close();
       forcedConsults.clear();
+      responseOwnerTurnId = undefined;
+      responseOwnerId = undefined;
     },
     createBridge(bridgeParams) {
+      bridgeCapabilities = bridgeParams.capabilities;
       bridge = createRealtimeVoiceBridgeSession({
         ...bridgeParams,
-        onTranscript: (role, text, isFinal) => {
+        onResponseRequest: () => {
+          ensureTurn();
+          bridgeParams.onResponseRequest?.();
+        },
+        onTranscript: (...args) => {
+          const [role, text, isFinal] = args;
           if (isFinal) {
             harness.recordTranscript(role, text);
           }
-          bridgeParams.onTranscript?.(role, text, isFinal);
+          bridgeParams.onTranscript?.(...args);
         },
         onEvent: (event) => {
-          recordRealtimeVoiceBridgeEvent(bridgeEvents, event);
+          claimResponseEvent(event);
+          const legacyOutcome = finishLegacyEvent(event);
+          if (legacyOutcome) {
+            bridgeParams.onResponseDone?.(legacyOutcome);
+          }
+          if (params.captureBridgeEvents !== false) {
+            recordRealtimeVoiceBridgeEvent(bridgeEvents, event);
+          }
           bridgeParams.onEvent?.(event);
+        },
+        onResponseDone: (outcome) => {
+          if (finishResponse(outcome, "typed").ok) {
+            bridgeParams.onResponseDone?.(outcome);
+          }
         },
       });
       return bridge;
@@ -182,7 +335,14 @@ export function createRealtimeVoiceSessionHarness<TForcedConsultContext = unknow
     emit: (input) => talk.emit(input),
     ensureTurn,
     endTurn(reason = "completed") {
-      talk.endTurn({ payload: params.talkPayloads.turnEnded(reason) });
+      const result = talk.endTurn({ payload: params.talkPayloads.turnEnded(reason) });
+      if (result.ok) {
+        responseOwnerTurnId = undefined;
+        responseOwnerId = undefined;
+      }
+    },
+    finishResponse(outcome) {
+      return finishResponse(outcome, "typed");
     },
     finishOutputAudio(reason) {
       talk.finishOutputAudio({ payload: params.talkPayloads.outputAudioDone(reason) });
@@ -215,6 +375,16 @@ export function createRealtimeVoiceSessionHarness<TForcedConsultContext = unknow
       };
     },
     handleBargeIn(options, fallbackFlush) {
+      if (
+        !resolveRealtimeVoiceBargeIn({
+          configuredBargeIn: true,
+          interruptResponseOnInputAudio: true,
+          capabilities: bridgeCapabilities,
+          outputAudioMode: bridge?.bridge.outputAudioMode,
+        })
+      ) {
+        return;
+      }
       suppressInputUntilMs = 0;
       const flushGeneration = outputFlushGeneration;
       bridge?.handleBargeIn(options);
@@ -223,13 +393,13 @@ export function createRealtimeVoiceSessionHarness<TForcedConsultContext = unknow
       }
     },
     isLikelyAssistantEchoTranscript(text) {
-      return params.echoSuppression
-        ? isLikelyRealtimeVoiceAssistantEchoTranscript({
+      return transcriptLookbackMs === undefined
+        ? false
+        : isLikelyRealtimeVoiceAssistantEchoTranscript({
             transcript,
             text,
-            lookbackMs: params.echoSuppression.transcriptLookbackMs,
-          })
-        : false;
+            lookbackMs: transcriptLookbackMs,
+          });
     },
     isOutputPlaybackWindowActive() {
       return Date.now() <= Math.max(lastOutputPlayableUntilMs, suppressInputUntilMs);
@@ -250,16 +420,9 @@ export function createRealtimeVoiceSessionHarness<TForcedConsultContext = unknow
       return true;
     },
     recordOutputAudio(audio, activity = {}) {
-      const turnId = ensureTurn();
-      talk.startOutputAudio({
-        turnId,
-        payload: params.talkPayloads.outputAudioStarted(),
-      });
-      harness.emit({
-        type: "output.audio.delta",
-        turnId,
-        payload: params.talkPayloads.outputAudioDelta(audio),
-      });
+      if (closed) {
+        return;
+      }
       let audioMs = activity.audioMs;
       if (params.echoSuppression) {
         const suppression = extendRealtimeVoiceOutputEchoSuppression({
@@ -280,9 +443,21 @@ export function createRealtimeVoiceSessionHarness<TForcedConsultContext = unknow
         sinkAudioBytes: activity.sinkAudioBytes ?? audio.byteLength,
       });
       lastOutputAt = new Date().toISOString();
+      const turnId = ensureTurn();
+      talk.startOutputAudio({
+        turnId,
+        payload: params.talkPayloads.outputAudioStarted(),
+      });
+      harness.emit({
+        type: "output.audio.delta",
+        turnId,
+        payload: params.talkPayloads.outputAudioDelta(audio),
+      });
     },
     recordTranscript: (role, text) => recordRealtimeVoiceTranscript(transcript, role, text),
   };
+
+  harnessResponseOwners.set(harness, { claimResponseEvent, finishLegacyEvent });
 
   return harness;
 }

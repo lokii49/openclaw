@@ -1,4 +1,3 @@
-// Telegram plugin module implements preview streaming behavior.
 import {
   resolveChannelPreviewStreamMode,
   type StreamingMode,
@@ -9,5 +8,5 @@ export function resolveTelegramPreviewStreamMode(
     streaming?: unknown;
   } = {},
 ): StreamingMode {
-  return resolveChannelPreviewStreamMode(params, "partial");
+  return resolveChannelPreviewStreamMode(params, "progress");
 }

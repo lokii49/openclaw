@@ -7,7 +7,6 @@ import type {
 } from "./plugin-registration.types.js";
 import type { OpenClawPluginNodeHostCommand } from "./types.node-host.js";
 
-/** Module-level plugin definition loaded from a native plugin entry file. */
 export type OpenClawPluginDefinition = {
   id?: string;
   name?: string;
@@ -25,7 +24,6 @@ export type OpenClawPluginDefinition = {
   nodeHostCommands?: OpenClawPluginNodeHostCommand[];
   securityAuditCollectors?: OpenClawPluginSecurityAuditCollector[];
   register?: (api: OpenClawPluginApi) => void;
-  activate?: (api: OpenClawPluginApi) => void;
 };
 
 export type OpenClawPluginModule = OpenClawPluginDefinition | ((api: OpenClawPluginApi) => void);

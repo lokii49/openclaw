@@ -1,11 +1,11 @@
-// Qa Lab Matrix module implements sync behavior.
 import {
   findMatrixQaObservedEventMatch,
+  inheritMatrixQaReplacementRelation,
   normalizeMatrixQaObservedEvent,
   type MatrixQaObservedEvent,
   type MatrixQaRoomEvent,
 } from "./events.js";
-import { requestMatrixJson, type MatrixQaFetchLike } from "./request.js";
+import { requestMatrixJson } from "./request.js";
 
 type MatrixQaSyncResponse = {
   next_batch?: string;
@@ -35,7 +35,6 @@ export type MatrixQaRoomEventWaitResult =
 type MatrixQaSyncParams = {
   accessToken?: string;
   baseUrl: string;
-  fetchImpl?: MatrixQaFetchLike;
 };
 
 export type MatrixQaRoomObserver = {
@@ -57,18 +56,17 @@ export type MatrixQaRoomObserver = {
 
 type MatrixQaRoomObserverState = {
   cursorIndexes: Map<string, number>;
+  eventsById: Map<string, MatrixQaObservedEvent>;
   events: MatrixQaObservedEvent[];
   pollPromise?: Promise<void>;
   since?: string;
 };
 
 export async function primeMatrixQaRoom(params: MatrixQaSyncParams) {
-  const fetchImpl = params.fetchImpl ?? fetch;
   const response = await requestMatrixJson<MatrixQaSyncResponse>({
     accessToken: params.accessToken,
     baseUrl: params.baseUrl,
     endpoint: "/_matrix/client/v3/sync",
-    fetchImpl,
     method: "GET",
     query: { timeout: 0 },
   });
@@ -82,25 +80,32 @@ async function pollMatrixQaRoomObserver(
     timeoutMs: number;
   },
 ) {
-  const fetchImpl = params.fetchImpl ?? fetch;
   if (params.roomObserver.pollPromise) {
     await params.roomObserver.pollPromise;
     return;
   }
 
   params.roomObserver.pollPromise = (async () => {
-    const response = await requestMatrixJson<MatrixQaSyncResponse>({
-      accessToken: params.accessToken,
-      baseUrl: params.baseUrl,
-      endpoint: "/_matrix/client/v3/sync",
-      fetchImpl,
-      method: "GET",
-      query: {
-        ...(params.roomObserver.since ? { since: params.roomObserver.since } : {}),
-        timeout: Math.min(10_000, params.timeoutMs),
-      },
-      timeoutMs: Math.min(15_000, params.timeoutMs + 5_000),
-    });
+    const deadlineSignal = AbortSignal.timeout(Math.min(15_000, params.timeoutMs + 5_000));
+    let response;
+    try {
+      response = await requestMatrixJson<MatrixQaSyncResponse>({
+        accessToken: params.accessToken,
+        baseUrl: params.baseUrl,
+        endpoint: "/_matrix/client/v3/sync",
+        method: "GET",
+        query: {
+          ...(params.roomObserver.since ? { since: params.roomObserver.since } : {}),
+          timeout: Math.min(10_000, params.timeoutMs),
+        },
+        signal: deadlineSignal,
+      });
+    } catch (error) {
+      if (deadlineSignal.aborted && error === deadlineSignal.reason) {
+        return;
+      }
+      throw error;
+    }
     params.roomObserver.since = response.body.next_batch?.trim() || params.roomObserver.since;
     for (const [roomId, joinedRoom] of Object.entries(response.body.rooms?.join ?? {})) {
       for (const event of joinedRoom.timeline?.events ?? []) {
@@ -108,8 +113,15 @@ async function pollMatrixQaRoomObserver(
         if (!normalized) {
           continue;
         }
-        params.observedEvents.push(normalized);
-        params.roomObserver.events.push(normalized);
+        const observed = inheritMatrixQaReplacementRelation({
+          event: normalized,
+          replacedEvent: normalized.replacesEventId
+            ? params.roomObserver.eventsById.get(normalized.replacesEventId)
+            : undefined,
+        });
+        params.roomObserver.eventsById.set(observed.eventId, observed);
+        params.observedEvents.push(observed);
+        params.roomObserver.events.push(observed);
       }
     }
   })();
@@ -129,6 +141,7 @@ export function createMatrixQaRoomObserver(
 ): MatrixQaRoomObserver {
   const roomObserver: MatrixQaRoomObserverState = {
     cursorIndexes: new Map(),
+    eventsById: new Map(),
     events: [],
     since: params.since,
   };
@@ -184,7 +197,6 @@ export function createMatrixQaRoomObserver(
         const remainingMs = Math.max(1_000, waitParams.timeoutMs - elapsedMs);
         await pollMatrixQaRoomObserver({
           ...params,
-          observedEvents: params.observedEvents,
           roomObserver,
           timeoutMs: remainingMs,
         });
@@ -202,36 +214,4 @@ export function createMatrixQaRoomObserver(
       throw new Error(`timed out after ${waitParams.timeoutMs}ms waiting for Matrix room event`);
     },
   };
-}
-
-export async function waitForOptionalMatrixQaRoomEvent(
-  params: MatrixQaSyncParams & {
-    observedEvents: MatrixQaObservedEvent[];
-    predicate: (event: MatrixQaObservedEvent) => boolean;
-    roomId: string;
-    since?: string;
-    timeoutMs: number;
-  },
-): Promise<MatrixQaRoomEventWaitResult> {
-  return await createMatrixQaRoomObserver(params).waitForOptionalRoomEvent({
-    predicate: params.predicate,
-    roomId: params.roomId,
-    timeoutMs: params.timeoutMs,
-  });
-}
-
-export async function waitForMatrixQaRoomEvent(
-  params: MatrixQaSyncParams & {
-    observedEvents: MatrixQaObservedEvent[];
-    predicate: (event: MatrixQaObservedEvent) => boolean;
-    roomId: string;
-    since?: string;
-    timeoutMs: number;
-  },
-) {
-  const result = await waitForOptionalMatrixQaRoomEvent(params);
-  if (result.matched) {
-    return { event: result.event, since: result.since };
-  }
-  throw new Error(`timed out after ${params.timeoutMs}ms waiting for Matrix room event`);
 }

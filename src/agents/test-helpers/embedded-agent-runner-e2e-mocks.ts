@@ -1,14 +1,18 @@
-/**
- * Fast embedded-runner E2E mocks.
- *
- * Installs targeted Vitest module mocks for tests that do not need live plugin/runtime boot.
- */
 import { vi } from "vitest";
+import type { ContextEngine } from "../../context-engine/types.js";
+import { createEmptyPluginMetadataSnapshot } from "../../plugins/plugin-metadata-empty.test-support.js";
+import { createEmptyPluginRegistry } from "../../plugins/registry-empty.js";
 import { resolveAuthProfileOrder } from "../auth-profiles/order.js";
 import type { AuthProfileStore } from "../auth-profiles/types.js";
+import type { EmbeddedRunAttemptParams } from "../embedded-agent-runner/run/types.js";
+import { preparedModelRuntimeConfigsMatch } from "../prepared-model-runtime.owner.js";
+import type {
+  PreparedModelRuntimeInput,
+  PreparedModelRuntimeSnapshot,
+} from "../prepared-model-runtime.types.js";
 
 type EmbeddedRunnerFastRunMockOptions = {
-  runEmbeddedAttempt: (params: unknown) => unknown;
+  runEmbeddedAttempt: (params: EmbeddedRunAttemptParams) => unknown;
   prepareProviderRuntimeAuth?: (params: {
     provider: string;
     context: { apiKey: string };
@@ -23,9 +27,38 @@ type EmbeddedRunnerBackoffMockOptions = {
   sleepWithAbort: (ms: number, abortSignal?: AbortSignal) => unknown;
 };
 
-/** Installs baseline mocks for hook runner, context engine, and runtime plugin loading. */
+function createEmptyPreparedModelRuntimeSnapshot(
+  input: PreparedModelRuntimeInput,
+  pluginRegistry?: PreparedModelRuntimeSnapshot["pluginRegistry"],
+): PreparedModelRuntimeSnapshot {
+  return {
+    catalogOwner: undefined,
+    ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
+    agentDir: input.agentDir,
+    ...(input.inheritedAuthDir !== undefined ? { inheritedAuthDir: input.inheritedAuthDir } : {}),
+    ...(input.workspaceDir !== undefined ? { workspaceDir: input.workspaceDir } : {}),
+    activeProjectKeys: [],
+    config: input.config,
+    observationConfig: input.config,
+    isCurrent: () => true,
+    authModes: {},
+    metadataSnapshot: createEmptyPluginMetadataSnapshot(input.workspaceDir),
+    pluginRegistry: pluginRegistry ?? createEmptyPluginRegistry(),
+    allowGatewaySubagentBinding: input.allowGatewaySubagentBinding === true,
+    modelCatalog: { entries: [], routeVariants: [] },
+    configuredRuntimeModels: [],
+    findConfiguredRuntimeModel: () => undefined,
+    inlineProviderModels: [],
+    createStores: () => ({
+      authStorage: { setRuntimeApiKey: vi.fn() } as never,
+      modelRegistry: {} as never,
+    }),
+  };
+}
+
 export function installEmbeddedRunnerBaseE2eMocks(options?: {
   hookRunner?: "minimal" | "full";
+  pluginRegistry?: PreparedModelRuntimeSnapshot["pluginRegistry"];
 }): void {
   vi.doMock("../../plugins/hook-runner-global.js", () =>
     options?.hookRunner === "full"
@@ -44,21 +77,88 @@ export function installEmbeddedRunnerBaseE2eMocks(options?: {
   vi.doMock("../../context-engine/init.js", () => ({
     ensureContextEnginesInitialized: vi.fn(),
   }));
+  // mock-isolation: Synthetic context engines keep live registry state outside runner fixtures.
   vi.doMock("../../context-engine/registry.js", () => ({
+    hasSameContextEngineInstance: vi.fn(
+      (left: ContextEngine, right: ContextEngine) => left === right,
+    ),
     resolveContextEngine: vi.fn(async () => ({
       dispose: async () => undefined,
     })),
     resolveContextEngineOwnerPluginId: vi.fn(() => undefined),
+    resolveLogicalTurnContextEngines: vi.fn(async () => {
+      const engine = {
+        info: { id: "legacy", name: "Legacy Context Engine" },
+        async ingest() {
+          return { ingested: false };
+        },
+        async assemble({ messages }: { messages: unknown[] }) {
+          return { messages, estimatedTokens: 0 };
+        },
+        async compact() {
+          return { ok: true, compacted: false, reason: "nothing to compact" };
+        },
+        async dispose() {},
+      };
+      const ref = { engine, registeredId: "legacy" };
+      return { configured: ref, configuredId: "legacy", fallback: ref };
+    }),
   }));
   vi.doMock("../runtime-plugins.js", () => ({
-    ensureRuntimePluginsLoaded: vi.fn(),
+    loadAgentRuntimePluginRegistryHandle: vi.fn(
+      () => options?.pluginRegistry ?? createEmptyPluginRegistry(),
+    ),
+  }));
+  // mock-isolation: Runner orchestration uses synthetic snapshots without booting plugin catalogs or runtime owners.
+  vi.doMock("../prepared-model-runtime.js", () => {
+    const acquire = async (input: PreparedModelRuntimeInput) => {
+      if (!input.readOnly) {
+        const { ensureOpenClawModelsJson } = await import("../models-config.js");
+        await ensureOpenClawModelsJson(
+          input.config,
+          input.agentDir,
+          input.workspaceDir !== undefined ? { workspaceDir: input.workspaceDir } : {},
+        );
+      }
+      const snapshot = createEmptyPreparedModelRuntimeSnapshot(input, options?.pluginRegistry);
+      return {
+        snapshot,
+        pluginGeneration: {
+          remoteCatalog: null,
+          pluginMetadataSnapshot: snapshot.metadataSnapshot,
+          inlineProviderModels: [],
+          configuredCatalogEntries: [],
+        },
+        run: <T>(run: () => T): T => run(),
+        [Symbol.asyncDispose]: vi.fn(async () => {}),
+      };
+    };
+    return {
+      preparedModelRuntimeConfigsMatch,
+      acquireAgentRunPreparedModelRuntime: vi.fn(acquire),
+      acquireReadOnlyPreparedModelRuntime: vi.fn(acquire),
+      prepareModelRuntimeSnapshot: vi.fn(async (input: PreparedModelRuntimeInput) =>
+        createEmptyPreparedModelRuntimeSnapshot(input, options?.pluginRegistry),
+      ),
+    };
+  });
+  vi.doMock("../../plugins/provider-hook-runtime.js", () => ({
+    attachModelProviderRuntimePluginHandle: (model: unknown) => model,
+    prepareProviderExtraParams: vi.fn(() => undefined),
+    resolveLoadedProviderPluginsForHooks: vi.fn(() => undefined),
+    resolveLoadedProviderRuntimePlugin: vi.fn(() => undefined),
+    resolveProviderExtraParamsForTransport: vi.fn(() => undefined),
+    resolveProviderHookPlugin: vi.fn(() => undefined),
+    resolveProviderPluginsForHooks: vi.fn(() => []),
+    resolveProviderRuntimePlugin: vi.fn(() => undefined),
+    resolveProviderRuntimePluginHandle: vi.fn((params: object) => params),
+    wrapProviderStreamFn: vi.fn(() => undefined),
   }));
   vi.doMock("../harness/runtime-plugin.js", () => ({
     ensureSelectedAgentHarnessPlugin: vi.fn(async () => {}),
   }));
 }
 
-/** Installs mocks that route embedded attempts through a caller-provided fast run function. */
 export function installEmbeddedRunnerFastRunE2eMocks(
   options: EmbeddedRunnerFastRunMockOptions,
 ): void {
@@ -66,21 +166,24 @@ export function installEmbeddedRunnerFastRunE2eMocks(
     provider?: string;
     agentHarnessId?: string;
     agentHarnessRuntimeOverride?: string;
-  }) => ({
-    id: resolveMockHarnessId(params),
-    label: "Mock agent harness",
-    supports: vi.fn(() => ({ supported: false })),
-    runAttempt: vi.fn(),
-  });
+  }) => {
+    const id = resolveMockHarnessId(params);
+    return {
+      id,
+      label: "Mock agent harness",
+      ...(id === "codex" ? { authBootstrap: "harness" as const } : {}),
+      supports: vi.fn(() => ({ supported: false })),
+      runAttempt: vi.fn(),
+    };
+  };
   vi.doMock("../harness/selection.js", () => ({
-    agentHarnessBuildsOpenClawTools: vi.fn(
-      (harnessId: string) => harnessId === "codex" || harnessId === "copilot",
-    ),
     selectAgentHarness: vi.fn(createMockAgentHarness),
     selectAgentHarnessForPreparedModelProviders: vi.fn(createMockAgentHarness),
     resolveAgentHarnessPolicy: vi.fn(() => ({ runtime: "openclaw" })),
-    runAgentHarnessAttempt: (params: unknown) => options.runEmbeddedAttempt(params),
+    runAgentHarnessAttempt: (params: EmbeddedRunAttemptParams) =>
+      options.runEmbeddedAttempt(params),
   }));
+  // mock-isolation: harness fixtures supply runtime plans without loading live plugin or auth catalogs.
   vi.doMock("../runtime-plan/build.js", () => ({
     buildAgentRuntimePlan: vi.fn(
       (params: {
@@ -127,7 +230,6 @@ export function installEmbeddedRunnerFastRunE2eMocks(
           resolvePolicy: vi.fn(() => undefined),
         },
         delivery: {
-          isSilentPayload: vi.fn(() => false),
           resolveFollowupRoute: vi.fn(() => undefined),
         },
         outcome: {
@@ -176,17 +278,21 @@ export function installEmbeddedRunnerFastRunE2eMocks(
             : undefined;
           const matchingRequestedProfileId =
             requestedCredential?.provider === authProvider ? requestedProfileId : undefined;
-          const lockedProfileId =
+          const userPinnedProfileId =
             params.sessionAuthProfileSource === "user" ? matchingRequestedProfileId : undefined;
-          const orderedProfileIds = lockedProfileId
-            ? [lockedProfileId]
-            : resolveAuthProfileOrder({
-                cfg: params.config,
-                store,
-                provider: authProvider,
-                preferredProfile: matchingRequestedProfileId,
-                forModel: params.modelId,
-              });
+          const resolvedProfileIds = resolveAuthProfileOrder({
+            cfg: params.config,
+            store,
+            provider: authProvider,
+            preferredProfile: matchingRequestedProfileId,
+            forModel: params.modelId,
+          });
+          const orderedProfileIds = userPinnedProfileId
+            ? [
+                userPinnedProfileId,
+                ...resolvedProfileIds.filter((profileId) => profileId !== userPinnedProfileId),
+              ]
+            : resolvedProfileIds;
           const profileIds = orderedProfileIds.length > 0 ? orderedProfileIds : [undefined];
           const attempts = profileIds.map((profileId, index) => {
             const credential = profileId ? store.profiles[profileId] : undefined;
@@ -199,7 +305,7 @@ export function installEmbeddedRunnerFastRunE2eMocks(
                 ? {
                     forwardedAuthProfileId: profileId,
                     forwardedAuthProfileSource:
-                      lockedProfileId === profileId ? ("user" as const) : ("auto" as const),
+                      userPinnedProfileId === profileId ? ("user" as const) : ("auto" as const),
                     forwardedAuthProfileCandidateIds: profileIds
                       .slice(index)
                       .filter((candidate): candidate is string => Boolean(candidate)),
@@ -226,8 +332,9 @@ export function installEmbeddedRunnerFastRunE2eMocks(
     ),
   }));
   vi.doMock("../embedded-agent-runner/run/attempt.js", () => ({
-    runEmbeddedAttempt: (params: unknown) => options.runEmbeddedAttempt(params),
+    runEmbeddedAttempt: (params: EmbeddedRunAttemptParams) => options.runEmbeddedAttempt(params),
   }));
+  // mock-isolation: runner fixtures exercise core preparation without loading installed plugins.
   vi.doMock("../../plugins/provider-runtime.js", () => ({
     applyProviderResolvedTransportWithPlugin: vi.fn(() => undefined),
     buildProviderMissingAuthMessageWithPlugin: vi.fn(() => undefined),
@@ -236,12 +343,15 @@ export function installEmbeddedRunnerFastRunE2eMocks(
     normalizeProviderTransportWithPlugin: vi.fn(() => undefined),
     prepareProviderDynamicModel: vi.fn(async () => undefined),
     prepareProviderRuntimeAuth: options.prepareProviderRuntimeAuth ?? vi.fn(async () => undefined),
+    prepareProviderSyntheticAuthWithPlugin: vi.fn(async () => undefined),
     resolveProviderAuthProfileId: vi.fn(() => undefined),
     resolveProviderCapabilitiesWithPlugin: vi.fn(() => undefined),
-    resolveExternalAuthProfilesWithPlugins: vi.fn(() => []),
+    resolveProviderDeprecatedAuthProfileIds: vi.fn(() => []),
+    resolveProviderReasoningOutputModeWithPlugin: vi.fn(() => undefined),
     resolveProviderSyntheticAuthWithPlugin: vi.fn(() => undefined),
     runProviderDynamicModel: vi.fn(() => undefined),
     shouldPreferProviderRuntimeResolvedModel: vi.fn(() => false),
+    providerOwnsDynamicModelPreparation: vi.fn(() => false),
     shouldDeferProviderSyntheticProfileAuthWithPlugin: vi.fn(() => false),
   }));
 }
@@ -258,7 +368,6 @@ function resolveMockHarnessId(params: {
     : "openclaw";
 }
 
-/** Installs deterministic backoff mocks for retry/timeout E2E tests. */
 export function installEmbeddedRunnerBackoffE2eMocks(
   options: EmbeddedRunnerBackoffMockOptions,
 ): void {

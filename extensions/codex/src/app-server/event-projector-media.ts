@@ -1,33 +1,107 @@
 import {
   embeddedAgentLog,
-  type EmbeddedRunAttemptParams,
+  type EmbeddedRunAttemptParamsV2 as EmbeddedRunAttemptParams,
+  type MessagingToolSend,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
+import type { AgentHarnessToolResultTelemetry } from "openclaw/plugin-sdk/agent-harness-tool-runtime";
+import type { RemoteWorkspaceFileReader } from "openclaw/plugin-sdk/file-access-runtime";
 import { generatedImageAssetFromBase64 } from "openclaw/plugin-sdk/image-generation";
-import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
-import { readItemString, readString } from "./event-projector-values.js";
+import { resolveGeneratedMediaMaxBytes } from "openclaw/plugin-sdk/media-generation-runtime";
+import { estimateBase64DecodedBytes } from "openclaw/plugin-sdk/media-runtime";
+import {
+  normalizeMediaReferenceForComparison,
+  saveMediaBuffer,
+} from "openclaw/plugin-sdk/media-store";
+import { readStringField as readString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { CodexThreadItem, JsonObject } from "./protocol.js";
 
 const GENERATED_IMAGE_MEDIA_SUBDIR = "tool-image-generation";
-const BYTES_PER_MB = 1024 * 1024;
-const DEFAULT_GENERATED_IMAGE_MAX_BYTES = 6 * BYTES_PER_MB;
+
+type GeneratedImageResult = {
+  itemId: string;
+  result: string;
+  revisedPrompt?: string;
+  source: "native" | "raw";
+};
 
 export class CodexGeneratedMediaProjection {
   private readonly itemIds = new Set<string>();
-  private readonly urlsByItemId = new Map<string, string>();
+  private readonly mediaByItemId = new Map<string, { mediaUrl?: string; savedPath?: string }>();
+  private readonly gatewayMaterializedItemIds = new Set<string>();
+  private readonly pendingMaterializationsByItemId = new Map<string, Promise<void>>();
 
-  constructor(private readonly config: EmbeddedRunAttemptParams["config"]) {}
+  constructor(
+    private readonly config: EmbeddedRunAttemptParams["config"],
+    private readonly remote?: {
+      remoteWorkspaceRoot?: string;
+      readFile?: RemoteWorkspaceFileReader;
+      requestTimeoutMs?: number;
+      signal?: AbortSignal;
+    },
+  ) {}
 
   hasGeneratedMedia(): boolean {
     return this.itemIds.size > 0;
   }
 
-  recordNative(item: CodexThreadItem | undefined): void {
+  async recordNative(item: CodexThreadItem | undefined): Promise<void> {
     if (item?.type !== "imageGeneration") {
       return;
     }
-    const savedPath = readItemString(item, "savedPath")?.trim();
+    this.itemIds.add(item.id);
+    const savedPath = readString(item, "savedPath")?.trim();
     if (savedPath) {
-      this.recordUrl({ itemId: item.id, mediaUrl: savedPath });
+      this.mediaByItemId.set(item.id, { ...this.mediaByItemId.get(item.id), savedPath });
+    }
+    const result = readString(item, "result");
+    if (result) {
+      await this.recordImage({
+        itemId: item.id,
+        result,
+        revisedPrompt: readString(item, "revisedPrompt"),
+        source: "native",
+      });
+      return;
+    }
+    if (savedPath) {
+      if (this.remote?.remoteWorkspaceRoot) {
+        if (!this.remote.readFile) {
+          embeddedAgentLog.warn("codex remote image has no app-server file transfer", {
+            itemId: item.id,
+          });
+          return;
+        }
+        try {
+          const bytes = await this.remote.readFile({
+            path: savedPath,
+            maxBytes: resolveGeneratedMediaMaxBytes(this.config, "image"),
+            signal: this.remote.signal,
+            timeoutMs: this.remote.requestTimeoutMs,
+          });
+          if (!bytes.length) {
+            embeddedAgentLog.warn("codex remote image file returned no inline bytes", {
+              itemId: item.id,
+            });
+            return;
+          }
+          await this.recordImage({
+            itemId: item.id,
+            result: bytes.toString("base64"),
+            revisedPrompt: readString(item, "revisedPrompt"),
+            source: "native",
+          });
+        } catch (error) {
+          embeddedAgentLog.warn("codex app-server remote image file read failed", {
+            itemId: item.id,
+            error,
+          });
+        }
+        return;
+      }
+      const existing = this.mediaByItemId.get(item.id);
+      if (!existing?.mediaUrl) {
+        this.mediaByItemId.set(item.id, { ...existing, mediaUrl: savedPath });
+      }
     }
   }
 
@@ -40,21 +114,55 @@ export class CodexGeneratedMediaProjection {
       return;
     }
     const itemId = readString(item, "id") ?? `raw-image-${this.itemIds.size}`;
-    this.itemIds.add(itemId);
-    const maxBytes = resolveGeneratedImageMaxBytes(this.config);
-    const estimatedDecodedBytes = estimateBase64DecodedBytes(result);
-    if (estimatedDecodedBytes !== undefined && estimatedDecodedBytes > maxBytes) {
-      embeddedAgentLog.warn("codex app-server raw image generation result exceeds media limit", {
-        itemId,
-        estimatedDecodedBytes,
-        maxBytes,
-      });
+    await this.recordImage({
+      itemId,
+      result,
+      revisedPrompt: readString(item, "revised_prompt") ?? readString(item, "revisedPrompt"),
+      source: "raw",
+    });
+  }
+
+  private async recordImage(params: GeneratedImageResult): Promise<void> {
+    this.itemIds.add(params.itemId);
+    if (this.gatewayMaterializedItemIds.has(params.itemId)) {
+      return;
+    }
+    let pending = this.pendingMaterializationsByItemId.get(params.itemId);
+    while (pending) {
+      await pending;
+      if (this.gatewayMaterializedItemIds.has(params.itemId)) {
+        return;
+      }
+      pending = this.pendingMaterializationsByItemId.get(params.itemId);
+    }
+
+    const materialization = this.materializeImage(params);
+    this.pendingMaterializationsByItemId.set(params.itemId, materialization);
+    try {
+      await materialization;
+    } finally {
+      this.pendingMaterializationsByItemId.delete(params.itemId);
+    }
+  }
+
+  private async materializeImage(params: GeneratedImageResult): Promise<void> {
+    const maxBytes = resolveGeneratedMediaMaxBytes(this.config, "image");
+    const estimatedDecodedBytes = estimateBase64DecodedBytes(params.result);
+    if (estimatedDecodedBytes > maxBytes) {
+      embeddedAgentLog.warn(
+        `codex app-server ${params.source} image generation result exceeds media limit`,
+        {
+          itemId: params.itemId,
+          estimatedDecodedBytes,
+          maxBytes,
+        },
+      );
       return;
     }
     const asset = generatedImageAssetFromBase64({
-      base64: result,
+      base64: params.result,
       index: this.itemIds.size,
-      revisedPrompt: readString(item, "revised_prompt") ?? readString(item, "revisedPrompt"),
+      revisedPrompt: params.revisedPrompt,
       fileNamePrefix: "codex-image-generation",
       sniffMimeType: true,
     });
@@ -69,81 +177,76 @@ export class CodexGeneratedMediaProjection {
         maxBytes,
         asset.fileName,
       );
-      this.recordUrl({
-        itemId,
+      this.gatewayMaterializedItemIds.add(params.itemId);
+      this.mediaByItemId.set(params.itemId, {
+        ...this.mediaByItemId.get(params.itemId),
         mediaUrl: saved.path,
-        // The typed savedPath may belong to a remote app-server host. Always
-        // prefer the copy persisted into this gateway's managed media root.
-        replaceExisting: true,
       });
     } catch (error) {
-      embeddedAgentLog.warn("codex app-server raw image generation result save failed", {
-        itemId,
-        error,
-      });
+      embeddedAgentLog.warn(
+        `codex app-server ${params.source} image generation result save failed`,
+        {
+          itemId: params.itemId,
+          error,
+        },
+      );
     }
   }
 
-  buildToolMediaUrls(params: {
+  projectDelivery(params: {
     toolMediaUrls?: string[];
-    messagingToolSentMediaUrls?: string[];
-  }): string[] | undefined {
-    const mediaUrls = new Set(params.toolMediaUrls?.map((url) => url.trim()).filter(Boolean) ?? []);
-    if ((params.messagingToolSentMediaUrls?.length ?? 0) === 0) {
-      for (const mediaUrl of this.urlsByItemId.values()) {
-        mediaUrls.add(mediaUrl);
+    messagingToolSentMediaUrls: string[];
+    messagingToolSentTargets: MessagingToolSend[];
+    confirmedMediaDeliveries?: Readonly<
+      AgentHarnessToolResultTelemetry["confirmedMediaDeliveries"]
+    >;
+  }) {
+    const pendingMedia = new Set<string>();
+    const projectedUrlBySource = new Map<string, string>();
+    for (const { mediaUrl, savedPath } of this.mediaByItemId.values()) {
+      if (!mediaUrl) {
+        continue;
+      }
+      pendingMedia.add(mediaUrl);
+      projectedUrlBySource.set(normalizeMediaReferenceForComparison(mediaUrl), mediaUrl);
+      if (savedPath) {
+        projectedUrlBySource.set(normalizeMediaReferenceForComparison(savedPath), mediaUrl);
       }
     }
-    return mediaUrls.size > 0 ? [...mediaUrls] : params.toolMediaUrls;
-  }
-
-  buildHostOwnedMediaUrls(params: { messagingToolSentMediaUrls?: string[] }): string[] | undefined {
-    if ((params.messagingToolSentMediaUrls?.length ?? 0) > 0) {
-      return undefined;
+    const sentMediaUrls = new Set(params.messagingToolSentMediaUrls);
+    const projectedUrlsByTarget = new Map<MessagingToolSend, Set<string>>();
+    for (const delivery of params.confirmedMediaDeliveries ?? []) {
+      for (const sourceUrl of delivery.sourceUrls) {
+        const projectedUrl = projectedUrlBySource.get(
+          normalizeMediaReferenceForComparison(sourceUrl),
+        );
+        if (!projectedUrl) {
+          continue;
+        }
+        if (delivery.kind === "sourceReply") {
+          pendingMedia.delete(projectedUrl);
+        } else {
+          const targetUrls = projectedUrlsByTarget.get(delivery.target) ?? new Set<string>();
+          targetUrls.add(projectedUrl);
+          projectedUrlsByTarget.set(delivery.target, targetUrls);
+          sentMediaUrls.add(projectedUrl);
+        }
+      }
     }
-    const mediaUrls = [...this.urlsByItemId.values()];
-    return mediaUrls.length > 0 ? mediaUrls : undefined;
-  }
-
-  private recordUrl(params: { itemId: string; mediaUrl: string; replaceExisting?: boolean }): void {
-    if (this.urlsByItemId.has(params.itemId) && params.replaceExisting !== true) {
-      this.itemIds.add(params.itemId);
-      return;
+    const mediaUrls = new Set(params.toolMediaUrls?.map((url) => url.trim()).filter(Boolean) ?? []);
+    for (const mediaUrl of pendingMedia) {
+      mediaUrls.add(mediaUrl);
     }
-    this.urlsByItemId.set(params.itemId, params.mediaUrl);
-    this.itemIds.add(params.itemId);
+    return {
+      toolMediaUrls: mediaUrls.size > 0 ? [...mediaUrls] : params.toolMediaUrls,
+      hostOwnedToolMediaUrls: pendingMedia.size > 0 ? [...pendingMedia] : undefined,
+      messagingToolSentMediaUrls: [...sentMediaUrls],
+      messagingToolSentTargets: params.messagingToolSentTargets.map((target) => {
+        const aliases = projectedUrlsByTarget.get(target);
+        return aliases
+          ? { ...target, mediaUrls: [...new Set([...(target.mediaUrls ?? []), ...aliases])] }
+          : target;
+      }),
+    };
   }
-}
-
-function estimateBase64DecodedBytes(base64: string): number | undefined {
-  let nonWhitespaceLength = 0;
-  let previousCode = -1;
-  let lastCode = -1;
-  for (let i = 0; i < base64.length; i += 1) {
-    const code = base64.charCodeAt(i);
-    if (isBase64WhitespaceCode(code)) {
-      continue;
-    }
-    nonWhitespaceLength += 1;
-    previousCode = lastCode;
-    lastCode = code;
-  }
-  if (nonWhitespaceLength === 0) {
-    return undefined;
-  }
-  const equalsCode = "=".charCodeAt(0);
-  const padding = lastCode === equalsCode ? (previousCode === equalsCode ? 2 : 1) : 0;
-  return Math.max(0, Math.floor((nonWhitespaceLength * 3) / 4) - padding);
-}
-
-function isBase64WhitespaceCode(code: number): boolean {
-  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
-}
-
-function resolveGeneratedImageMaxBytes(config: EmbeddedRunAttemptParams["config"]): number {
-  const configured = config?.agents?.defaults?.mediaMaxMb;
-  if (typeof configured === "number" && Number.isFinite(configured) && configured > 0) {
-    return Math.floor(configured * BYTES_PER_MB);
-  }
-  return DEFAULT_GENERATED_IMAGE_MAX_BYTES;
 }

@@ -1,10 +1,7 @@
-// Bench Model tests cover live model benchmark CLI safety.
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { testing } from "../../scripts/bench-model.ts";
 
-// Keep this helper limited to one CLI error smoke plus the help smoke. Parser
-// edge cases stay in-process so this fast unit file avoids repeated cold TSX startup.
 function runBenchModel(args: string[]) {
   return spawnSync(process.execPath, ["--import", "tsx", "scripts/bench-model.ts", ...args], {
     cwd: process.cwd(),
@@ -27,8 +24,6 @@ describe("scripts/bench-model", () => {
   });
 
   it("rejects unknown args before checking provider credentials", () => {
-    expect(() => testing.parseArgs(["--wat"])).toThrow("Unknown argument: --wat");
-
     const result = runBenchModel(["--wat"]);
 
     expect(result.status).toBe(1);

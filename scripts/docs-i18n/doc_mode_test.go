@@ -32,14 +32,11 @@ func (docChunkTranslator) TranslateRaw(_ context.Context, text, _, _ string) (st
 	}
 }
 
-func (docChunkTranslator) Close() {}
-
 type docLeafFallbackTranslator struct{}
 
 func (docLeafFallbackTranslator) Translate(_ context.Context, text, _, _ string) (string, error) {
 	replacer := strings.NewReplacer(
 		"Gateway refuses to start unless", "Gateway 只有在",
-		"`gateway.auth.mode: \"trusted-proxy\"`", "`gateway.auth.mode: \"trusted-proxy\"`",
 	)
 	return replacer.Replace(text), nil
 }
@@ -50,8 +47,6 @@ func (docLeafFallbackTranslator) TranslateRaw(_ context.Context, text, _, _ stri
 	}
 	return text, nil
 }
-
-func (docLeafFallbackTranslator) Close() {}
 
 type docFrontmatterTranslator struct{}
 
@@ -67,8 +62,6 @@ func (docFrontmatterTranslator) Translate(_ context.Context, text, _, _ string) 
 func (docFrontmatterTranslator) TranslateRaw(_ context.Context, text, _, _ string) (string, error) {
 	return "extra text outside tagged sections", nil
 }
-
-func (docFrontmatterTranslator) Close() {}
 
 type docFrontmatterFallbackTranslator struct{}
 
@@ -101,39 +94,6 @@ func (docFrontmatterFallbackTranslator) TranslateRaw(_ context.Context, text, _,
 	return text, nil
 }
 
-func (docFrontmatterFallbackTranslator) Close() {}
-
-type docProtocolLeakTranslator struct{}
-
-func (docProtocolLeakTranslator) Translate(_ context.Context, text, _, _ string) (string, error) {
-	return text, nil
-}
-
-func (docProtocolLeakTranslator) TranslateRaw(_ context.Context, text, _, _ string) (string, error) {
-	switch {
-	case strings.Contains(text, "First chunk") && strings.Contains(text, "Second chunk"):
-		return strings.Join([]string{
-			"<frontmatter>",
-			"title: leaked",
-			"</frontmatter>",
-			"",
-			"<body>",
-			"First translated",
-			"",
-			"Second translated",
-			"</body>",
-		}, "\n"), nil
-	default:
-		replacer := strings.NewReplacer(
-			"First chunk", "First translated",
-			"Second chunk", "Second translated",
-		)
-		return replacer.Replace(text), nil
-	}
-}
-
-func (docProtocolLeakTranslator) Close() {}
-
 type docWrappedLeafTranslator struct{}
 
 func (docWrappedLeafTranslator) Translate(_ context.Context, text, _, _ string) (string, error) {
@@ -152,8 +112,6 @@ func (docWrappedLeafTranslator) TranslateRaw(_ context.Context, text, _, _ strin
 	}, "\n"), nil
 }
 
-func (docWrappedLeafTranslator) Close() {}
-
 type docComponentLeafFallbackTranslator struct{}
 
 func (docComponentLeafFallbackTranslator) Translate(_ context.Context, text, _, _ string) (string, error) {
@@ -166,8 +124,6 @@ func (docComponentLeafFallbackTranslator) TranslateRaw(_ context.Context, text, 
 	}
 	return text, nil
 }
-
-func (docComponentLeafFallbackTranslator) Close() {}
 
 type docPromptBudgetTranslator struct {
 	rawInputs []string
@@ -186,20 +142,6 @@ func (t *docPromptBudgetTranslator) TranslateRaw(_ context.Context, text, _, _ s
 	return replacer.Replace(text), nil
 }
 
-func (t *docPromptBudgetTranslator) Close() {}
-
-type uppercaseWrapperTranslator struct{}
-
-func (uppercaseWrapperTranslator) Translate(_ context.Context, text, _, _ string) (string, error) {
-	return text, nil
-}
-
-func (uppercaseWrapperTranslator) TranslateRaw(_ context.Context, text, _, _ string) (string, error) {
-	return "<BODY>\n" + strings.ReplaceAll(text, "Regular paragraph.", "Translated paragraph.") + "\n</BODY>\n", nil
-}
-
-func (uppercaseWrapperTranslator) Close() {}
-
 type boundaryWrapperTranslator struct{}
 
 func (boundaryWrapperTranslator) Translate(_ context.Context, text, _, _ string) (string, error) {
@@ -213,8 +155,6 @@ func (boundaryWrapperTranslator) TranslateRaw(_ context.Context, text, _, _ stri
 	return strings.NewReplacer("First item", "Erster Eintrag", "Second item", "Zweiter Eintrag").Replace(text), nil
 }
 
-func (boundaryWrapperTranslator) Close() {}
-
 type oversizedBlockTranslator struct {
 	rawInputs []string
 }
@@ -227,8 +167,6 @@ func (t *oversizedBlockTranslator) TranslateRaw(_ context.Context, text, _, _ st
 	t.rawInputs = append(t.rawInputs, text)
 	return strings.ReplaceAll(text, "Line ", "Translated line "), nil
 }
-
-func (t *oversizedBlockTranslator) Close() {}
 
 type singletonFenceRetryTranslator struct {
 	rawInputs []string
@@ -245,20 +183,6 @@ func (t *singletonFenceRetryTranslator) TranslateRaw(_ context.Context, text, _,
 	}
 	return strings.ReplaceAll(text, "Line ", "Translated line "), nil
 }
-
-func (t *singletonFenceRetryTranslator) Close() {}
-
-type splitProtocolMarkerTranslator struct{}
-
-func (splitProtocolMarkerTranslator) Translate(_ context.Context, text, _, _ string) (string, error) {
-	return text, nil
-}
-
-func (splitProtocolMarkerTranslator) TranslateRaw(_ context.Context, text, _, _ string) (string, error) {
-	return strings.ReplaceAll(text, "[Notice kind=system]", "[Aviso kind=system]"), nil
-}
-
-func (splitProtocolMarkerTranslator) Close() {}
 
 type fencedLiteralMaskingTranslator struct {
 	rawInputs []string
@@ -281,8 +205,6 @@ func (t *fencedLiteralMaskingTranslator) TranslateRaw(_ context.Context, text, _
 	).Replace(text), nil
 }
 
-func (t *fencedLiteralMaskingTranslator) Close() {}
-
 type docSyntaxMaskingTranslator struct {
 	rawInputs []string
 }
@@ -294,11 +216,29 @@ func (t *docSyntaxMaskingTranslator) Translate(_ context.Context, text, _, _ str
 func (t *docSyntaxMaskingTranslator) TranslateRaw(_ context.Context, text, _, _ string) (string, error) {
 	t.rawInputs = append(t.rawInputs, text)
 	translated := strings.ReplaceAll(text, "Visible prose", "Видимый текст")
-	translated = regexp.MustCompile(`(?m)^(__OC_I18N_\d+__)`).ReplaceAllString(translated, "  $1")
+	translated = regexp.MustCompile(`(?m)^(__OC_I18N_\d+__)`).ReplaceAllString(translated, "  1. $1")
 	return translated, nil
 }
 
-func (t *docSyntaxMaskingTranslator) Close() {}
+type accidentalListMarkerTranslator struct{}
+
+func (accidentalListMarkerTranslator) Translate(_ context.Context, text, _, _ string) (string, error) {
+	return text, nil
+}
+
+func (accidentalListMarkerTranslator) TranslateRaw(_ context.Context, text, _, _ string) (string, error) {
+	return strings.ReplaceAll(text, "September begins the standard rate.", "1. September beginnt der Standardtarif."), nil
+}
+
+type translatedOrdinalTranslator struct{}
+
+func (translatedOrdinalTranslator) Translate(_ context.Context, text, _, _ string) (string, error) {
+	return text, nil
+}
+
+func (translatedOrdinalTranslator) TranslateRaw(_ context.Context, text, _, _ string) (string, error) {
+	return strings.NewReplacer("1st failure", "1. Fehler", "2nd failure", "2. Fehler").Replace(text), nil
+}
 
 type duplicateFirstFencedPlaceholderTranslator struct {
 	rawCalls int
@@ -318,8 +258,6 @@ func (t *duplicateFirstFencedPlaceholderTranslator) TranslateRaw(_ context.Conte
 	}
 	return strings.ReplaceAll(text, "Human prose.", "Prosa humana."), nil
 }
-
-func (t *duplicateFirstFencedPlaceholderTranslator) Close() {}
 
 func TestParseTaggedDocumentRejectsMissingBodyCloseAtEOF(t *testing.T) {
 	t.Parallel()
@@ -488,24 +426,32 @@ func TestTranslateDocBodyChunkedFallsBackToSmallerChunks(t *testing.T) {
 func TestStripAndReapplyCommonIndent(t *testing.T) {
 	t.Parallel()
 
-	source := strings.Join([]string{
-		"    <Step title=\"Example\">",
-		"      - item one",
-		"      - item two",
-		"    </Step>",
-		"",
-	}, "\n")
-
-	normalized, indent := stripCommonIndent(source)
-	if indent != "    " {
-		t.Fatalf("expected common indent of four spaces, got %q", indent)
-	}
-	if strings.HasPrefix(normalized, "    ") {
-		t.Fatalf("expected normalized text without common indent:\n%s", normalized)
-	}
-	roundTrip := reapplyCommonIndent(normalized, indent)
-	if roundTrip != source {
-		t.Fatalf("expected indent round-trip to preserve source\nwant:\n%s\ngot:\n%s", source, roundTrip)
+	for _, tc := range []struct {
+		name   string
+		source string
+		indent string
+	}{
+		{
+			name:   "indented component with nested list",
+			source: "    <Step title=\"Example\">\n      - item one\n      - item two\n    </Step>\n",
+			indent: "    ",
+		},
+		{name: "unindented start with spaced tail", source: "Plain paragraph.\n\n  indented tail\n"},
+		{name: "unindented start with tabbed tail", source: "\r\nPlain paragraph.\r\n\tindented tail\r\n"},
+		{name: "unindented middle", source: "  indented start\nPlain paragraph.\n  indented tail\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			normalized, indent := stripCommonIndent(tc.source)
+			if indent != tc.indent {
+				t.Fatalf("expected common indent %q, got %q", tc.indent, indent)
+			}
+			if indent != "" && strings.HasPrefix(normalized, indent) {
+				t.Fatalf("expected normalized text without common indent:\n%s", normalized)
+			}
+			if roundTrip := reapplyCommonIndent(normalized, indent); roundTrip != tc.source {
+				t.Fatalf("expected indent round-trip to preserve source\nwant:\n%s\ngot:\n%s", tc.source, roundTrip)
+			}
+		})
 	}
 }
 
@@ -596,15 +542,18 @@ func TestValidateDocBodyFencedLiteralsRejectsRestoredPlaceholderLeak(t *testing.
 	t.Parallel()
 
 	source := "Before.\n\n```ts\nconst value = \"<user-id>\";\n```\n\nAfter.\n"
-	translated := "До.\n\n__OC_I18N_900014__\n\nПосле.\n"
+	translated := "До.\n\n```ts\nconst value = \"<user-id>\";\n```\n\n__OC_I18N_900014__\n\nПосле.\n"
 
 	err := validateDocBodyFencedLiterals(source, translated)
 	if err == nil {
 		t.Fatal("expected restored placeholder leak to be rejected")
 	}
+	if !strings.Contains(err.Error(), "i18n placeholder mismatch") {
+		t.Fatalf("expected placeholder mismatch, got %v", err)
+	}
 }
 
-func TestFinalDocOutputRejectsI18NPlaceholderLeak(t *testing.T) {
+func TestSameI18NProtocolMarkersRejectsInventedMarkers(t *testing.T) {
 	t.Parallel()
 
 	if sameI18NProtocolMarkers("Regular prose.\n", "Обычный текст.\n__OC_I18N_900014__\n") {
@@ -746,6 +695,8 @@ func TestNormalizeMaskedListMarkerPlaceholdersRemovesAddedContainers(t *testing.
 		"  __OC_I18N_000001__Top level",
 		"> __OC_I18N_000002__Nested",
 		"  > __OC_I18N_000003__Quoted",
+		"1. __OC_I18N_000001__Numbered wrapper",
+		"  - __OC_I18N_000002__Bullet wrapper",
 		"  __OC_I18N_000004__ prose",
 		"",
 	}, "\n")
@@ -753,12 +704,78 @@ func TestNormalizeMaskedListMarkerPlaceholdersRemovesAddedContainers(t *testing.
 		"__OC_I18N_000001__Top level",
 		"__OC_I18N_000002__Nested",
 		"__OC_I18N_000003__Quoted",
+		"__OC_I18N_000001__Numbered wrapper",
+		"__OC_I18N_000002__Bullet wrapper",
 		"  __OC_I18N_000004__ prose",
 		"",
 	}, "\n")
 
 	if got := normalizeMaskedListMarkerPlaceholders(translated, mapping); got != want {
 		t.Fatalf("normalized placeholders changed unexpectedly\nwant:\n%s\ngot:\n%s", want, got)
+	}
+}
+
+func TestEscapeUnexpectedMarkdownListMarkersPreservesFencedExamples(t *testing.T) {
+	t.Parallel()
+
+	translated := strings.Join([]string{
+		"1. September beginnt der Standardtarif.",
+		"- Unbeabsichtigter Aufzählungspunkt.",
+		"> 2) Verschachtelte Nummerierung.",
+		"- __OC_I18N_000001__Maskierter Listeneintrag.",
+		"3. September mit __OC_I18N_000002__Inlinecode.",
+		"```md",
+		"1. Beispiel bleibt unverändert.",
+		"```",
+		"",
+	}, "\n")
+	want := strings.Join([]string{
+		`1\. September beginnt der Standardtarif.`,
+		`\- Unbeabsichtigter Aufzählungspunkt.`,
+		`> 2\) Verschachtelte Nummerierung.`,
+		"- __OC_I18N_000001__Maskierter Listeneintrag.",
+		`3\. September mit __OC_I18N_000002__Inlinecode.`,
+		"```md",
+		"1. Beispiel bleibt unverändert.",
+		"```",
+		"",
+	}, "\n")
+
+	if got := escapeUnexpectedMarkdownListMarkers(translated, map[string]string{"__OC_I18N_000001__": "- "}); got != want {
+		t.Fatalf("unexpected escaped list markers:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestNormalizeMaskedListMarkerSpacingRestoresSourceWhitespace(t *testing.T) {
+	t.Parallel()
+
+	first := "__OC_I18N_000001__"
+	second := "__OC_I18N_000002__"
+	markers := map[string]string{first: "- ", second: "  - "}
+	source := "Intro.\n\n" + first + "First\n  continuation\n" + second + "Second\n"
+	translated := "Einleitung. " + first + "Erste\n  Fortsetzung\n\n\n" + second + "Zweite\n"
+	want := "Einleitung.\n\n" + first + "Erste\n  Fortsetzung\n" + second + "Zweite\n"
+
+	if got := normalizeMaskedListMarkerSpacing(source, translated, markers); got != want {
+		t.Fatalf("unexpected normalized spacing:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestTranslateDocBodyChunkedEscapesTranslatedOrdinalAtListItemStart(t *testing.T) {
+	t.Parallel()
+
+	body := "- 1st failure: 30 seconds\n- 2nd failure: 1 minute\n- 3rd+ failure: 5 minutes\n"
+	translated, err := translateDocBodyChunked(
+		context.Background(), translatedOrdinalTranslator{}, "concepts/model-failover.md", body, "en", "de",
+	)
+	if err != nil {
+		t.Fatalf("translateDocBodyChunked returned error: %v", err)
+	}
+	if !strings.Contains(translated, `- 1\. Fehler: 30 seconds`) || !strings.Contains(translated, `- 2\. Fehler: 1 minute`) {
+		t.Fatalf("expected translated ordinals to be escaped:\n%s", translated)
+	}
+	if err := validateDocBodyFencedLiterals(body, translated); err != nil {
+		t.Fatalf("expected repaired final structure to validate: %v", err)
 	}
 }
 
@@ -799,6 +816,30 @@ func TestValidateDocChunkTranslationAcceptsReorderedInlineCode(t *testing.T) {
 	}
 }
 
+func TestUnwrapUnexpectedInlineCodeSpans(t *testing.T) {
+	t.Parallel()
+
+	source := "Use labels in ordinary prose.\n"
+	translated := "Verwende `Bezeichnungen` in `normalem Text`.\n"
+	want := "Verwende Bezeichnungen in normalem Text.\n"
+	if got := unwrapUnexpectedInlineCodeSpans(source, translated); got != want {
+		t.Fatalf("unexpected inline-code repair:\n%s\nwant:\n%s", got, want)
+	}
+	if err := validateDocChunkTranslation(source, want); err != nil {
+		t.Fatalf("expected repaired translation to validate: %v", err)
+	}
+}
+
+func TestUnwrapUnexpectedInlineCodeSpansPreservesSourceCodeContract(t *testing.T) {
+	t.Parallel()
+
+	source := "Use `--source`.\n"
+	translated := "Verwende `--target`.\n"
+	if got := unwrapUnexpectedInlineCodeSpans(source, translated); got != translated {
+		t.Fatalf("expected source inline-code contract to remain untouched: %q", got)
+	}
+}
+
 func TestMaskMarkdownDocSyntaxPreservesCanonicalNestedBackticks(t *testing.T) {
 	t.Parallel()
 
@@ -809,9 +850,7 @@ func TestMaskMarkdownDocSyntaxPreservesCanonicalNestedBackticks(t *testing.T) {
 		"",
 	}, "\n")
 	state := NewPlaceholderState(source)
-	placeholders := []string{}
-	mapping := map[string]string{}
-	masked := maskMarkdownDocSyntax(source, state.Next, &placeholders, mapping)
+	masked := maskMarkdownDocSyntax(source, state)
 
 	wantLiterals := []string{"`command`", "`` label: `command` ``", "`callback`", "`value`", "`C:\\`"}
 	for _, literal := range wantLiterals {
@@ -825,7 +864,7 @@ func TestMaskMarkdownDocSyntaxPreservesCanonicalNestedBackticks(t *testing.T) {
 		}
 	}
 	maskedLiterals := []string{}
-	for _, value := range mapping {
+	for _, value := range state.mapping {
 		if strings.HasPrefix(value, "`") {
 			maskedLiterals = append(maskedLiterals, value)
 		}
@@ -833,7 +872,7 @@ func TestMaskMarkdownDocSyntaxPreservesCanonicalNestedBackticks(t *testing.T) {
 	if !sameStringMultiset(wantLiterals, maskedLiterals) {
 		t.Fatalf("masked inline literals = %v, want %v", maskedLiterals, wantLiterals)
 	}
-	if restored := unmaskMarkdown(masked, placeholders, mapping); restored != source {
+	if restored := unmaskMarkdown(masked, state.placeholders, state.mapping); restored != source {
 		t.Fatalf("inline-code round trip changed source:\n%s\nwant:\n%s", restored, source)
 	}
 }
@@ -851,9 +890,7 @@ func TestMaskMarkdownDocSyntaxProtectsProductLinksInsideRawHTML(t *testing.T) {
 		"",
 	}, "\n")
 	state := NewPlaceholderState(source)
-	placeholders := []string{}
-	mapping := map[string]string{}
-	masked := maskMarkdownDocSyntax(source, state.Next, &placeholders, mapping)
+	masked := maskMarkdownDocSyntax(source, state)
 
 	if strings.Contains(masked, "[Discord](/channels/discord)") {
 		t.Fatalf("expected protected link %q to be masked:\n%s", "Discord", masked)
@@ -867,7 +904,7 @@ func TestMaskMarkdownDocSyntaxProtectsProductLinksInsideRawHTML(t *testing.T) {
 	if !strings.Contains(masked, "[Render](/guides/pre-render)") {
 		t.Fatalf("expected contextual ordinary-word label to remain translatable:\n%s", masked)
 	}
-	if restored := unmaskMarkdown(masked, placeholders, mapping); restored != source {
+	if restored := unmaskMarkdown(masked, state.placeholders, state.mapping); restored != source {
 		t.Fatalf("protected-link round trip changed source:\n%s\nwant:\n%s", restored, source)
 	}
 }
@@ -877,9 +914,7 @@ func TestMaskMarkdownDocSyntaxKeepsProtectedLinkAssociationOpaque(t *testing.T) 
 
 	source := "Read [Slack](/channels/slack) and nearby Slack setup notes.\n"
 	state := NewPlaceholderState(source)
-	placeholders := []string{}
-	mapping := map[string]string{}
-	masked := maskMarkdownDocSyntax(source, state.Next, &placeholders, mapping)
+	masked := maskMarkdownDocSyntax(source, state)
 
 	if strings.Contains(masked, "[Slack]") || strings.Contains(masked, "/channels/slack") {
 		t.Fatalf("expected protected link label and destination to share one opaque placeholder:\n%s", masked)
@@ -887,10 +922,10 @@ func TestMaskMarkdownDocSyntaxKeepsProtectedLinkAssociationOpaque(t *testing.T) 
 	if !strings.Contains(masked, "nearby Slack setup notes") {
 		t.Fatalf("expected ordinary surrounding product prose to remain visible:\n%s", masked)
 	}
-	if len(placeholders) != 1 || mapping[placeholders[0]] != "[Slack](/channels/slack)" {
-		t.Fatalf("unexpected protected-link placeholder mapping: placeholders=%v mapping=%v", placeholders, mapping)
+	if len(state.placeholders) != 1 || state.mapping[state.placeholders[0]] != "[Slack](/channels/slack)" {
+		t.Fatalf("unexpected protected-link placeholder mapping: placeholders=%v mapping=%v", state.placeholders, state.mapping)
 	}
-	if restored := unmaskMarkdown(masked, placeholders, mapping); restored != source {
+	if restored := unmaskMarkdown(masked, state.placeholders, state.mapping); restored != source {
 		t.Fatalf("protected-link round trip changed source:\n%s\nwant:\n%s", restored, source)
 	}
 }
@@ -1093,6 +1128,38 @@ func TestValidateDocChunkTranslationAllowsTranslatedProseInIsolatedIndentedFence
 	}
 }
 
+func TestValidateDocChunkTranslationAllowsDedentedCodeInIndentedFence(t *testing.T) {
+	t.Parallel()
+
+	sourceFence := "    ```typescript\n" +
+		"const plugin = createPlugin<Account>({\n" +
+		"  // Account resolution belongs on `config`.\n" +
+		"  notify: (code) => `Pairing code: ${code}`,\n" +
+		"});\n" +
+		"    ```\n"
+	translatedFence := "    ```typescript\n" +
+		"const plugin = createPlugin<Account>({\n" +
+		"  // La resolución de cuentas pertenece a `config`.\n" +
+		"  notify: (code) => `Código de emparejamiento: ${code}`,\n" +
+		"});\n" +
+		"    ```\n"
+
+	if err := validateDocChunkTranslation(sourceFence, translatedFence); err != nil {
+		t.Fatalf("expected translated pure fenced chunk to validate, got %v", err)
+	}
+
+	source := "<Example>\n" + sourceFence + "    Run `openclaw doctor` after editing.\n</Example>\n"
+	translated := "<Example>\n" + translatedFence + "    Ejecuta `openclaw doctor` después de editar.\n</Example>\n"
+	if err := validateDocChunkTranslation(source, translated); err != nil {
+		t.Fatalf("expected translated component fence and preserved trailing inline code to validate, got %v", err)
+	}
+	changedTrailingCode := strings.Replace(translated, "`openclaw doctor`", "`openclaw fix`", 1)
+	err := validateDocChunkTranslation(source, changedTrailingCode)
+	if err == nil || !strings.Contains(err.Error(), "inline code mismatch") {
+		t.Fatalf("expected changed inline code after the fence to be rejected, got %v", err)
+	}
+}
+
 func TestValidateDocChunkTranslationRejectsChangedCodeInSplitComponentBody(t *testing.T) {
 	t.Parallel()
 
@@ -1209,7 +1276,7 @@ func TestValidateDocChunkTranslationRejectsTranslatedFencedProtocolMarkers(t *te
 		"",
 		"    ```text",
 		"    [<sender>에게 답장 중 id:<stanzaId>]",
-		"    <인용된 본문 또는 미디어 자리표시자>",
+		"    <quoted body or media placeholder>",
 		"    [/답장 중]",
 		"    ```",
 		"",
@@ -1220,8 +1287,8 @@ func TestValidateDocChunkTranslationRejectsTranslatedFencedProtocolMarkers(t *te
 	if err == nil {
 		t.Fatal("expected translated fenced protocol markers to be rejected")
 	}
-	if !strings.Contains(err.Error(), "fenced placeholder mismatch") && !strings.Contains(err.Error(), "fenced protocol marker mismatch") {
-		t.Fatalf("expected fenced literal mismatch, got %v", err)
+	if !strings.Contains(err.Error(), "fenced protocol marker mismatch") {
+		t.Fatalf("expected fenced protocol marker mismatch, got %v", err)
 	}
 }
 
@@ -1791,7 +1858,7 @@ func TestValidateDocChunkTranslationStopsFencedLiteralsAtContainerBoundary(t *te
 func TestTranslateDocBodyChunkedPreservesMarkersAfterSplit(t *testing.T) {
 	body := strings.Join([]string{
 		"```text",
-		"Line 01",
+		"Human prose.",
 		"Line 02",
 		"Line 03",
 		"Line 04",
@@ -1807,7 +1874,13 @@ func TestTranslateDocBodyChunkedPreservesMarkersAfterSplit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected split translation to preserve masked protocol markers, got %v", err)
 	}
-	if !strings.Contains(translated, "[Notice kind=system]") || !strings.Contains(translated, "[/Notice]") {
+	if len(translator.rawInputs) < 2 {
+		t.Fatalf("expected multiple split translation calls, got %d", len(translator.rawInputs))
+	}
+	if !strings.Contains(translated, "Prosa humana.") {
+		t.Fatalf("expected translated prose after splitting:\n%s", translated)
+	}
+	if strings.Count(translated, "[Notice kind=system]") != 1 || strings.Count(translated, "[/Notice]") != 1 {
 		t.Fatalf("expected original protocol markers after split translation:\n%s", translated)
 	}
 	if strings.Contains(translated, "[Aviso kind=system]") {
@@ -2042,43 +2115,6 @@ func TestValidateDocChunkTranslationRejectsTopLevelBodyWrapperLeakEvenWhenSource
 	}
 }
 
-func TestTranslateDocBodyChunkedSplitsOnProtocolTokenLeakage(t *testing.T) {
-	body := strings.Join([]string{
-		"First chunk",
-		"",
-		"Second chunk",
-		"",
-	}, "\n")
-
-	t.Setenv("OPENCLAW_DOCS_I18N_DOC_CHUNK_MAX_BYTES", "4096")
-	translated, err := translateDocBodyChunked(context.Background(), docProtocolLeakTranslator{}, "gateway/configuration-reference.md", body, "en", "zh-CN")
-	if err != nil {
-		t.Fatalf("translateDocBodyChunked returned error: %v", err)
-	}
-	if strings.Contains(translated, "<frontmatter>") || strings.Contains(translated, "<body>") || strings.Contains(translated, "[[[FM_") {
-		t.Fatalf("expected protocol wrapper leakage to be removed after split:\n%s", translated)
-	}
-	if !strings.Contains(translated, "First translated") || !strings.Contains(translated, "Second translated") {
-		t.Fatalf("expected split chunks to translate successfully:\n%s", translated)
-	}
-}
-
-func TestTranslateDocBodyChunkedStripsUppercaseBodyWrapper(t *testing.T) {
-	body := "Regular paragraph.\n"
-
-	t.Setenv("OPENCLAW_DOCS_I18N_DOC_CHUNK_MAX_BYTES", "4096")
-	translated, err := translateDocBodyChunked(context.Background(), uppercaseWrapperTranslator{}, "gateway/configuration-reference.md", body, "en", "zh-CN")
-	if err != nil {
-		t.Fatalf("translateDocBodyChunked returned error: %v", err)
-	}
-	if strings.Contains(strings.ToLower(translated), "<body>") {
-		t.Fatalf("expected uppercase wrapper to be stripped:\n%s", translated)
-	}
-	if !strings.Contains(translated, "Translated paragraph.") {
-		t.Fatalf("expected translated body content to survive unwrap:\n%s", translated)
-	}
-}
-
 func TestTranslateDocBodyChunkedPreservesListStructureAcrossSanitizedChunkBoundary(t *testing.T) {
 	body := "Intro paragraph.\n\n1. First item\n2. Second item\n\n"
 
@@ -2092,6 +2128,19 @@ func TestTranslateDocBodyChunkedPreservesListStructureAcrossSanitizedChunkBounda
 	}
 	if !strings.Contains(translated, "Einleitung\n\n1. Erster Eintrag") {
 		t.Fatalf("expected paragraph/list boundary to survive chunk assembly:\n%s", translated)
+	}
+}
+
+func TestTranslateDocBodyChunkedPreservesHeadingBetweenListsWithIndentedTail(t *testing.T) {
+	body := "- First item\n- Second item\n\n## Code sample\n\n- Third item\n  continuation\n"
+
+	translated, err := translateDocBodyChunked(context.Background(), docChunkTranslator{}, "example.md", body, "en", "zh-CN")
+	if err != nil {
+		t.Fatalf("expected separate lists to survive translation, got %v", err)
+	}
+	want := strings.ReplaceAll(body, "Code sample", "代码示例")
+	if translated != want {
+		t.Fatalf("expected heading and list indentation to be preserved\nwant:\n%s\ngot:\n%s", want, translated)
 	}
 }
 
@@ -2247,8 +2296,8 @@ func TestTranslateDocBodyChunkedSplitsOversizedSingletonBlock(t *testing.T) {
 }
 
 func TestTranslateDocBodyChunkedSplitsSingletonBlockWhenPromptBudgetExceeded(t *testing.T) {
-	lineA := "Alpha chunk with { braces }\n"
-	lineB := "Beta chunk with | pipes |\n"
+	lineA := "Line Alpha chunk with { braces }\n"
+	lineB := "Line Beta chunk with | pipes |\n"
 	body := lineA + lineB + "\n"
 	budget := max(estimateDocPromptCost(lineA), estimateDocPromptCost(lineB)) + 1
 	if estimateDocPromptCost(body) <= budget {
@@ -2270,8 +2319,9 @@ func TestTranslateDocBodyChunkedSplitsSingletonBlockWhenPromptBudgetExceeded(t *
 			t.Fatalf("expected split chunk under prompt budget, got cost=%d budget=%d:\n%s", estimateDocPromptCost(input), budget, input)
 		}
 	}
-	if !strings.Contains(translated, "Alpha chunk") || !strings.Contains(translated, "Beta chunk") {
-		t.Fatalf("expected translated singleton parts to be reassembled:\n%s", translated)
+	want := "Translated line Alpha chunk with { braces }\nTranslated line Beta chunk with | pipes |\n\n"
+	if translated != want {
+		t.Fatalf("expected translated singleton parts to be reassembled\nwant:\n%s\ngot:\n%s", want, translated)
 	}
 }
 
@@ -2298,13 +2348,14 @@ func TestTranslateDocBodyChunkedSplitsOversizedFenceBeforeTrailingProse(t *testi
 	}
 	for _, input := range translator.rawInputs {
 		if strings.Contains(input, "Line 01") || strings.Contains(input, "Line 02") || strings.Contains(input, "Line 03") || strings.Contains(input, "Line 04") {
-			if !strings.Contains(input, "```md") || !strings.Contains(input, "```") {
+			if !strings.HasPrefix(input, "```md\n") || !strings.HasSuffix(strings.TrimSpace(input), "\n```") {
 				t.Fatalf("expected fenced split input to keep matched fence wrappers:\n%s", input)
 			}
 		}
 	}
-	if !strings.Contains(translated, "Translated line 01") || !strings.Contains(translated, "Trailing paragraph after the fence.") {
-		t.Fatalf("expected fence content and trailing prose to survive split:\n%s", translated)
+	want := "```md\nTranslated line 01\nTranslated line 02\nTranslated line 03\nTranslated line 04\n```\nTrailing paragraph after the fence.\n"
+	if translated != want {
+		t.Fatalf("expected fence content and trailing prose to survive split\nwant:\n%s\ngot:\n%s", want, translated)
 	}
 }
 
@@ -2312,6 +2363,7 @@ func TestTranslateDocBodyChunkedMasksInlineCodeAndListMarkers(t *testing.T) {
 	body := strings.Join([]string{
 		"- Visible prose uses `openclaw config`.",
 		"  1. Visible prose keeps ``nested `ticks` `` exact.",
+		"- Visible prose keeps Hailuo 2.3/02 exact.",
 		"- Channel configs:",
 		"  - Telegram: Visible prose.",
 		"  - WhatsApp: Visible prose.",
@@ -2336,7 +2388,7 @@ func TestTranslateDocBodyChunkedMasksInlineCodeAndListMarkers(t *testing.T) {
 		t.Fatal("expected raw translator inputs")
 	}
 	for _, input := range translator.rawInputs {
-		if strings.Contains(input, "`openclaw config`") || strings.Contains(input, "``nested `ticks` ``") {
+		if strings.Contains(input, "`openclaw config`") || strings.Contains(input, "``nested `ticks` ``") || strings.Contains(input, "2.3/02") {
 			t.Fatalf("expected inline code outside fences to be masked:\n%s", input)
 		}
 		if strings.Contains(input, "- Visible prose uses") || strings.Contains(input, "1. Visible prose keeps") || strings.Contains(input, "> - Visible prose inside a quote.") {
@@ -2349,6 +2401,7 @@ func TestTranslateDocBodyChunkedMasksInlineCodeAndListMarkers(t *testing.T) {
 	for _, exact := range []string{
 		"- Видимый текст uses `openclaw config`.",
 		"  1. Видимый текст keeps ``nested `ticks` `` exact.",
+		"- Видимый текст keeps Hailuo 2.3/02 exact.",
 		"- Channel configs:\n  - Telegram: Видимый текст.\n  - WhatsApp: Видимый текст.",
 		"> - Видимый текст inside a quote.",
 		"```md\n- Видимый текст and `fenced example` stay exposed.\n```",
@@ -2363,8 +2416,29 @@ func TestTranslateDocBodyChunkedMasksInlineCodeAndListMarkers(t *testing.T) {
 	}
 }
 
+func TestTranslateDocBodyChunkedEscapesModelInventedListMarker(t *testing.T) {
+	t.Parallel()
+
+	body := "1. First step.\n2. Second step.\n\nSeptember begins the standard rate.\n"
+	translated, err := translateDocBodyChunked(
+		context.Background(), accidentalListMarkerTranslator{}, "concepts/model-failover.md", body, "en", "de",
+	)
+	if err != nil {
+		t.Fatalf("translateDocBodyChunked returned error: %v", err)
+	}
+	if !strings.Contains(translated, "1. First step.\n2. Second step.") {
+		t.Fatalf("expected source list markers to be restored:\n%s", translated)
+	}
+	if !strings.Contains(translated, `1\. September beginnt der Standardtarif.`) {
+		t.Fatalf("expected model-invented list marker to be escaped:\n%s", translated)
+	}
+	if err := validateDocBodyFencedLiterals(body, translated); err != nil {
+		t.Fatalf("expected repaired final structure to validate: %v", err)
+	}
+}
+
 func TestTranslateDocBodyChunkedRetriesSingletonFenceAfterValidationFailure(t *testing.T) {
-	body := strings.Join([]string{
+	fencedBody := strings.Join([]string{
 		"```md",
 		"Line 01",
 		"Line 02",
@@ -2377,29 +2451,38 @@ func TestTranslateDocBodyChunkedRetriesSingletonFenceAfterValidationFailure(t *t
 	t.Setenv("OPENCLAW_DOCS_I18N_DOC_CHUNK_MAX_BYTES", "4096")
 	t.Setenv("OPENCLAW_DOCS_I18N_DOC_CHUNK_PROMPT_BUDGET", "4096")
 
-	translator := &singletonFenceRetryTranslator{}
-	translated, err := translateDocBodyChunked(context.Background(), translator, "gateway/configuration-reference.md", body, "en", "zh-CN")
-	if err != nil {
-		t.Fatalf("translateDocBodyChunked returned error: %v", err)
-	}
-	if len(translator.rawInputs) < 3 {
-		t.Fatalf("expected singleton fence retry to split after validation failure, saw %d input(s)", len(translator.rawInputs))
-	}
-	if !strings.Contains(translator.rawInputs[0], "Line 01") || !strings.Contains(translator.rawInputs[0], "Line 04") {
-		t.Fatalf("expected first raw attempt to include the original fenced block:\n%s", translator.rawInputs[0])
-	}
-	for _, input := range translator.rawInputs[1:] {
-		if strings.Contains(input, "Line 01") || strings.Contains(input, "Line 02") || strings.Contains(input, "Line 03") || strings.Contains(input, "Line 04") {
-			if !strings.Contains(input, "```md") || !strings.Contains(input, "```") {
-				t.Fatalf("expected split retry inputs to preserve fence wrappers:\n%s", input)
+	for _, tc := range []struct {
+		name     string
+		trailing string
+	}{
+		{name: "singleton"},
+		{name: "trailing blank block", trailing: "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fencedBody + tc.trailing
+			translator := &singletonFenceRetryTranslator{}
+			translated, err := translateDocBodyChunked(context.Background(), translator, "gateway/configuration-reference.md", body, "en", "zh-CN")
+			if err != nil {
+				t.Fatalf("translateDocBodyChunked returned error: %v", err)
 			}
-		}
-	}
-	if !strings.Contains(translated, "Translated line 01") || !strings.Contains(translated, "Translated line 04") {
-		t.Fatalf("expected singleton fence retry to reassemble translated output:\n%s", translated)
-	}
-	if sourceCount, translatedCount := summarizeDocChunkStructure(body).fenceCount, summarizeDocChunkStructure(translated).fenceCount; sourceCount != translatedCount {
-		t.Fatalf("expected singleton fence retry to preserve one fenced block, source=%d translated=%d:\n%s", sourceCount, translatedCount, translated)
+			if len(translator.rawInputs) < 3 {
+				t.Fatalf("expected singleton fence retry to split after validation failure, saw %d input(s)", len(translator.rawInputs))
+			}
+			if !strings.Contains(translator.rawInputs[0], "Line 01") || !strings.Contains(translator.rawInputs[0], "Line 04") {
+				t.Fatalf("expected first raw attempt to include the original fenced block:\n%s", translator.rawInputs[0])
+			}
+			for _, input := range translator.rawInputs[1:] {
+				if strings.Contains(input, "Line 01") || strings.Contains(input, "Line 02") || strings.Contains(input, "Line 03") || strings.Contains(input, "Line 04") {
+					if !strings.Contains(input, "```md") || !strings.Contains(input, "```") {
+						t.Fatalf("expected split retry inputs to preserve fence wrappers:\n%s", input)
+					}
+				}
+			}
+			want := "```md\nTranslated line 01\nTranslated line 02\nTranslated line 03\nTranslated line 04\n```\n" + tc.trailing
+			if translated != want {
+				t.Fatalf("expected one reassembled fence with all translated lines\nwant:\n%s\ngot:\n%s", want, translated)
+			}
+		})
 	}
 }
 
@@ -2582,8 +2665,8 @@ func TestValidateDocBodyRejectsChangedCompositeLiteral(t *testing.T) {
 func TestExtractNumericValuesKeepsLowAmbiguityComposites(t *testing.T) {
 	t.Parallel()
 
-	got := strings.Join(extractNumericValues("0xFF 0b101 0o755 1.5:1 24/7 1e-3 v1.2.3 v24/7 24/7z"), ",")
-	if want := "0xFF,0b101,0o755,1.5:1,24/7,1e-3"; got != want {
+	got := strings.Join(extractNumericValues("0xFF 0b101 0o755 1.5:1 24/7 1e-3 v1.2.3 v24/7 24/7z Hailuo-2.3/02"), ",")
+	if want := "0xFF,0b101,0o755,1.5:1,24/7,1e-3,2.3/02"; got != want {
 		t.Fatalf("unexpected composite literals: got=%q want=%q", got, want)
 	}
 	if err := validateDocChunkTranslation("Supports 1:1 conversations.\n", "Unterstützt 1:1-Unterhaltungen.\n"); err != nil {
@@ -2591,6 +2674,9 @@ func TestExtractNumericValuesKeepsLowAmbiguityComposites(t *testing.T) {
 	}
 	if err := validateDocChunkTranslation("Available 24/7.\n", "24/7 उपलब्ध।\n"); err != nil {
 		t.Fatalf("expected translated prose around exact slash ratio to pass: %v", err)
+	}
+	if err := validateDocChunkTranslation("Hailuo 2.3/02 models.\n", "Hailuo-2.3/02-Modelle.\n"); err != nil {
+		t.Fatalf("expected locale hyphen compound around exact ratio to pass: %v", err)
 	}
 }
 
@@ -2683,7 +2769,6 @@ func TestContextualProtectedProductLinksRecognizeCanonicalDestinations(t *testin
 		{"fal", "/providers/fal"},
 		{"Fal", "/providers/fal"},
 		{"Fireworks", "/providers/fireworks"},
-		{"Inferrs", "/providers/inferrs"},
 		{"Meta", "/providers/meta"},
 		{"Runway", "/providers/runway"},
 		{"Synthetic", "/providers/synthetic"},

@@ -31,27 +31,34 @@ struct BrowserProfileImportBannerContent: Equatable {
             let browsers = Self.browserList(for: profiles)
             return BrowserProfileImportBannerContent(
                 title: String(localized: "Use your browser logins"),
-                subtitle: String(localized: """
-                Copy cookies from \(browsers) into an isolated agent profile. \
+                subtitle: String(format: String(localized: """
+                Copy cookies from %@ into an isolated agent profile. \
                 Passwords are never touched.
-                """),
+                """), browsers),
                 badge: .globe,
                 action: .importProfiles(profiles))
         case let .importing(profile, target):
             return BrowserProfileImportBannerContent(
                 title: String(localized: "Importing browser cookies…"),
-                subtitle: String(localized: """
-                Copying \(profile.displayName) into “\(target)”. Touch ID may be required.
-                """),
+                subtitle: String(
+                    format: String(localized: """
+                    Copying %@ into “%@”. Touch ID may be required.
+                    """),
+                    profile.displayName,
+                    target),
                 badge: .progress,
                 action: .none)
         case let .imported(result):
             return BrowserProfileImportBannerContent(
                 title: String(localized: "Browser logins imported"),
-                subtitle: String(localized: """
-                \(result.cookies.imported) of \(result.cookies.total) cookies copied into \
-                “\(result.into)” — now the default profile for agent browsing.
-                """),
+                subtitle: String(
+                    format: String(localized: """
+                    %lld of %lld cookies copied into \
+                    “%@” — now the default profile for agent browsing.
+                    """),
+                    result.cookies.imported,
+                    result.cookies.total,
+                    result.into),
                 badge: .success,
                 action: .none)
         case let .failed(message, _):
@@ -64,13 +71,8 @@ struct BrowserProfileImportBannerContent: Equatable {
     }
 
     static func browserList(for profiles: [BrowserSystemProfile]) -> String {
-        var names: [String] = []
-        for profile in profiles {
-            let name = profile.browserDisplayName
-            if !names.contains(name) {
-                names.append(name)
-            }
-        }
+        var seen = Set<String>()
+        let names = profiles.map(\.browserDisplayName).filter { seen.insert($0).inserted }
         switch names.count {
         case 0:
             return String(localized: "your browser")
@@ -119,7 +121,7 @@ struct BrowserProfileImportBannerView: View {
                 .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
         .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(content.title). \(content.subtitle)")
+        .accessibilityLabel(Text(verbatim: "\(content.title). \(content.subtitle)"))
     }
 
     @ViewBuilder
@@ -172,20 +174,13 @@ struct BrowserProfileImportBannerView: View {
         .buttonStyle(.plain)
         .disabled(content.badge == .progress)
         .opacity(content.badge == .progress ? 0.4 : 1)
-        .help("Dismiss")
         .accessibilityLabel("Dismiss")
     }
 }
 
 extension BrowserProfileImportBannerView {
-    /// Wraps the dashboard web view in a pane that floats the shared import
-    /// banner on top; the banner renders empty (zero height) until the model
-    /// has an offer or outcome to show.
     @MainActor
-    static func makeDashboardPane(webView: NSView) -> NSView {
-        let container = NSView()
-        webView.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(webView)
+    static func install(in container: NSView) {
         let banner = NSHostingView(rootView: BrowserProfileImportBannerView(model: .shared))
         banner.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(banner)
@@ -193,10 +188,6 @@ extension BrowserProfileImportBannerView {
         let bannerWidth = banner.widthAnchor.constraint(equalToConstant: 560)
         bannerWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            webView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            webView.topAnchor.constraint(equalTo: container.topAnchor),
-            webView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             // Float just below the 50px titlebar clearance the native chrome
             // CSS reserves so the card never collides with window controls.
             banner.topAnchor.constraint(equalTo: container.topAnchor, constant: 58),
@@ -204,7 +195,6 @@ extension BrowserProfileImportBannerView {
             banner.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 16),
             bannerWidth,
         ])
-        return container
     }
 }
 
@@ -226,21 +216,17 @@ private struct BannerBadgeIcon: View {
             .padding(.trailing, 2)
     }
 
-    @ViewBuilder
     private var badgeSymbol: some View {
-        switch self.badge {
+        let (symbol, size, color): (String, CGFloat, Color) = switch self.badge {
         case .globe, .progress:
-            Image(systemName: "globe")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
+            ("globe", 11, .accentColor)
         case .success:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.green)
+            ("checkmark.circle.fill", 13, .green)
         case .failure:
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.orange)
+            ("exclamationmark.triangle.fill", 11, .orange)
         }
+        return Image(systemName: symbol)
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(color)
     }
 }

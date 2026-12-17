@@ -1,151 +1,181 @@
+import { Compile } from "typebox/compile";
 import { describe, expect, it } from "vitest";
+import * as p from "./index.js";
 import {
-  validatePluginsInstallParams,
-  validatePluginsInstallResult,
-  validatePluginsListParams,
-  validatePluginsListResult,
-  validatePluginsRefreshParams,
-  validatePluginsRefreshResult,
-  validatePluginsSearchParams,
-  validatePluginsSearchResult,
-  validatePluginsSetEnabledParams,
-  validatePluginsSetEnabledResult,
-  validatePluginsUninstallParams,
-  validatePluginsUninstallResult,
-} from "./index.js";
+  PluginCatalogEntrySchema,
+  PluginDiscoveryDetailSchema,
+  PluginsInspectResultSchema,
+} from "./schema/plugins.js";
+import { validation } from "./schema/protocol-validation.test-support.js";
+import { CHAT_SEND_SESSION_KEY_MAX_LENGTH } from "./session-limits.js";
 
-const installedPlugin = {
-  id: "workboard",
-  name: "Workboard",
-  packageName: "@openclaw/workboard",
-  description: "Coordinate work across agents",
-  version: "1.0.0",
-  kind: ["tool"],
-  origin: "bundled",
-  installed: true,
-  enabled: false,
-  state: "disabled",
-  featured: true,
-  featuredAt: 1_784_280_000_000,
-  order: 10,
-  install: { source: "official", pluginId: "workboard" },
-  category: "tool",
-  removable: false,
-} as const;
+const install = validation(p.validatePluginsInstallParams);
+const reload = validation(p.validatePluginsReloadParams);
+const enable = validation(p.validatePluginsSetEnabledParams);
+const report = validation(p.validatePluginsControlUiReportParams);
+const consentDetails = validation(p.validateCapabilityConsentErrorDetails);
+const official = { source: "official", pluginId: "workboard" };
+const clawhub = { source: "clawhub", packageName: "memory-plus" };
+const reloadRequest = { plugins: [{ pluginId: "notes" }] };
+const enableRequest = { pluginId: "workboard", enabled: true };
+const consent = { reviewToken: "surface-sha256" };
+const invalidConsent = [true, {}, { reviewToken: "" }, { ...consent, unexpected: true }];
 
 describe("plugin lifecycle protocol validators", () => {
-  it("validates plugin metadata refresh payloads", () => {
-    expect(validatePluginsRefreshParams({})).toBe(true);
-    expect(validatePluginsRefreshParams({ unexpected: true })).toBe(false);
-    expect(validatePluginsRefreshResult({ ok: true })).toBe(true);
-    expect(validatePluginsRefreshResult({ ok: false })).toBe(false);
+  it("bounds optional prompt metadata to three strings of 128 Unicode code points", () => {
+    const schemas = [
+      PluginCatalogEntrySchema.properties.recommendedPrompts,
+      PluginDiscoveryDetailSchema.properties.recommendedPrompts,
+      PluginsInspectResultSchema.properties.overview.properties.recommendedPrompts,
+    ];
+    for (const schema of schemas) {
+      const validate = Compile(schema);
+      for (const prompts of [[], ["one", "x".repeat(128), "😀".repeat(128)]]) {
+        expect(validate.Check(prompts)).toBe(true);
+      }
+      for (const prompts of [
+        ["one", "two", "three", "four"],
+        ["x".repeat(129)],
+        ["😀".repeat(129)],
+        [""],
+        [false],
+        "one",
+      ]) {
+        expect(validate.Check(prompts)).toBe(false);
+      }
+    }
   });
 
-  it("accepts cold catalog payloads and rejects runtime-only states", () => {
-    expect(validatePluginsListParams({})).toBe(true);
-    expect(validatePluginsListParams({ unexpected: true })).toBe(false);
-    expect(
-      validatePluginsListResult({
-        plugins: [installedPlugin],
-        diagnostics: [],
-        mutationAllowed: true,
-      }),
-    ).toBe(true);
-    expect(
-      validatePluginsListResult({
-        plugins: [{ ...installedPlugin, state: "loaded" }],
-        diagnostics: [],
-        mutationAllowed: true,
-      }),
-    ).toBe(false);
+  it("keeps server-owned tool branding eligibility optional and boolean", () => {
+    const catalogEntry = Compile(PluginCatalogEntrySchema);
+    const plugin = {
+      id: "community-tool",
+      name: "Community Tool",
+      installed: true,
+      enabled: true,
+      state: "enabled",
+    };
+    for (const fields of [{}, { hasToolBrandIcon: true }, { hasToolBrandIcon: false }]) {
+      expect(catalogEntry.Check({ ...plugin, ...fields })).toBe(true);
+    }
+    expect(catalogEntry.Check({ ...plugin, hasToolBrandIcon: "true" })).toBe(false);
   });
-
-  it("validates bounded plugin search requests and projected results", () => {
-    expect(validatePluginsSearchParams({ query: "memory", limit: 20 })).toBe(true);
-    expect(validatePluginsSearchParams({ query: "memory", limit: 101 })).toBe(false);
-    expect(
-      validatePluginsSearchResult({
-        results: [
-          {
-            score: 0.95,
-            package: {
-              name: "memory-plus",
-              displayName: "Memory Plus",
-              family: "code-plugin",
-              channel: "community",
-              isOfficial: false,
-              summary: "Long-term memory tools",
-              latestVersion: "2.1.0",
-              runtimeId: "memory-plus",
-              downloads: 1420,
-              verificationTier: "source-linked",
-            },
-          },
-        ],
-      }),
-    ).toBe(true);
+  it("accepts complete activation reports while retaining per-plugin receipt validation", () => {
+    const receipt = { pluginId: "review", revision: "one", status: "activated" };
+    const batch = (length: number) => Array.from({ length }, () => ({ ...receipt }));
+    report.accepts({ reports: [receipt] }, { reports: batch(65) });
+    report.rejects(
+      receipt,
+      { reports: [] },
+      { reports: [{ ...receipt, status: "pending" }] },
+      { reports: [{ ...receipt, error: "x".repeat(513) }] },
+      { reports: [{ ...receipt, extra: true }] },
+      { reports: [receipt], extra: true },
+    );
   });
-
+  it("accepts one bounded batch of exact installed owners for reload", () => {
+    const target = { pluginId: "alpha", installHash: "a".repeat(64) };
+    const batch = (length: number) =>
+      Array.from({ length }, (_, index) => ({ ...target, pluginId: `plugin-${index}` }));
+    reload.accepts(
+      reloadRequest,
+      { plugins: batch(64) },
+      { plugins: [{ ...target, sourceDigests: { alpha: "b".repeat(64) } }] },
+      { plugins: [target], acknowledgeCapabilities: { reviewToken: "reviewed-artifact" } },
+    );
+    reload.rejects(
+      {},
+      { plugins: [{ pluginId: "" }] },
+      { plugins: [] },
+      { plugins: batch(65) },
+      { plugins: [target, target] },
+      { plugins: [{ ...target, installHash: "A".repeat(64) }] },
+      { plugins: [{ ...target, sourceDigests: { alpha: "not-a-digest" } }] },
+      { plugins: [target], pluginId: "alpha" },
+      { plugins: [{ ...target, trusted: true }] },
+    );
+  });
+  it("accepts the CLI's npm install intent without caller trust metadata", () => {
+    const request = { source: "npm", spec: "example-plugin@1.2.3", pin: true, mode: "update" };
+    install.accepts(request, { ...request, enable: false });
+    for (const trust of [
+      { trustedSourceLinkedOfficialInstall: true },
+      { bundledOrigin: true },
+      { templateManaged: true },
+    ]) {
+      install.rejects({ ...request, ...trust });
+    }
+  });
+  it("exports install policy warning details from the package root", () => {
+    const details: p.InstallPolicyWarningErrorDetails = {
+      installPolicyCode: p.INSTALL_POLICY_WARNING_ACKNOWLEDGEMENT_REQUIRED,
+      targetName: "memory-plus",
+      targetType: "plugin",
+      requestMode: "install",
+      reason: "review this plugin",
+    };
+    expect(p.readInstallPolicyWarningErrorDetails(details)).toEqual(details);
+  });
+  it("round-trips closed capability consent details through the public package boundary", () => {
+    const details = p.buildCapabilityConsentErrorDetails({
+      pluginId: " memory-plus ",
+      reviewToken: " surface-sha256 ",
+      widened: { tools: ["memory_search"], contracts: [" workerProviders: worker "] },
+      acceptedAt: " 2026-08-25T00:00:00.000Z ",
+    });
+    expect(details.capabilityConsentCode).toBe(p.PLUGIN_CAPABILITY_CONSENT_REQUIRED);
+    consentDetails.accepts(details);
+    expect(p.readCapabilityConsentErrorDetails(details)).toEqual(details);
+    for (const fields of [
+      { capabilityConsentCode: "incorrect" },
+      { pluginId: "" },
+      { reviewToken: "" },
+      { widened: { tools: [""] } },
+      { widened: { unexpected: ["tool"] } },
+      { acceptedAt: "" },
+      { unexpected: true },
+    ]) {
+      const invalid = { ...details, ...fields };
+      consentDetails.rejects(invalid);
+      expect(p.readCapabilityConsentErrorDetails(invalid)).toBeUndefined();
+    }
+  });
+  it("accepts only URL-safe plugin discovery ids", () => {
+    const catalog = validation(p.validatePluginsCatalogGetParams);
+    catalog.accepts({ id: "ch_c2FtcGxl" });
+    catalog.rejects({ id: "publisher/plugin" });
+  });
   it("keeps official and ClawHub install requests distinct", () => {
-    expect(
-      validatePluginsInstallParams({
-        source: "clawhub",
-        packageName: "memory-plus",
-        version: "2.1.0",
-        acknowledgeClawHubRisk: true,
-      }),
-    ).toBe(true);
-    expect(validatePluginsInstallParams({ source: "official", pluginId: "workboard" })).toBe(true);
-    expect(
-      validatePluginsInstallParams({
-        source: "official",
-        pluginId: "workboard",
-        packageName: "memory-plus",
-      }),
-    ).toBe(false);
-    expect(
-      validatePluginsInstallResult({
-        ok: true,
-        plugin: { ...installedPlugin, enabled: true, state: "enabled" },
-        restartRequired: true,
-        warnings: ["Restart the gateway to load this plugin."],
-      }),
-    ).toBe(true);
+    const acknowledgments = {
+      acknowledgeInstallPolicyWarning: true,
+      acknowledgeCapabilities: consent,
+    };
+    install.accepts(
+      { ...clawhub, version: "2.1.0", sessionKey: "agent:main:chat", ...acknowledgments },
+      { ...official, sessionKey: "global", agentId: "research", ...acknowledgments },
+    );
+    install.rejects(
+      { ...clawhub, sessionKey: "" },
+      { ...official, sessionKey: "global", agentId: "" },
+      { ...clawhub, sessionKey: "a".repeat(CHAT_SEND_SESSION_KEY_MAX_LENGTH + 1) },
+      { ...official, acknowledgeInstallPolicyWarning: false },
+      { ...official, packageName: "memory-plus" },
+      { ...clawhub, acknowledgeCapabilities: true },
+    );
   });
-
-  it("validates uninstall requests and removal summaries", () => {
-    expect(validatePluginsUninstallParams({ pluginId: "memory-plus" })).toBe(true);
-    expect(validatePluginsUninstallParams({ pluginId: "" })).toBe(false);
-    expect(validatePluginsUninstallParams({})).toBe(false);
-    expect(
-      validatePluginsUninstallResult({
-        ok: true,
-        pluginId: "memory-plus",
-        restartRequired: true,
-        removed: ["config entry", "install record", "directory"],
-        warnings: ["npm prune skipped"],
-      }),
-    ).toBe(true);
-    expect(
-      validatePluginsUninstallResult({
-        ok: true,
-        pluginId: "memory-plus",
-        restartRequired: false,
-        removed: [],
-      }),
-    ).toBe(false);
+  it.each([
+    ["install", install, official],
+    ["reload", reload, reloadRequest],
+    ["enable", enable, enableRequest],
+  ] as const)("keeps %s capability acknowledgment closed", (_, validate, base) => {
+    validate.accepts({ ...base, acknowledgeCapabilities: consent });
+    for (const acknowledgeCapabilities of invalidConsent) {
+      validate.rejects({ ...base, acknowledgeCapabilities });
+    }
   });
-
-  it("validates enablement mutations and dynamic restart metadata", () => {
-    expect(validatePluginsSetEnabledParams({ pluginId: "workboard", enabled: true })).toBe(true);
-    expect(validatePluginsSetEnabledParams({ pluginId: "workboard", enabled: "yes" })).toBe(false);
-    expect(
-      validatePluginsSetEnabledResult({
-        ok: true,
-        plugin: { ...installedPlugin, enabled: true, state: "enabled" },
-        restartRequired: false,
-        warnings: ['Exclusive slot "memory" switched to "memory-plus".'],
-      }),
-    ).toBe(true);
+  it("validates enablement mutations", () => {
+    enable.accepts(enableRequest, { ...enableRequest, allowlistPolicy: "preserve" });
+    enable.rejects({ ...enableRequest, allowlistPolicy: "widen" });
+    enable.rejects({ ...enableRequest, enabled: "yes" });
   });
 });

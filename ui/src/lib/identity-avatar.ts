@@ -1,94 +1,101 @@
+import {
+  buildControlUiResourcePath,
+  canonicalizeControlUiUserAvatarPath,
+  parseControlUiResourcePath,
+} from "../../../src/gateway/control-ui-resource-routes.js";
+import { fnv1aUtf16 } from "../../../src/shared/fnv1a.js";
+import { configuredUiDevGateway, uiDevGatewayResourceUrl } from "../dev-gateway.ts";
 import { formatSenderLabel, type SenderIdentity } from "./chat/sender-label.ts";
+import { takeGraphemes } from "./graphemes.ts";
+import { readAvatarGatewayContext } from "./identity-avatar-context.ts";
 
-export type IdentityAvatarInput = SenderIdentity & {
-  profileAvatarUrl?: string;
-  /**
-   * Base URL of a gateway-side avatar proxy (same-origin). When absent, the
-   * email-hash avatar tier is disabled entirely: the browser must never
-   * contact a third-party avatar host directly, because that leaks a
-   * dictionary-recoverable sender email hash plus the viewer's IP per render.
-   */
-  avatarProxyBaseUrl?: string;
-};
-
-export type ResolvedIdentityAvatar =
-  | { kind: "profile"; url: string }
-  | { kind: "gravatar"; url: string }
-  | { kind: "initials"; initials: string; colorSeed: number };
-
-const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+$/;
-
-function initialsFromLabel(label: string): string {
-  const words = label.trim().split(/\s+/u).filter(Boolean).slice(0, 2);
-  const initials = words.map((word) => Array.from(word)[0] ?? "").join("");
-  return initials.toUpperCase() || "?";
-}
+export type IdentityAvatarInput = SenderIdentity;
 
 const ORIGIN_PROBE = "https://origin-probe.invalid";
 
-/** True only when the value resolves inside the embedding origin for any base. */
-function isOriginRelativePath(value: string): boolean {
+export function resolveTrustedAvatarUrl(
+  value: string,
+  gatewayOrigin: string | null,
+  resourceBasePath = readAvatarGatewayContext().resourceBasePath,
+): string | null {
   try {
-    return new URL(value, ORIGIN_PROBE).origin === ORIGIN_PROBE;
+    let parsed = new URL(value, ORIGIN_PROBE);
+    const devGateway = configuredUiDevGateway();
+    if (devGateway) {
+      const gatewayBasePath = new URL(devGateway.gatewayUrl).pathname.replace(/\/$/u, "");
+      const userPath = canonicalizeControlUiUserAvatarPath(parsed.pathname, gatewayBasePath);
+      if (userPath) {
+        parsed.pathname = `${gatewayBasePath}${userPath}`;
+      }
+      const avatarUrl =
+        parsed.origin === ORIGIN_PROBE ? `${parsed.pathname}${parsed.search}` : parsed.href;
+      parsed = new URL(uiDevGatewayResourceUrl(avatarUrl), ORIGIN_PROBE);
+    }
+    const relativeRoute = parsed.origin === ORIGIN_PROBE;
+    const userPath = canonicalizeControlUiUserAvatarPath(parsed.pathname, resourceBasePath);
+    const agentPath = parseControlUiResourcePath("agentAvatar", parsed.pathname, resourceBasePath);
+    const pathname = userPath
+      ? `${resourceBasePath}${userPath}`
+      : agentPath.matched && agentPath.value
+        ? buildControlUiResourcePath("agentAvatar", resourceBasePath, agentPath.value)
+        : null;
+    if (!pathname) {
+      return null;
+    }
+    const suffix = `${pathname}${parsed.search}`;
+    if (relativeRoute) {
+      return gatewayOrigin ? new URL(suffix, gatewayOrigin).toString() : suffix;
+    }
+    return gatewayOrigin && parsed.origin === gatewayOrigin ? gatewayOrigin + suffix : null;
   } catch {
-    return false;
-  }
-}
-
-function stableColorSeed(value: string): number {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return hash >>> 0;
-}
-
-async function sha256Hex(value: string): Promise<string | null> {
-  if (!globalThis.crypto?.subtle) {
     return null;
   }
-  try {
-    const digest = await globalThis.crypto.subtle.digest(
-      "SHA-256",
-      new TextEncoder().encode(value),
-    );
-    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(
-      "",
-    );
-  } catch {
-    return null;
-  }
 }
 
-/** Resolves profile, Gravatar, then deterministic initials without fetching profile data. */
-export async function resolveAvatar(input: IdentityAvatarInput): Promise<ResolvedIdentityAvatar> {
-  const profileAvatarUrl = input.profileAvatarUrl?.trim();
-  // Same-origin only: profile URLs arrive via sender metadata, and an
-  // absolute URL would let a sender make every viewing browser contact an
-  // arbitrary host. Validate with the URL parser (not string prefixes) so
-  // browser normalization quirks — backslashes as slashes, stripped tab or
-  // newline characters — cannot smuggle in a cross-origin target.
-  if (profileAvatarUrl && isOriginRelativePath(profileAvatarUrl)) {
-    return { kind: "profile", url: profileAvatarUrl };
-  }
+export type ResolvedIdentityAvatar =
+  | { kind: "profile"; url: string }
+  | { kind: "initials"; initials: string; colorSeed: number };
 
+export function resolveAvatarInitials(
+  input: IdentityAvatarInput,
+): Extract<ResolvedIdentityAvatar, { kind: "initials" }> {
   const id = input.id?.trim();
-  const proxyBase = input.avatarProxyBaseUrl?.trim().replace(/\/+$/, "");
-  if (proxyBase && id && EMAIL_PATTERN.test(id)) {
-    const hash = await sha256Hex(id.toLowerCase());
-    if (hash) {
-      return {
-        kind: "gravatar",
-        url: `${proxyBase}/${hash}?s=64`,
-      };
+  const label = formatSenderLabel(input) ?? "?";
+  const words = label.trim().split(/\s+/u).filter(Boolean).slice(0, 2);
+  const initials = words.map((word) => takeGraphemes(word, 1)).join("");
+  return {
+    kind: "initials",
+    initials: initials.toUpperCase() || "?",
+    colorSeed: fnv1aUtf16(id || label),
+  };
+}
+
+export function resolveIdentityHue(input: IdentityAvatarInput): number {
+  return resolveAvatarInitials(input).colorSeed % 360;
+}
+
+export function resolveAvatar(input: IdentityAvatarInput): ResolvedIdentityAvatar {
+  const identity = input.identity;
+  if (identity && identity.type !== "profile" && identity.type !== "agent") {
+    return resolveAvatarInitials(input);
+  }
+  const { origin: gatewayOrigin, resourceBasePath } = readAvatarGatewayContext();
+
+  const profileAvatarUrl = input.profileAvatarUrl?.trim();
+  if (profileAvatarUrl) {
+    const trusted = resolveTrustedAvatarUrl(profileAvatarUrl, gatewayOrigin);
+    if (
+      trusted &&
+      (!identity ||
+        parseControlUiResourcePath(
+          identity.type === "agent" ? "agentAvatar" : "userAvatar",
+          new URL(trusted, ORIGIN_PROBE).pathname,
+          resourceBasePath,
+        ).matched)
+    ) {
+      return { kind: "profile", url: trusted };
     }
   }
 
-  const label = formatSenderLabel(input) ?? "?";
-  return {
-    kind: "initials",
-    initials: initialsFromLabel(label),
-    colorSeed: stableColorSeed(id || label),
-  };
+  return resolveAvatarInitials(input);
 }

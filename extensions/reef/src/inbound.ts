@@ -1,15 +1,16 @@
 import type { ReefIngressMessage } from "./types.js";
 
 export function resolveReefInboundDispatchContent(message: ReefIngressMessage) {
+  const threadId = message.thread ?? (message.replyTo ? undefined : message.id);
   return {
     rawBody: message.text,
     extraContext: {
-      UntrustedContext: [message.provenance],
+      ChannelPromptContext: [message.provenance],
       ReefProvenance: message.provenance,
       ReefEnvelopeId: message.id,
       SenderIsBot: true,
       ...(message.replyTo ? { ReplyToId: message.replyTo, ReplyToIdFull: message.replyTo } : {}),
-      ...(message.thread ? { MessageThreadId: message.thread } : {}),
+      ...(threadId ? { MessageThreadId: threadId } : {}),
     },
   };
 }
